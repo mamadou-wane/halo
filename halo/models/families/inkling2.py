@@ -132,8 +132,9 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, the key-aligned ``[batch, heads, q_len, rel_extent]`` logits in place of the
+    dense ``[batch, heads, q_len, kv_len]`` bias the eager path adds: entry ``u`` biases the key ``rel_extent - 1 - u``
+    back, so along a row of a kernel tile the logits ascend with the keys and the kernel's loads coalesce."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
@@ -145,8 +146,8 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent], distance descending
+        return (relative_states @ self.proj.flip(-1)).transpose(1, 2)
 
     return forward
 
