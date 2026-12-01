@@ -13,6 +13,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.inkling2_residuals import (
+    fused_attention_residual,
+    fused_dual_rmsnorm_cat,
+    fused_message_mix,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -45,11 +50,22 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+def _use_fused_residual(norm: nn.Module, *tensors: torch.Tensor) -> bool:
+    return (
+        all(t.is_cuda and t.dtype != torch.float64 for t in tensors)
+        and hasattr(norm, "eps")
+        and not hasattr(norm, "weight")
+        and next(norm.parameters(), None) is None
+    )
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states, as a fused RMSNorm + attention kernel on CUDA and two
+    matmuls with softmax on CPU."""
+    if _use_fused_residual(self.norm, block_states, partial_block_states, self.query):
+        hidden_size = partial_block_states.shape[-1]
+        queries = self.query.view(-1, hidden_size)
+        return fused_attention_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -67,8 +83,14 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Keeps the three linear projections as module calls
+    so FSDP2 and PEFT hooks stay intact, fusing the surrounding norms, concat, tanh and mix on CUDA."""
+    if _use_fused_residual(self.norm, hidden_states, message):
+        gate_hidden = fused_dual_rmsnorm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden = self.down_proj(gate_hidden)
+        forget_logit = self.forget_gate_proj(gate_hidden.to(self.forget_gate_proj.weight.dtype))
+        message_logit = self.message_gate_proj(gate_hidden.to(self.message_gate_proj.weight.dtype))
+        return fused_message_mix(hidden_states, message, forget_logit, message_logit)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -79,8 +101,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    pass's block states, fused on CUDA and as two matmuls on CPU."""
+    if _use_fused_residual(self.norm, block_states, partial_block_states, self.query):
+        return fused_attention_residual(block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
