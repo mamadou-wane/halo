@@ -1,6 +1,6 @@
 """Fused Triton kernels for Inkling 2 attention residuals and Inkling-2-Mini message gates:
-weightless RMSNorm + block-attention residual (serving both block and message residuals)
-and the dual-RMSNorm concat + tanh mix of ``Inkling2LoopMessageGate``."""
+two-stage (token, block)-parallel RMSNorm + block-attention residual (serving both block and
+message residuals) and the dual-RMSNorm concat + tanh mix of ``Inkling2LoopMessageGate``."""
 
 from __future__ import annotations
 
@@ -12,218 +12,372 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-# Column tile width (exact divisor of Mini's 2304 and Small's 4608, power of two for tl.arange).
-_MAX_BD = 512
+# Column tile widths (exact divisors of Mini's 2304 and Small's 4608, powers of two for tl.arange).
+_REDUCE_BD = 512
+_STREAM_BD = 256
 # Row chunk size for the atomic-free d_query matmul (skipped when query is frozen, e.g. LoRA).
 _QUERY_GRAD_ROWS = 4096
 
 
-def _col_block(hidden: int) -> int:
-    return min(_MAX_BD, triton.next_power_of_2(hidden))
+def _col_block(hidden: int, cap: int = _REDUCE_BD) -> int:
+    return min(cap, triton.next_power_of_2(hidden))
 
 
-def _k_pad(k_total: int) -> int:
-    return 8 if k_total <= 8 else triton.next_power_of_2(k_total)
-
-
-def _q_pad(q_count: int) -> int:
-    return max(2, triton.next_power_of_2(q_count))
-
-
-@triton.jit(do_not_specialize=["n_tokens"])
-def _attn_res_fwd_kernel(
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_fwd_stats_kernel(
     blk_ptr,
     part_ptr,
     q_ptr,
-    out_ptr,
     inv_rms_ptr,
-    weights_ptr,
+    logits_ptr,
     n_tokens,
     k_prev,
     hidden,
     eps,
     alpha,
-    K_PAD: tl.constexpr,
     Q: tl.constexpr,
-    Q_PAD: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """Two-pass fused weightless RMSNorm + attention over K = k_prev + 1 block states.
+    """Per-(token, block) reduction computing inv_rms r_k and scaled logits alpha * r_k * (s_k . q_j).
 
-    Exploits linearity of RMSNorm: (r_k * s_k) . q_j = r_k * (s_k . q_j), avoiding any HBM
-    materialization of stacked or normalized block states.
+    Accumulates across hidden chunks in registers before a single final reduction per vector,
+    avoiding inner-loop barriers and keeping register usage minimal.
     """
     n = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
     k_total = k_prev + 1
-    ks = tl.arange(0, K_PAD)
-    qs = tl.arange(0, Q_PAD)
-    k_valid = ks < k_total
-    blk_mask = ks < k_prev
-    is_part = ks == k_prev
-
-    blk_base = blk_ptr + n * k_prev * hidden
+    is_blk = k < k_prev
+    blk_base = blk_ptr + (n * k_prev + k) * hidden
     part_base = part_ptr + n * hidden
+    out_logit = logits_ptr + (n * k_total + k) * Q
 
-    m_acc = tl.zeros((K_PAD,), dtype=tl.float32)
-    u_acc = tl.zeros((K_PAD, Q_PAD), dtype=tl.float32)
+    m_acc = tl.zeros((BD,), dtype=tl.float32)
 
-    for start in range(0, hidden, BD):
-        ds = start + tl.arange(0, BD)
-        d_mask = ds < hidden
-        s_blk = tl.load(
-            blk_base + ks[:, None] * hidden + ds[None, :],
-            mask=blk_mask[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        s_part = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
-        s = tl.where(is_part[:, None], s_part[None, :], s_blk)
-        m_acc += tl.sum(s * s, axis=1)
-        for j in tl.static_range(Q):
-            q_j = tl.load(q_ptr + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
-            dot_j = tl.sum(s * q_j[None, :], axis=1)
-            u_acc = tl.where(qs[None, :] == j, u_acc + dot_j[:, None], u_acc)
+    if Q == 1:
+        u0 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            m_acc += s * s
+            q0 = tl.load(q_ptr + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u0 += s * q0
+        r = tl.rsqrt(tl.sum(m_acc, axis=0) / hidden + eps)
+        tl.store(inv_rms_ptr + n * k_total + k, r)
+        tl.store(out_logit + 0, alpha * r * tl.sum(u0, axis=0))
+    elif Q == 3:
+        u0 = tl.zeros((BD,), dtype=tl.float32)
+        u1 = tl.zeros((BD,), dtype=tl.float32)
+        u2 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            m_acc += s * s
+            u0 += s * tl.load(q_ptr + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u1 += s * tl.load(q_ptr + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u2 += s * tl.load(q_ptr + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+        r = tl.rsqrt(tl.sum(m_acc, axis=0) / hidden + eps)
+        ar = alpha * r
+        tl.store(inv_rms_ptr + n * k_total + k, r)
+        tl.store(out_logit + 0, ar * tl.sum(u0, axis=0))
+        tl.store(out_logit + 1, ar * tl.sum(u1, axis=0))
+        tl.store(out_logit + 2, ar * tl.sum(u2, axis=0))
+    elif Q == 4:
+        u0 = tl.zeros((BD,), dtype=tl.float32)
+        u1 = tl.zeros((BD,), dtype=tl.float32)
+        u2 = tl.zeros((BD,), dtype=tl.float32)
+        u3 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            m_acc += s * s
+            u0 += s * tl.load(q_ptr + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u1 += s * tl.load(q_ptr + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u2 += s * tl.load(q_ptr + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            u3 += s * tl.load(q_ptr + 3 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+        r = tl.rsqrt(tl.sum(m_acc, axis=0) / hidden + eps)
+        ar = alpha * r
+        tl.store(inv_rms_ptr + n * k_total + k, r)
+        tl.store(out_logit + 0, ar * tl.sum(u0, axis=0))
+        tl.store(out_logit + 1, ar * tl.sum(u1, axis=0))
+        tl.store(out_logit + 2, ar * tl.sum(u2, axis=0))
+        tl.store(out_logit + 3, ar * tl.sum(u3, axis=0))
+    else:
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            m_acc += s * s
+        r = tl.rsqrt(tl.sum(m_acc, axis=0) / hidden + eps)
+        ar = alpha * r
+        tl.store(inv_rms_ptr + n * k_total + k, r)
+        for j in range(Q):
+            uj = tl.zeros((BD,), dtype=tl.float32)
+            for start in range(0, hidden, BD):
+                ds = start + tl.arange(0, BD)
+                d_mask = ds < hidden
+                if is_blk:
+                    s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+                else:
+                    s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+                uj += s * tl.load(q_ptr + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            tl.store(out_logit + j, ar * tl.sum(uj, axis=0))
 
-    r = tl.where(k_valid, tl.rsqrt(m_acc / hidden + eps), 0.0)
-    z = tl.where(k_valid[:, None] & (qs[None, :] < Q), (alpha * r)[:, None] * u_acc, -float("inf"))
-    z_max = tl.max(z, axis=0)
-    exp_z = tl.where(k_valid[:, None] & (qs[None, :] < Q), tl.exp(z - z_max[None, :]), 0.0)
-    w = exp_z / tl.maximum(tl.sum(exp_z, axis=0)[None, :], 1e-38)
 
-    tl.store(inv_rms_ptr + n * k_total + ks, r, mask=k_valid)
-    tl.store(
-        weights_ptr + n * k_total * Q + ks[:, None] * Q + qs[None, :],
-        w,
-        mask=k_valid[:, None] & (qs[None, :] < Q),
-    )
-
-    wr = w * r[:, None]
-    out_base = out_ptr + n * Q * hidden
-    for start in range(0, hidden, BD):
-        ds = start + tl.arange(0, BD)
-        d_mask = ds < hidden
-        s_blk = tl.load(
-            blk_base + ks[:, None] * hidden + ds[None, :],
-            mask=blk_mask[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        s_part = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
-        s = tl.where(is_part[:, None], s_part[None, :], s_blk)
-        for j in tl.static_range(Q):
-            coeff_j = tl.sum(tl.where(qs[None, :] == j, wr, 0.0), axis=1)
-            y_j = tl.sum(s * coeff_j[:, None], axis=0)
-            tl.store(out_base + j * hidden + ds, y_j, mask=d_mask)
-
-
-@triton.jit(do_not_specialize=["n_tokens"])
-def _attn_res_bwd_kernel(
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_fwd_combine_kernel(
     blk_ptr,
     part_ptr,
-    q_ptr,
-    inv_rms_ptr,
-    weights_ptr,
-    dout_ptr,
-    dblk_ptr,
-    dpart_ptr,
-    dq_coeff_ptr,
+    wr_ptr,
+    out_ptr,
     n_tokens,
     k_prev,
     hidden,
-    alpha,
-    K_PAD: tl.constexpr,
     Q: tl.constexpr,
-    Q_PAD: tl.constexpr,
     BD: tl.constexpr,
-    STORE_DQ_COEFF: tl.constexpr,
 ):
-    """Exact two-pass backward for fused attention residual.
-
-    Pass 1 computes per-block softmax gradients gz and RMSNorm projection scalars c_k in registers;
-    Pass 2 streams d_block_states and d_partial directly to HBM in their input dtypes.
-    """
+    """Streaming 2D-tiled weighted combine: y[n, j, d] = sum_k wr[n, k, j] * s[n, k, d]."""
     n = tl.program_id(0).to(tl.int64)
+    col0 = tl.program_id(1) * BD
+    ds = col0 + tl.arange(0, BD)
+    d_mask = ds < hidden
     k_total = k_prev + 1
-    ks = tl.arange(0, K_PAD)
-    qs = tl.arange(0, Q_PAD)
-    k_valid = ks < k_total
-    blk_mask = ks < k_prev
-    is_part = ks == k_prev
+    blk_base = blk_ptr + n * k_prev * hidden + ds
+    part_base = part_ptr + n * hidden + ds
+    wr_base = wr_ptr + n * k_total * Q
+    out_base = out_ptr + n * Q * hidden + ds
 
-    r = tl.load(inv_rms_ptr + n * k_total + ks, mask=k_valid, other=0.0)
-    w = tl.load(
-        weights_ptr + n * k_total * Q + ks[:, None] * Q + qs[None, :],
-        mask=k_valid[:, None] & (qs[None, :] < Q),
-        other=0.0,
-    )
+    if Q == 1:
+        y0 = tl.zeros((BD,), dtype=tl.float32)
+        for k in range(k_prev):
+            s = tl.load(blk_base + k * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            y0 += tl.load(wr_base + k) * s
+        sp = tl.load(part_base, mask=d_mask, other=0.0).to(tl.float32)
+        y0 += tl.load(wr_base + k_prev) * sp
+        tl.store(out_base, y0, mask=d_mask)
+    elif Q == 3:
+        y0 = tl.zeros((BD,), dtype=tl.float32)
+        y1 = tl.zeros((BD,), dtype=tl.float32)
+        y2 = tl.zeros((BD,), dtype=tl.float32)
+        for k in range(k_prev):
+            s = tl.load(blk_base + k * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            w_off = wr_base + k * 3
+            y0 += tl.load(w_off + 0) * s
+            y1 += tl.load(w_off + 1) * s
+            y2 += tl.load(w_off + 2) * s
+        sp = tl.load(part_base, mask=d_mask, other=0.0).to(tl.float32)
+        w_off = wr_base + k_prev * 3
+        y0 += tl.load(w_off + 0) * sp
+        y1 += tl.load(w_off + 1) * sp
+        y2 += tl.load(w_off + 2) * sp
+        tl.store(out_base + 0 * hidden, y0, mask=d_mask)
+        tl.store(out_base + 1 * hidden, y1, mask=d_mask)
+        tl.store(out_base + 2 * hidden, y2, mask=d_mask)
+    elif Q == 4:
+        y0 = tl.zeros((BD,), dtype=tl.float32)
+        y1 = tl.zeros((BD,), dtype=tl.float32)
+        y2 = tl.zeros((BD,), dtype=tl.float32)
+        y3 = tl.zeros((BD,), dtype=tl.float32)
+        for k in range(k_prev):
+            s = tl.load(blk_base + k * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            w_off = wr_base + k * 4
+            y0 += tl.load(w_off + 0) * s
+            y1 += tl.load(w_off + 1) * s
+            y2 += tl.load(w_off + 2) * s
+            y3 += tl.load(w_off + 3) * s
+        sp = tl.load(part_base, mask=d_mask, other=0.0).to(tl.float32)
+        w_off = wr_base + k_prev * 4
+        y0 += tl.load(w_off + 0) * sp
+        y1 += tl.load(w_off + 1) * sp
+        y2 += tl.load(w_off + 2) * sp
+        y3 += tl.load(w_off + 3) * sp
+        tl.store(out_base + 0 * hidden, y0, mask=d_mask)
+        tl.store(out_base + 1 * hidden, y1, mask=d_mask)
+        tl.store(out_base + 2 * hidden, y2, mask=d_mask)
+        tl.store(out_base + 3 * hidden, y3, mask=d_mask)
+    else:
+        for j in range(Q):
+            yj = tl.zeros((BD,), dtype=tl.float32)
+            for k in range(k_prev):
+                s = tl.load(blk_base + k * hidden, mask=d_mask, other=0.0).to(tl.float32)
+                yj += tl.load(wr_base + k * Q + j) * s
+            sp = tl.load(part_base, mask=d_mask, other=0.0).to(tl.float32)
+            yj += tl.load(wr_base + k_prev * Q + j) * sp
+            tl.store(out_base + j * hidden, yj, mask=d_mask)
 
-    blk_base = blk_ptr + n * k_prev * hidden
+
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_bwd_gw_kernel(
+    blk_ptr,
+    part_ptr,
+    inv_rms_ptr,
+    dout_ptr,
+    gw_ptr,
+    n_tokens,
+    k_prev,
+    hidden,
+    Q: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Per-(token, block) reduction computing gw[n, k, j] = r_k * (s_k . dout_j)."""
+    n = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    k_total = k_prev + 1
+    is_blk = k < k_prev
+    blk_base = blk_ptr + (n * k_prev + k) * hidden
     part_base = part_ptr + n * hidden
     dout_base = dout_ptr + n * Q * hidden
+    r = tl.load(inv_rms_ptr + n * k_total + k)
+    out_gw = gw_ptr + (n * k_total + k) * Q
 
-    gw_acc = tl.zeros((K_PAD, Q_PAD), dtype=tl.float32)
-    u_acc = tl.zeros((K_PAD, Q_PAD), dtype=tl.float32)
+    if Q == 1:
+        g0 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g0 += s * tl.load(dout_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+        tl.store(out_gw + 0, r * tl.sum(g0, axis=0))
+    elif Q == 3:
+        g0 = tl.zeros((BD,), dtype=tl.float32)
+        g1 = tl.zeros((BD,), dtype=tl.float32)
+        g2 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g0 += s * tl.load(dout_base + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g1 += s * tl.load(dout_base + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g2 += s * tl.load(dout_base + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+        tl.store(out_gw + 0, r * tl.sum(g0, axis=0))
+        tl.store(out_gw + 1, r * tl.sum(g1, axis=0))
+        tl.store(out_gw + 2, r * tl.sum(g2, axis=0))
+    elif Q == 4:
+        g0 = tl.zeros((BD,), dtype=tl.float32)
+        g1 = tl.zeros((BD,), dtype=tl.float32)
+        g2 = tl.zeros((BD,), dtype=tl.float32)
+        g3 = tl.zeros((BD,), dtype=tl.float32)
+        for start in range(0, hidden, BD):
+            ds = start + tl.arange(0, BD)
+            d_mask = ds < hidden
+            if is_blk:
+                s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            else:
+                s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g0 += s * tl.load(dout_base + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g1 += s * tl.load(dout_base + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g2 += s * tl.load(dout_base + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            g3 += s * tl.load(dout_base + 3 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+        tl.store(out_gw + 0, r * tl.sum(g0, axis=0))
+        tl.store(out_gw + 1, r * tl.sum(g1, axis=0))
+        tl.store(out_gw + 2, r * tl.sum(g2, axis=0))
+        tl.store(out_gw + 3, r * tl.sum(g3, axis=0))
+    else:
+        for j in range(Q):
+            gj = tl.zeros((BD,), dtype=tl.float32)
+            for start in range(0, hidden, BD):
+                ds = start + tl.arange(0, BD)
+                d_mask = ds < hidden
+                if is_blk:
+                    s = tl.load(blk_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+                else:
+                    s = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
+                gj += s * tl.load(dout_base + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            tl.store(out_gw + j, r * tl.sum(gj, axis=0))
 
-    for start in range(0, hidden, BD):
-        ds = start + tl.arange(0, BD)
-        d_mask = ds < hidden
-        s_blk = tl.load(
-            blk_base + ks[:, None] * hidden + ds[None, :],
-            mask=blk_mask[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        s_part = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
-        s = tl.where(is_part[:, None], s_part[None, :], s_blk)
-        for j in tl.static_range(Q):
-            dy_j = tl.load(dout_base + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
-            q_j = tl.load(q_ptr + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
-            gw_dot = tl.sum(s * dy_j[None, :], axis=1)
-            u_dot = tl.sum(s * q_j[None, :], axis=1)
-            gw_acc = tl.where(qs[None, :] == j, gw_acc + gw_dot[:, None], gw_acc)
-            u_acc = tl.where(qs[None, :] == j, u_acc + u_dot[:, None], u_acc)
 
-    gw = r[:, None] * gw_acc
-    z = (alpha * r)[:, None] * u_acc
-    mu = tl.sum(w * gw, axis=0)
-    gz = tl.where(k_valid[:, None] & (qs[None, :] < Q), w * (gw - mu[None, :]), 0.0)
-    c = tl.sum(w * gw + gz * z, axis=1) / hidden
-    c_r2 = c * r * r
-    rw = r[:, None] * w
-    r_alpha_gz = (alpha * r)[:, None] * gz
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_bwd_grad_kernel(
+    blk_ptr,
+    part_ptr,
+    q_ptr,
+    dout_ptr,
+    rw_ptr,
+    ragz_ptr,
+    cr2_ptr,
+    dblk_ptr,
+    dpart_ptr,
+    n_tokens,
+    k_prev,
+    hidden,
+    Q: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Streaming 2D-tiled input-gradient kernel: gs = sum_j (rw_j * dy_j + ragz_j * q_j) - cr2 * s."""
+    nk = tl.program_id(0).to(tl.int64)
+    k_total = k_prev + 1
+    n = nk // k_total
+    k = nk % k_total
+    col0 = tl.program_id(1) * BD
+    ds = col0 + tl.arange(0, BD)
+    d_mask = ds < hidden
+    is_blk = k < k_prev
 
-    if STORE_DQ_COEFF:
-        tl.store(
-            dq_coeff_ptr + n * k_total * Q + ks[:, None] * Q + qs[None, :],
-            r_alpha_gz,
-            mask=k_valid[:, None] & (qs[None, :] < Q),
+    if is_blk:
+        s = tl.load(blk_ptr + (n * k_prev + k) * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+    else:
+        s = tl.load(part_ptr + n * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+
+    cr2 = tl.load(cr2_ptr + nk)
+    gs = -(cr2 * s)
+    dout_base = dout_ptr + n * Q * hidden + ds
+    rw_base = rw_ptr + nk * Q
+    ragz_base = ragz_ptr + nk * Q
+
+    if Q == 1:
+        dy0 = tl.load(dout_base, mask=d_mask, other=0.0).to(tl.float32)
+        q0 = tl.load(q_ptr + ds, mask=d_mask, other=0.0).to(tl.float32)
+        gs += tl.load(rw_base) * dy0 + tl.load(ragz_base) * q0
+    elif Q == 3:
+        gs += (
+            tl.load(rw_base + 0) * tl.load(dout_base + 0 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 0) * tl.load(q_ptr + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(rw_base + 1) * tl.load(dout_base + 1 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 1) * tl.load(q_ptr + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(rw_base + 2) * tl.load(dout_base + 2 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 2) * tl.load(q_ptr + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
         )
-
-    dblk_base = dblk_ptr + n * k_prev * hidden
-    dpart_base = dpart_ptr + n * hidden
-    for start in range(0, hidden, BD):
-        ds = start + tl.arange(0, BD)
-        d_mask = ds < hidden
-        s_blk = tl.load(
-            blk_base + ks[:, None] * hidden + ds[None, :],
-            mask=blk_mask[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        s_part = tl.load(part_base + ds, mask=d_mask, other=0.0).to(tl.float32)
-        s = tl.where(is_part[:, None], s_part[None, :], s_blk)
-
-        gs = -(c_r2[:, None] * s)
-        for j in tl.static_range(Q):
-            dy_j = tl.load(dout_base + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
-            q_j = tl.load(q_ptr + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
-            rw_j = tl.sum(tl.where(qs[None, :] == j, rw, 0.0), axis=1)
-            ragz_j = tl.sum(tl.where(qs[None, :] == j, r_alpha_gz, 0.0), axis=1)
-            gs += rw_j[:, None] * dy_j[None, :] + ragz_j[:, None] * q_j[None, :]
-
-        tl.store(
-            dblk_base + ks[:, None] * hidden + ds[None, :],
-            gs.to(dblk_ptr.dtype.element_ty),
-            mask=blk_mask[:, None] & d_mask[None, :],
+    elif Q == 4:
+        gs += (
+            tl.load(rw_base + 0) * tl.load(dout_base + 0 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 0) * tl.load(q_ptr + 0 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(rw_base + 1) * tl.load(dout_base + 1 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 1) * tl.load(q_ptr + 1 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(rw_base + 2) * tl.load(dout_base + 2 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 2) * tl.load(q_ptr + 2 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(rw_base + 3) * tl.load(dout_base + 3 * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            + tl.load(ragz_base + 3) * tl.load(q_ptr + 3 * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
         )
-        gs_part = tl.sum(tl.where(is_part[:, None], gs, 0.0), axis=0)
-        tl.store(dpart_base + ds, gs_part.to(dpart_ptr.dtype.element_ty), mask=d_mask)
+    else:
+        for j in range(Q):
+            dy_j = tl.load(dout_base + j * hidden, mask=d_mask, other=0.0).to(tl.float32)
+            q_j = tl.load(q_ptr + j * hidden + ds, mask=d_mask, other=0.0).to(tl.float32)
+            gs += tl.load(rw_base + j) * dy_j + tl.load(ragz_base + j) * q_j
+
+    if is_blk:
+        tl.store(dblk_ptr + (n * k_prev + k) * hidden + ds, gs.to(dblk_ptr.dtype.element_ty), mask=d_mask)
+    else:
+        tl.store(dpart_ptr + n * hidden + ds, gs.to(dpart_ptr.dtype.element_ty), mask=d_mask)
 
 
 class _FusedAttentionResidual(torch.autograd.Function):
@@ -240,37 +394,42 @@ class _FusedAttentionResidual(torch.autograd.Function):
         hidden = partial_block_states.shape[-1]
         q_count = queries.shape[0]
         n_tokens = partial_block_states.numel() // hidden
+        k_total = k_prev + 1
 
         blk = block_states.contiguous().view(n_tokens, k_prev, hidden)
         part = partial_block_states.contiguous().view(n_tokens, hidden)
         q_fp32 = queries.float().contiguous()
 
         out = torch.empty((n_tokens, q_count, hidden), device=part.device, dtype=torch.float32)
-        k_total = k_prev + 1
         inv_rms = torch.empty((n_tokens, k_total), device=part.device, dtype=torch.float32)
-        weights = torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
+        logits = torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
 
         if n_tokens > 0:
-            _attn_res_fwd_kernel[(n_tokens,)](
+            _attn_res_fwd_stats_kernel[(n_tokens, k_total)](
                 blk,
                 part,
                 q_fp32,
-                out,
                 inv_rms,
-                weights,
+                logits,
                 n_tokens,
                 k_prev,
                 hidden,
                 eps,
                 1.0 / math.sqrt(hidden),
-                K_PAD=_k_pad(k_total),
                 Q=q_count,
-                Q_PAD=_q_pad(q_count),
-                BD=_col_block(hidden),
-                num_warps=8 if hidden >= 512 else 4,
+                BD=_col_block(hidden, _REDUCE_BD),
+                num_warps=4,
             )
+            weights = torch.softmax(logits, dim=-2)
+            wr = (weights * inv_rms.unsqueeze(-1)).contiguous()
+            bd_stream = _col_block(hidden, _STREAM_BD)
+            _attn_res_fwd_combine_kernel[(n_tokens, triton.cdiv(hidden, bd_stream))](
+                blk, part, wr, out, n_tokens, k_prev, hidden, Q=q_count, BD=bd_stream, num_warps=4
+            )
+        else:
+            weights = torch.empty_like(logits)
 
-        ctx.save_for_backward(blk, part, q_fp32, inv_rms, weights)
+        ctx.save_for_backward(blk, part, q_fp32, inv_rms, logits, weights)
         ctx.lead_shape = lead_shape
         ctx.query_dtype = queries.dtype
         return out.view(*lead_shape, q_count, hidden)
@@ -278,7 +437,7 @@ class _FusedAttentionResidual(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        blk, part, q_fp32, inv_rms, weights = ctx.saved_tensors
+        blk, part, q_fp32, inv_rms, logits, weights = ctx.saved_tensors
         n_tokens, k_prev, hidden = blk.shape
         q_count = q_fp32.shape[0]
         k_total = k_prev + 1
@@ -287,46 +446,61 @@ class _FusedAttentionResidual(torch.autograd.Function):
         dout = grad_out.float().contiguous().view(n_tokens, q_count, hidden)
         dblk = torch.empty_like(blk)
         dpart = torch.empty_like(part)
-        dq_coeff = (
-            torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
-            if need_dq
-            else weights  # unused pointer placeholder when STORE_DQ_COEFF=False
-        )
+        d_query = None
 
         if n_tokens > 0:
-            _attn_res_bwd_kernel[(n_tokens,)](
+            gw = torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
+            _attn_res_bwd_gw_kernel[(n_tokens, k_total)](
                 blk,
                 part,
-                q_fp32,
                 inv_rms,
-                weights,
                 dout,
-                dblk,
-                dpart,
-                dq_coeff,
+                gw,
                 n_tokens,
                 k_prev,
                 hidden,
-                1.0 / math.sqrt(hidden),
-                K_PAD=_k_pad(k_total),
                 Q=q_count,
-                Q_PAD=_q_pad(q_count),
-                BD=_col_block(hidden),
-                STORE_DQ_COEFF=need_dq,
-                num_warps=8 if hidden >= 512 else 4,
+                BD=_col_block(hidden, _REDUCE_BD),
+                num_warps=4,
+            )
+            alpha = 1.0 / math.sqrt(hidden)
+            mu = (weights * gw).sum(dim=-2, keepdim=True)
+            gz = weights * (gw - mu)
+            cr2 = (((weights * gw + gz * logits).sum(dim=-1) / hidden) * (inv_rms * inv_rms)).contiguous()
+            rw = (inv_rms.unsqueeze(-1) * weights).contiguous()
+            ragz = ((inv_rms * alpha).unsqueeze(-1) * gz).contiguous()
+
+            bd_stream = _col_block(hidden, _STREAM_BD)
+            _attn_res_bwd_grad_kernel[(n_tokens * k_total, triton.cdiv(hidden, bd_stream))](
+                blk,
+                part,
+                q_fp32,
+                dout,
+                rw,
+                ragz,
+                cr2,
+                dblk,
+                dpart,
+                n_tokens,
+                k_prev,
+                hidden,
+                Q=q_count,
+                BD=bd_stream,
+                num_warps=4,
             )
 
-        d_query = None
-        if need_dq:
-            d_query_fp32 = torch.zeros((q_count, hidden), device=part.device, dtype=torch.float32)
-            for start in range(0, n_tokens, _QUERY_GRAD_ROWS):
-                end = min(start + _QUERY_GRAD_ROWS, n_tokens)
-                coeff = dq_coeff[start:end]
-                if k_prev > 0:
-                    c_blk = coeff[:, :-1, :].reshape(-1, q_count).transpose(0, 1)
-                    d_query_fp32.addmm_(c_blk, blk[start:end].reshape(-1, hidden).float())
-                d_query_fp32.addmm_(coeff[:, -1, :].transpose(0, 1), part[start:end].float())
-            d_query = d_query_fp32.to(ctx.query_dtype)
+            if need_dq:
+                d_query_fp32 = torch.zeros((q_count, hidden), device=part.device, dtype=torch.float32)
+                for start in range(0, n_tokens, _QUERY_GRAD_ROWS):
+                    end = min(start + _QUERY_GRAD_ROWS, n_tokens)
+                    coeff = ragz[start:end]
+                    if k_prev > 0:
+                        c_blk = coeff[:, :-1, :].reshape(-1, q_count).transpose(0, 1)
+                        d_query_fp32.addmm_(c_blk, blk[start:end].reshape(-1, hidden).float())
+                    d_query_fp32.addmm_(coeff[:, -1, :].transpose(0, 1), part[start:end].float())
+                d_query = d_query_fp32.to(ctx.query_dtype)
+        elif need_dq:
+            d_query = torch.zeros((q_count, hidden), device=part.device, dtype=ctx.query_dtype)
 
         return (
             dblk.view(*ctx.lead_shape, k_prev, hidden),
