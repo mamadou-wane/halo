@@ -255,7 +255,9 @@ def fused_head_l2_clip(
     log_n_floor: float = 1.0,
 ) -> torch.Tensor:
     """Fused per-head optional scale + L2 clip + optional log scaling over ``[B, T, H, D]``."""
-    return _FusedHeadL2Clip.apply(hidden_states, scale, position_ids, float(threshold), float(log_alpha), float(log_n_floor))
+    return _FusedHeadL2Clip.apply(
+        hidden_states, scale, position_ids, float(threshold), float(log_alpha), float(log_n_floor)
+    )
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -334,7 +336,9 @@ def _sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_rows, width, BLOCK: tl.cons
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _sigmoid_mul_bwd_kernel(x_ptr, g_ptr, dy_ptr, dx_ptr, dg_ptr, n_rows, width, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+def _sigmoid_mul_bwd_kernel(
+    x_ptr, g_ptr, dy_ptr, dx_ptr, dg_ptr, n_rows, width, BLOCK: tl.constexpr, ROWS: tl.constexpr
+):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     col_mask = cols < width

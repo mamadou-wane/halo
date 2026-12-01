@@ -267,9 +267,7 @@ class _FusedShortConv(torch.autograd.Function):
         need_db = ctx.bias_dtype is not None and ctx.needs_input_grad[2]
         dw, db = (None, None)
         if need_dw or need_db:
-            dw_fp32, db_fp32 = _short_conv_param_grads(
-                x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale, need_dw, need_db
-            )
+            dw_fp32, db_fp32 = _short_conv_param_grads(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale, need_dw, need_db)
             dw = dw_fp32.to(ctx.weight_dtype) if dw_fp32 is not None else None
             db = db_fp32.to(ctx.bias_dtype) if db_fp32 is not None else None
         return dx, dw, db, None, None, None
@@ -568,4 +566,6 @@ def fused_dynamic_short_conv(
     inv_scale: float,
 ) -> torch.Tensor:
     """Fused dynamic short causal convolution + residual + scale in ``[B, T, H*D]`` layout."""
-    return _FusedDynamicShortConv.apply(hidden_states, static_weight, dynamic_weights, conv_mask, doc_pos, float(inv_scale))
+    return _FusedDynamicShortConv.apply(
+        hidden_states, static_weight, dynamic_weights, conv_mask, doc_pos, float(inv_scale)
+    )

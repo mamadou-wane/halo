@@ -94,9 +94,7 @@ def softcapped_swiglu_eager(
     """Inkling 2: raw gate enters sigmoid while the linear gate factor and up are tanh-softcapped in fp32."""
     input_dtype = gate.dtype
     g, u = gate.float(), up.float()
-    out = (
-        (torch.tanh(g / gate_softcap) * gate_softcap) * torch.sigmoid(g) * (torch.tanh(u / up_softcap) * up_softcap)
-    )
+    out = (torch.tanh(g / gate_softcap) * gate_softcap) * torch.sigmoid(g) * (torch.tanh(u / up_softcap) * up_softcap)
     return out.to(input_dtype)
 
 

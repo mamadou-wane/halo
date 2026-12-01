@@ -240,11 +240,7 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        if (
-            cache is None
-            and kwargs.get("seq_idx") is None
-            and _can_fuse_cuda(hidden_states, self.conv1d.weight)
-        ):
+        if cache is None and kwargs.get("seq_idx") is None and _can_fuse_cuda(hidden_states, self.conv1d.weight):
             doc_pos = self.document_positions[0] if taps else None
             return fused_short_conv(
                 hidden_states,
