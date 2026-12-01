@@ -13,7 +13,7 @@ _L2_EPS = tl.constexpr(1e-6)
 _SCALE_GRAD_ROWS = 4096
 
 
-@triton.jit(do_not_specialize=["n_rows", "seq_len", "pos_stride_b"])
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
 def _head_l2_clip_fwd_kernel(
     x_ptr,
     scale_ptr,
@@ -61,7 +61,7 @@ def _head_l2_clip_fwd_kernel(
     tl.store(out_ptr + row * head_dim + ds, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "seq_len", "pos_stride_b"])
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
 def _head_l2_clip_bwd_kernel(
     x_ptr,
     scale_ptr,
