@@ -90,10 +90,8 @@ def test_a_raw_text_bake_reads_no_model_config(monkeypatch):
         preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
 
 
-def test_raw_text_bulk_path_runs_without_coordinated_map_identity_gate(monkeypatch):
-    """Production code must not disable the bulk path because coordinated_map was patched; a real raw-text bulk
-    bake also reads no model config."""
-    assert not hasattr(tokenization, "_DEFAULT_COORDINATED_MAP")
+def test_a_raw_text_bake_takes_the_bulk_path_and_reads_no_model_config(monkeypatch):
+    """A raw-text bake runs on the bulk path without consulting AutoConfig or falling back to coordinated_map."""
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, mode="text", num_proc=1)
     monkeypatch.setattr(

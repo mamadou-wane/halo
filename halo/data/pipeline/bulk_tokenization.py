@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from datasets import Dataset, DatasetInfo, Features, List, Value
 from datasets.table import InMemoryTable
 
 from halo.data.pipeline.unicode_tables import get_nfc_detail_tables, get_unicode_class_table
+from halo.log import warn_once
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 
 try:
@@ -106,10 +108,7 @@ _warned_fallbacks: set[str] = set()
 def _warn_fallback_once(key: str, message: str, *args: object) -> None:
     """Emit a fallback WARNING at most once per distinct reason per process."""
     with _lib_lock:
-        if key in _warned_fallbacks:
-            return
-        _warned_fallbacks.add(key)
-    logger.warning(message, *args)
+        warn_once(logger, _warned_fallbacks, key, message, *args)
 
 
 @dataclass(frozen=True)
@@ -923,16 +922,30 @@ def _encode_hf_texts(
     cap: int | None,
     add_eos: bool,
     eos_id: int | None,
+    num_proc: int = 1,
 ) -> list[list[int]]:
-    encodings = backend.encode_batch_fast(texts, add_special_tokens=False)
+    def _encode_chunk(chunk: list[str]) -> list[list[int]]:
+        encodings = backend.encode_batch_fast(chunk, add_special_tokens=False)
+        chunk_out: list[list[int]] = []
+        for enc in encodings:
+            ids = enc.ids
+            if cap is not None and len(ids) > cap:
+                ids = ids[:cap]
+            if add_eos:
+                ids = [*ids, eos_id]
+            chunk_out.append(ids)
+        return chunk_out
+
+    n = len(texts)
+    workers = min(max(1, num_proc), n // 32)
+    if workers <= 1:
+        return _encode_chunk(texts)
+    step = (n + workers - 1) // workers
+    chunks = [texts[i : i + step] for i in range(0, n, step)]
     out: list[list[int]] = []
-    for enc in encodings:
-        ids = enc.ids
-        if cap is not None and len(ids) > cap:
-            ids = ids[:cap]
-        if add_eos:
-            ids = [*ids, eos_id]
-        out.append(ids)
+    with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+        for chunk_ids in pool.map(_encode_chunk, chunks):
+            out.extend(chunk_ids)
     return out
 
 
@@ -979,10 +992,11 @@ def _encode_fallbacks(
     results: list[list[int] | np.ndarray | None] = [None] * nfb
     fb_threads = max(1, min(num_proc, (nfb + 7) // 8))
 
-    # Reason 2 (NFC trigger, only code points assigned in Python unicodedata, no literal added tokens): CPython's
-    # unicodedata matches Rust NFC by the Unicode Stability Policy. Already-NFC docs re-encode straight from ``raw_col``
-    # via ``row_indices`` without rebuilding an Arrow array. Reason 3 (contains code points unassigned in Python's
-    # unicodedata) delegates normalization to Rust's ``normalizer.normalize_str``.
+    # Reason 2 (NFC trigger with only code points assigned in Python unicodedata, no literal added tokens): a string
+    # already NFC in CPython's newer Unicode table is unchanged by HF tokenizers' older NFC table, so it re-encodes
+    # straight from ``raw_col`` via ``row_indices`` without copying. Any non-NFC reason-2 doc and any reason-3 doc
+    # delegates normalization to Rust's ``backend.normalizer.normalize_str`` so combining-mark ordering matches HF
+    # tokenizers bit-for-bit across Unicode versions.
     inplace_positions: list[int] = []
     inplace_row_ids: list[int] = []
     nfc_positions: list[int] = []
@@ -996,13 +1010,15 @@ def _encode_fallbacks(
             if unicodedata.is_normalized("NFC", text):
                 inplace_positions.append(pos)
                 inplace_row_ids.append(int(fb_indices[pos]))
-            else:
-                norm = unicodedata.normalize("NFC", text)
+            elif normalizer is not None:
+                norm = normalizer.normalize_str(text)
                 if norm:
                     nfc_positions.append(pos)
                     nfc_texts.append(norm)
                 else:
                     hf_positions.append(pos)
+            else:
+                hf_positions.append(pos)
         elif reason == 3 and normalizer is not None:
             norm = normalizer.normalize_str(texts[pos])
             if norm:
@@ -1159,9 +1175,20 @@ def _encode_fallbacks(
             lib.tok_result_destroy(sub_res)
 
     if hf_positions:
+        ndocs_total = len(raw_col)
+        if ndocs_total >= 100 and len(hf_positions) * 10 >= ndocs_total:
+            _warn_fallback_once(
+                "bpe:hf_row_fallback_high",
+                "Native BPE routed %d/%d rows (%.1f%%) to HuggingFace encode_batch_fast fallback.",
+                len(hf_positions),
+                ndocs_total,
+                100.0 * len(hf_positions) / ndocs_total,
+            )
         hf_texts = [texts[pos] for pos in hf_positions]
         for pos, ids in zip(
-            hf_positions, _encode_hf_texts(backend, hf_texts, cap=cap, add_eos=add_eos, eos_id=eos_id), strict=True
+            hf_positions,
+            _encode_hf_texts(backend, hf_texts, cap=cap, add_eos=add_eos, eos_id=eos_id, num_proc=num_proc),
+            strict=True,
         ):
             results[pos] = ids
 
@@ -1435,17 +1462,40 @@ def pack_bfd_arrow_table(
     col_specs: list[tuple[pa.DataType, bool, int]] = []
     for idx in range(ncols):
         col = table.column(idx).combine_chunks()
+        col_name = table.column_names[idx]
         is_large = pa.types.is_large_list(col.type)
         if not (is_large or pa.types.is_list(col.type)):
+            _warn_fallback_once(
+                f"pack:col_type:{col.type}",
+                "Native BFD pack requires list columns (got %s for %r); falling back to TRL packing.",
+                col.type,
+                col_name,
+            )
             return None
         val_arr = col.values
         if not pa.types.is_integer(val_arr.type):
+            _warn_fallback_once(
+                f"pack:val_type:{val_arr.type}",
+                "Native BFD pack requires integer list elements (got %s for %r); falling back to TRL packing.",
+                val_arr.type,
+                col_name,
+            )
             return None
         if col.null_count or val_arr.null_count:
+            _warn_fallback_once(
+                "pack:nulls",
+                "Native BFD pack does not support null values (column %r); falling back to TRL packing.",
+                col_name,
+            )
             return None
         if idx == 0:
             first_offsets = col.offsets
         elif not first_offsets.equals(col.offsets):
+            _warn_fallback_once(
+                "pack:offset_mismatch",
+                "Native BFD pack requires aligned list offsets across columns (%r differs); falling back to TRL packing.",
+                col_name,
+            )
             return None
         elem_size = val_arr.type.bit_width // 8
         cols.append(col)
@@ -1551,19 +1601,40 @@ def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
 
             col_specs: list[tuple[pa.DataType, bool, int]] = []
             for ci in range(ncols):
-                field_type = schema.field(ci).type
+                field = schema.field(ci)
+                field_type = field.type
                 is_large = pa.types.is_large_string(field_type)
                 if not (is_large or pa.types.is_string(field_type)):
+                    _warn_fallback_once(
+                        f"parquet:col_type:{field_type}",
+                        "Native Parquet reader requires string/large_string columns (got %s for %r); "
+                        "falling back to pyarrow.parquet.read_table.",
+                        field_type,
+                        field.name,
+                    )
                     return None
                 pq_col = pq_schema.column(ci)
                 if pq_col.max_repetition_level != 0 or pq_col.max_definition_level not in (0, 1):
+                    _warn_fallback_once(
+                        "parquet:nested",
+                        "Native Parquet reader does not support nested/repeated column %r; "
+                        "falling back to pyarrow.parquet.read_table.",
+                        field.name,
+                    )
                     return None
                 col_specs.append((field_type, is_large, int(pq_col.max_definition_level)))
 
             for rg_idx in range(md.num_row_groups):
                 rg = md.row_group(rg_idx)
                 for ci in range(ncols):
-                    if rg.column(ci).compression not in _PARQUET_COMPRESSIONS:
+                    comp = rg.column(ci).compression
+                    if comp not in _PARQUET_COMPRESSIONS:
+                        _warn_fallback_once(
+                            f"parquet:compression:{comp}",
+                            "Native Parquet reader does not support compression %s; "
+                            "falling back to pyarrow.parquet.read_table.",
+                            comp,
+                        )
                         return None
 
             buf = mm.read_buffer()
@@ -1646,6 +1717,12 @@ def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
                         nb = lib.pq_col_total_bytes(handle)
                         nn = lib.pq_col_null_count(handle)
                         if not is_large and nb > _MAX_I32_LIST_ELEMS:
+                            _warn_fallback_once(
+                                "parquet:int32_overflow",
+                                "Native Parquet chunk exceeds int32 string offsets (%d bytes); "
+                                "falling back to pyarrow.parquet.read_table.",
+                                nb,
+                            )
                             return None
                         offs = np.empty(nv + 1, dtype=np.int64 if is_large else np.int32)
                         data = np.empty(nb, dtype=np.uint8)

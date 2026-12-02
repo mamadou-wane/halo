@@ -36,6 +36,7 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.log import warn_once
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
     GigatokenTokenizerProxy,
@@ -271,13 +272,14 @@ def tokenize_dataset(
                 )
         else:
             tok_name = getattr(tokenizer, "name_or_path", "") or type(tokenizer).__name__
-            if tok_name not in _warned_slow_tokenizers:
-                _warned_slow_tokenizers.add(tok_name)
-                logger.warning(
-                    "Tokenizer %s (%s) has no fast backend_tokenizer; tokenizing via HuggingFace coordinated_map.",
-                    tok_name,
-                    type(tokenizer).__name__,
-                )
+            warn_once(
+                logger,
+                _warned_slow_tokenizers,
+                tok_name,
+                "Tokenizer %s (%s) has no fast backend_tokenizer; tokenizing via HuggingFace coordinated_map.",
+                tok_name,
+                type(tokenizer).__name__,
+            )
 
     if tokenized is None:
         tokenized = coordinated_map(

@@ -813,7 +813,11 @@ def test_native_compile_uses_portable_flags(tmp_path, monkeypatch):
     assert bulk_tok_mod._compile_native_units(compiler, paths[1:], out_so)
     assert out_so.is_file()
     assert captured
-    assert "-march=native" not in " ".join(captured[0])
+    cmd_str = " ".join(captured[0])
+    for flag in ("-march=", "-mcpu=", "-mtune="):
+        assert flag not in cmd_str, f"host-specific flag {flag} found in compile command: {cmd_str}"
+    for required in ("-O1", "-std=c11", "-fPIC", "-fvisibility=hidden", "-pthread", "-pipe"):
+        assert required in cmd_str
 
 
 def test_native_fallbacks_log_warnings_once(tmp_path, monkeypatch, caplog):
@@ -936,6 +940,41 @@ def test_native_fallbacks_log_warnings_once(tmp_path, monkeypatch, caplog):
                 is None
             )
         assert any("probe mismatch" in r.getMessage().lower() for r in caplog.records)
+
+        # 7) Native Parquet reader ineligible compression (ZSTD) and non-string column -> WARNING once each.
+        caplog.clear()
+        zstd_pq = tmp_path / "zstd.parquet"
+        pq.write_table(
+            pa.table({"text": pa.array(["hello", "world"], type=pa.string())}), str(zstd_pq), compression="ZSTD"
+        )
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.read_parquet_table_fast(str(zstd_pq), num_proc=2) is None
+        assert any("zstd" in r.getMessage().lower() and "pyarrow" in r.getMessage().lower() for r in caplog.records)
+
+        caplog.clear()
+        int_pq = tmp_path / "intcol.parquet"
+        pq.write_table(
+            pa.table({"text": pa.array(["hi"]), "num": pa.array([1], type=pa.int64())}),
+            str(int_pq),
+            compression="SNAPPY",
+        )
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.read_parquet_table_fast(str(int_pq), num_proc=2) is None
+        assert any("int64" in r.getMessage().lower() and "pyarrow" in r.getMessage().lower() for r in caplog.records)
+
+        # 8) Native BFD packer ineligible column type -> WARNING.
+        caplog.clear()
+        bad_pack_tbl = pa.table({"input_ids": pa.array(["not_a_list"], type=pa.string())})
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert (
+                bulk_tok_mod.pack_bfd_arrow_table(
+                    bad_pack_tbl, seq_length=16, batch_size=8, split_overflow=False, num_proc=1
+                )
+                is None
+            )
+        assert any(
+            "pack" in r.getMessage().lower() and "falling back" in r.getMessage().lower() for r in caplog.records
+        )
     finally:
         bulk_tok_mod._native_lib = orig_lib
         bulk_tok_mod._native_lib_attempted = orig_attempted
@@ -1012,30 +1051,70 @@ assert get_native_bpe_lib() is not None
 tok = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
 ref = pq.read_table({str(pq_path)!r})
 
+# Precompute reference pack before arming pthread_create failures.
+ref_ds = Dataset.from_dict({{"text": [f"doc {{i}} the quick brown fox" for i in range(600)]}})
+ref_tok_ds = bulk_tokenize_text_dataset(
+    ref_ds, tok, text_field="text", max_length=64, append_eos=True, truncate=False,
+    include_attention_mask=False, num_proc=4,
+)
+assert ref_tok_ds is not None
+ref_packed = pack_bfd_arrow_table(ref_tok_ds.data.table, seq_length=64, batch_size=200, split_overflow=False, num_proc=4)
+assert ref_packed is not None and ref_packed.num_rows > 0
+
 # Arm pthread_create failures right before exercising streaming Parquet, BPE encode, and BFD pack.
 Path({str(flag_file)!r}).write_text("1", encoding="utf-8")
 got = read_parquet_table_fast({str(pq_path)!r}, num_proc=4)
 assert got is not None and got.column("text").num_chunks > 1 and got.equals(ref)
 
-ds = Dataset.from_dict({{"text": [f"doc {{i}} the quick brown fox" for i in range(600)]}})
 tok_ds = bulk_tokenize_text_dataset(
-    ds, tok, text_field="text", max_length=64, append_eos=True, truncate=False,
+    ref_ds, tok, text_field="text", max_length=64, append_eos=True, truncate=False,
     include_attention_mask=False, num_proc=4,
 )
 assert tok_ds is not None and len(tok_ds) == 600
-expected = [[*tok(t, add_special_tokens=False)["input_ids"], tok.eos_token_id] for t in ds["text"]]
+expected = [[*tok(t, add_special_tokens=False)["input_ids"], tok.eos_token_id] for t in ref_ds["text"]]
 assert tok_ds["input_ids"] == expected
 
 packed = pack_bfd_arrow_table(tok_ds.data.table, seq_length=64, batch_size=200, split_overflow=False, num_proc=4)
-assert packed is not None and packed.num_rows > 0
+assert packed is not None and packed.equals(ref_packed)
 """,
         encoding="utf-8",
     )
+    # Precompile native library in parent so subprocess probe does not spend budget compiling from scratch.
+    assert bulk_tok_mod.get_native_bpe_lib() is not None
     env = os.environ.copy()
     env["LD_PRELOAD"] = str(shim_so)
     env["HALO_FAIL_PTHREAD_FLAG"] = str(flag_file)
-    proc = subprocess.run([sys.executable, str(probe_script)], env=env, capture_output=True, text=True, timeout=15)
+    proc = subprocess.run([sys.executable, str(probe_script)], env=env, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"probe failed (rc={proc.returncode}): {proc.stderr}"
+
+
+def test_reason2_nfc_fallback_matches_hf_normalizer_on_unicode_15_combining_marks():
+    """Reason-2 NFC fallback must use HF backend.normalizer.normalize_str rather than CPython's newer unicodedata
+    tables so combining marks added after HF tokenizers' Unicode version produce bit-identical token ids."""
+    tok = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+    # Combining marks added in Unicode 13+/15 (U+08CC, U+1E4EE) beside older combining marks (U+0619, U+0598):
+    # CPython 3.12 unicodedata.normalize('NFC', ...) reorders these pairs whereas HF tokenizers leaves them as-is.
+    tricky = [
+        "a\u08cc\u0619",
+        "a\u0598\U0001e4ee",
+        "prefix a\u08cc\u0619 suffix a\u0598\U0001e4ee",
+        "e\u0301 combined with a\u08cc\u0619",
+        "plain ascii control",
+    ]
+    ds = Dataset.from_dict({"text": tricky})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        tok,
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    expected = [[*tok.backend_tokenizer.encode(t, add_special_tokens=False).ids, tok.eos_token_id] for t in tricky]
+    assert got["input_ids"] == expected
 
 
 if __name__ == "__main__":
