@@ -36,7 +36,7 @@ def _padded_row_strides(lead_shape: tuple[int, ...], v_pad: int) -> tuple[int, .
     stride = v_pad
     for dim in reversed(lead_shape):
         strides.append(stride)
-        stride *= max(dim, 1)
+        stride *= dim
     strides.reverse()
     return tuple(strides)
 

@@ -129,7 +129,7 @@ After a refused load, restart a server at tensor-parallel size above 1 before lo
 At EP2 a trainer rank holds its 192 experts of every layer in the release's format beside the replicated non-expert weights: 181.8 GiB allocated before the first step, of the 267.7 a B300 offers. The rest is the micro-batch's. A step's training rows are its turn rows, one per assistant turn (`train_on_sampled_tokens`), so four trajectories of `max_turns: 2` give up to eight, each a prompt and one turn of at most `rollout_max_tokens` (2,048). Measured on the release (memory snapshot at an out-of-memory error, and the allocator's peaks per micro-batch), a micro-batch adds:
 
 - About 1.8 GiB per 1,000 tokens it forwards, held from its forward to its backward under reentrant checkpointing: each decoder layer's input (0.41) and the attention residuals' block states (0.31), and the DeepEP recompute cache, each MoE layer's received tokens and combined output, which the checkpoint recompute replays instead of dispatching again (1.06).
-- Inside each layer's backward, the bank dequantized for its GEMM (7.6 GiB for gate/up) and the two fused Triton attention residuals (see [Attention residuals](#architecture) for the width-4608 peak).
+- Inside each layer's backward, the bank dequantized for its GEMM (7.6 GiB for gate/up) and the two fused Triton attention residuals ([Attention residuals](#architecture)).
 - 8.9 GiB of FSDP2 all-gather outputs, the non-expert weights kept gathered from the forward to the backward.
 - Under the full-logits scorer, 8 bytes per logit held to the backward and up to 16 at the forward's peak: the head upcasts to fp32 before its softcap, whose `tanh` output and result stay. Four rows of 2,049 completion positions hold 12.3 GiB.
 
