@@ -50,6 +50,7 @@ from halo.model_loading.tokenizer_setup import (
 from halo.runtime.ranks import get_global_rank, get_global_world_size
 
 logger = logging.getLogger(__name__)
+_DEFAULT_COORDINATED_MAP = coordinated_map
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -241,6 +242,7 @@ def tokenize_dataset(
     if (
         config.mode == "text"
         and get_global_world_size() == 1
+        and coordinated_map is _DEFAULT_COORDINATED_MAP
         and (type(tokenizer) is GigatokenTokenizerProxy or hasattr(tokenizer, "backend_tokenizer"))
     ):
         op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"

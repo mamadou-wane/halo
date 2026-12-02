@@ -2,12 +2,25 @@
 #ifndef HALO_NATIVE_BPE_INTERNAL_H
 #define HALO_NATIVE_BPE_INTERNAL_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_EXPORT __attribute__((visibility("default")))
+#else
+#define HALO_EXPORT
+#endif
 
 /* Unicode class nibbles and NFC quick-check bits matching halo/data/pipeline/unicode_tables.py. */
 #define C_OTHER 0u
@@ -19,6 +32,7 @@
 #define C_LT 6u
 #define C_LM 7u
 #define C_LO 8u
+#define FLAG_DECOMPOSABLE 0x10u
 #define FLAG_UNASSIGNED_PY 0x20u
 #define FLAG_CCC_NONZERO 0x40u
 #define FLAG_NFC_UNSAFE 0x80u
@@ -43,6 +57,20 @@ static const uint8_t ASCII_CLASS[128] = {
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0,
 };
 
+static inline void hint_hugepage(void *ptr, size_t len) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ptr && len >= (2u << 20)) {
+        uintptr_t p = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
+        uintptr_t end = (uintptr_t)ptr + len;
+        if (end > p) madvise((void *)p, end - p, MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+static inline bool is_ascii_letter(uint8_t b) { return (uint8_t)((b | 0x20u) - 'a') < 26u; }
 static inline bool is_letter(uint8_t c) { return c >= C_LU; }
 static inline bool is_upper_like(uint8_t c) {
     return c == C_LU || c == C_LT || c == C_LM || c == C_LO || c == C_MARK;
@@ -77,6 +105,16 @@ static inline uint64_t load_le_small(const uint8_t *p, size_t n) {
         default: break;
     }
     return v;
+}
+
+/* Branchless 1-load LE read for n in [1..8] when at least 8 bytes remain in the document buffer. */
+static inline uint64_t load_le_small_safe(const uint8_t *p, size_t n, const uint8_t *buf_end) {
+    if (__builtin_expect((size_t)(buf_end - p) >= 8u, 1)) {
+        uint64_t raw;
+        memcpy(&raw, p, 8);
+        return raw & (UINT64_MAX >> (64u - (unsigned)(n << 3)));
+    }
+    return load_le_small(p, n);
 }
 
 static inline bool bytes_eq(const uint8_t *a, const uint8_t *b, size_t n) {
@@ -198,11 +236,41 @@ static inline void i64_push(I64Buf *b, int64_t v) {
 }
 static inline void i64_free(I64Buf *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
 
-/* Parallel-for helper (defined in native_bpe_init.c). */
+/* Parallel-for helper (defined in native_bpe_json.c). */
 typedef void (*WorkerFn)(int32_t tid, void *ctx);
 void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx);
 
-/* Flat read-only hash map: byte slice -> token ID (16 bytes/slot, <=33% load). */
+/* Minimal RFC-8259 JSON cursor (defined in native_bpe_json.c). */
+typedef struct {
+    const char *s;
+    size_t len;
+    size_t pos;
+} JsonCursor;
+
+static inline void jc_skip_ws(JsonCursor *c) {
+    while (c->pos < c->len) {
+        unsigned char ch = (unsigned char)c->s[c->pos];
+        if (ch <= ' ' && (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t')) ++c->pos;
+        else break;
+    }
+}
+
+static inline int hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+bool jc_parse_string(JsonCursor *c, U8Buf *out);
+bool jc_parse_int(JsonCursor *c, int64_t *val);
+bool jc_parse_bool(JsonCursor *c, bool *val);
+bool jc_is_null(JsonCursor *c);
+bool jc_skip_value(JsonCursor *c);
+bool decode_byte_level(const uint8_t *utf8, size_t len, U8Buf *out);
+void ensure_byte_level_inv(void);
+
+/* Flat read-only hash map: byte slice -> token ID (16 bytes/slot, <=60% load). */
 typedef struct {
     uint32_t hash32;
     uint32_t offset;
@@ -297,6 +365,46 @@ typedef struct {
     I32Buf touched;
 } HeapScratch;
 
+/* Thread-local L2-resident 1-way direct-mapped caches (1+2-token branchless emit; 320 KB/core). */
+#define FC_BITS 13u
+#define FC_SLOTS (1u << FC_BITS)
+#define FC_MAX_ID 0x00FFFFFFu
+
+typedef struct {
+    uint64_t key8;
+    uint32_t len_id0; /* top 8 bits = len (2..8; 0 = empty), low 24 bits = id0 */
+    int32_t id1;      /* -1 for 1-token piece, >= 0 for 2-token piece */
+} FastPieceSlot;
+
+#define FLC_BITS 12u
+#define FLC_SLOTS (1u << FLC_BITS)
+
+typedef struct {
+    uint64_t k0;
+    uint64_t k1;
+    uint32_t len_id0; /* top 8 bits = len (9..16; 0 = empty), low 24 bits = id0 */
+    int32_t id1;      /* -1 for 1-token piece, >= 0 for 2-token piece */
+} FastLongSlot;
+
+#define WC_SLOTS 4096u
+#define WC_MASK (WC_SLOTS - 1u)
+#define WC_MAX_KEY 64u
+#define WC_MAX_ARENA (2u * 1024u * 1024u)
+
+typedef struct {
+    uint64_t hash;
+    uint64_t key_data;
+    int32_t val_data;
+    uint16_t key_len;
+    uint16_t val_len;
+} WordCacheEntry;
+
+typedef struct {
+    WordCacheEntry *slots;
+    U8Buf key_arena;
+    I32Buf val_arena;
+} WordCache;
+
 typedef struct {
     uint32_t offset;
     uint32_t len;
@@ -309,6 +417,12 @@ typedef struct {
     int32_t sp_ascii_to_id[128];
     uint8_t sp_break_before_space[128];
     uint8_t *uclass;  /* 0x110000 bytes */
+    uint32_t *nfc_ccc_slots;
+    size_t nfc_ccc_mask;
+    uint32_t *nfc_no_slots;
+    size_t nfc_no_mask;
+    uint64_t *nfc_pair_slots;
+    size_t nfc_pair_mask;
     U8Buf added_arena;
     AddedLit *added_lits;
     size_t added_count;
@@ -331,6 +445,8 @@ typedef struct {
     bool fuse_unk;
 } BpeModel;
 
+void load_nfc_detail_tables(BpeModel *m, const uint8_t *blob, size_t blob_len);
+
 static inline uint8_t cp_raw(const BpeModel *m, uint32_t cp) {
     return cp < 0x110000 ? m->uclass[cp] : 0;
 }
@@ -338,10 +454,224 @@ static inline uint8_t cp_class(const BpeModel *m, uint32_t cp) {
     return cp_raw(m, cp) & 0x0Fu;
 }
 
-/* Canonical-vocab marker (defined in native_bpe_encode.c). */
-void bpe_mark_canonical_parallel(BpeModel *m, int32_t num_threads);
+static inline uint8_t nfc_get_ccc(const BpeModel *m, uint32_t cp) {
+    size_t pos = ((size_t)(cp * 2654435761u)) & m->nfc_ccc_mask;
+    while (m->nfc_ccc_slots[pos] != 0) {
+        uint32_t entry = m->nfc_ccc_slots[pos];
+        if ((entry >> 8) == cp) return (uint8_t)(entry & 0xFFu);
+        pos = (pos + 1u) & m->nfc_ccc_mask;
+    }
+    return 0;
+}
 
-/* Pre-tokenizer and fallback scanner (defined in native_bpe_regex.c). */
+static inline bool nfc_is_no(const BpeModel *m, uint32_t cp) {
+    uint32_t want = cp | 0x80000000u;
+    size_t pos = ((size_t)(cp * 2654435761u)) & m->nfc_no_mask;
+    while (m->nfc_no_slots[pos] != 0) {
+        if (m->nfc_no_slots[pos] == want) return true;
+        pos = (pos + 1u) & m->nfc_no_mask;
+    }
+    return false;
+}
+
+static inline bool nfc_can_compose(const BpeModel *m, uint32_t a, uint32_t b) {
+    uint64_t want = (((uint64_t)a) << 21) | (uint64_t)b | (1ULL << 63);
+    size_t pos = (size_t)(hash_u64(want) & m->nfc_pair_mask);
+    while (m->nfc_pair_slots[pos] != 0) {
+        if (m->nfc_pair_slots[pos] == want) return true;
+        pos = (pos + 1u) & m->nfc_pair_mask;
+    }
+    return false;
+}
+
+/* Exact zero-false-negative UAX #15 NFC step check for a single non-ASCII code point. */
+static inline bool nfc_step_check(
+    const BpeModel *m,
+    uint32_t cp,
+    uint8_t raw,
+    int32_t *last_starter,
+    bool *last_decomp,
+    uint8_t *last_ccc
+) {
+    if (__builtin_expect((raw & (FLAG_CCC_NONZERO | FLAG_NFC_UNSAFE)) == 0, 1)) {
+        *last_starter = (int32_t)cp;
+        *last_decomp = (raw & FLAG_DECOMPOSABLE) != 0;
+        *last_ccc = 0;
+        return true;
+    }
+    if (!m->nfc_ccc_slots) {
+        bool cur_ccc = (raw & FLAG_CCC_NONZERO) != 0;
+        if ((raw & FLAG_NFC_UNSAFE) || (cur_ccc && *last_ccc != 0)) return false;
+        *last_ccc = cur_ccc ? 1 : 0;
+        return true;
+    }
+    if ((raw & FLAG_NFC_UNSAFE) && nfc_is_no(m, cp)) return false;
+    uint8_t ccc = nfc_get_ccc(m, cp);
+    if (ccc != 0) {
+        if (*last_decomp) return false;
+        if (*last_ccc > ccc) return false;
+        if ((raw & FLAG_NFC_UNSAFE) && (*last_ccc == 0 || *last_ccc < ccc) &&
+            *last_starter >= 0 && nfc_can_compose(m, (uint32_t)*last_starter, cp)) {
+            return false;
+        }
+        *last_ccc = ccc;
+        return true;
+    }
+    if (*last_ccc == 0 && (raw & FLAG_NFC_UNSAFE) && *last_starter >= 0) {
+        uint32_t ls = (uint32_t)*last_starter;
+        if (cp >= 0x1161u && cp <= 0x1175u && ls >= 0x1100u && ls <= 0x1112u) return false;
+        if (cp >= 0x11A8u && cp <= 0x11C2u && ls >= 0xAC00u && ls <= 0xD7A3u && ((ls - 0xAC00u) % 28u) == 0) {
+            return false;
+        }
+        if (*last_decomp || nfc_can_compose(m, ls, cp)) return false;
+    }
+    *last_starter = (int32_t)cp;
+    *last_decomp = (raw & FLAG_DECOMPOSABLE) != 0;
+    *last_ccc = 0;
+    return true;
+}
+
+static inline bool match_added_at(const BpeModel *m, const uint8_t *s, size_t len, size_t i) {
+    uint8_t b = s[i];
+    if (m->has_added_1byte && m->added_1byte[b]) return true;
+    if (i + 1 < len) {
+        uint8_t b1 = s[i + 1];
+        uint32_t pair = (((uint32_t)b) << 8) | b1;
+        if (m->added_2byte[pair >> 3] & (1u << (pair & 7))) {
+            const uint8_t *arena = m->added_arena.data;
+            for (size_t k = 0; k < m->added_count; ++k) {
+                uint32_t l = m->added_lits[k].len;
+                const uint8_t *lit = arena + m->added_lits[k].offset;
+                if (l >= 2 && lit[0] == b && lit[1] == b1 && l <= len - i && bytes_eq(s + i, lit, l)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool has_added_from(const BpeModel *m, const uint8_t *s, size_t len, size_t start) {
+    if (m->added_count == 0) return false;
+    if (m->single_added_byte >= 0) {
+        uint8_t target = (uint8_t)m->single_added_byte;
+        size_t i = start;
+        while (i < len) {
+            const void *hit = memchr(s + i, target, len - i);
+            if (!hit) return false;
+            size_t pos = (size_t)((const uint8_t *)hit - s);
+            if (match_added_at(m, s, len, pos)) return true;
+            i = pos + 1;
+        }
+        return false;
+    }
+    for (size_t i = start; i < len; ++i) {
+        if (m->added_first[s[i]] && match_added_at(m, s, len, i)) return true;
+    }
+    return false;
+}
+
+static inline int fallback_reason_tail(const BpeModel *m, const uint8_t *s, size_t len, size_t start, bool check_nfc) {
+    if (has_added_from(m, s, len, start)) return 1;
+    if (check_nfc) {
+        size_t i = start;
+        while (i < len) {
+            if (s[i] < 0x80) { ++i; continue; }
+            uint32_t cp = 0;
+            i += decode_utf8(s + i, len - i, &cp);
+            if (cp_raw(m, cp) & FLAG_UNASSIGNED_PY) return 3;
+        }
+    }
+    return 2;
+}
+
+/* Shared encode context between native_bpe_encode.c (setup/cold) and native_bpe_hot.c (hot loop). */
+typedef struct {
+    int64_t row_start;
+    int64_t num_rows;
+    const void *offsets_ptr;
+    int offsets_is_i64;
+    int64_t array_offset;
+    const uint8_t *data_ptr;
+    const uint8_t *validity_ptr;
+} ArrowStrChunk;
+
+typedef struct {
+    int32_t slab_id;
+    size_t slab_offset;
+    size_t num_tokens;
+    int64_t start_row;
+    size_t num_rows;
+    I64Buf fallbacks;
+    U8Buf fallback_reasons;
+} TokChunk;
+
+typedef struct {
+    int64_t num_docs;
+    int64_t native_tokens;
+    I32Buf *slabs;
+    int32_t num_slabs;
+    int32_t *all_lengths;
+    TokChunk *chunks;
+    size_t num_chunks;
+    I64Buf fallback_indices;
+    U8Buf fallback_reasons;
+} TokenizeRunResult;
+
+typedef struct {
+    const BpeModel *m;
+    const ArrowStrChunk *in_chunks;
+    int32_t num_in_chunks;
+    int64_t total_rows;
+    const int64_t *row_indices;
+    int32_t cap;
+    bool add_eos;
+    int32_t eos_id;
+    bool check_nfc;
+    int64_t chunk_size;
+    int64_t num_chunks;
+    int64_t est_bytes_per_thread;
+    I32Buf *slabs;
+    int32_t *all_lengths;
+    TokChunk *chunks;
+    _Atomic int64_t next_chunk;
+} EncodeCtx;
+
+/* Lazy NFC state for fused single-pass cl100k scanning (cold helpers live in native_bpe_regex.c). */
+typedef struct {
+    size_t non_ascii_end;
+    int32_t last_starter;
+    bool last_decomp;
+    uint8_t last_ccc;
+} LazyNfcState;
+
+/* Internal cross-TU functions (hidden visibility when compiled with -fvisibility=hidden). */
+void bpe_mark_canonical_parallel(BpeModel *m, int32_t num_threads);
+void bpe_heap_run(const BpeModel *m, HeapScratch *hs);
+void encode_doc_general(
+    const BpeModel *m, const uint8_t *s, size_t len, WordCache *cache, I32Buf *out, HeapScratch *hs
+);
+void encode_worker_hot(int32_t tid, void *arg);
+
+int bpe_check_utf8_nfc(
+    const BpeModel *m, const uint8_t *s, size_t len, size_t cp_start, size_t cp_end,
+    uint32_t cp, uint8_t raw, bool do_nfc, LazyNfcState *st
+);
+int bpe_consume_letters_checked(
+    const BpeModel *m, const uint8_t *s, size_t len, size_t *cur_ptr, bool do_nfc, LazyNfcState *st
+);
+int bpe_consume_not_s_l_n_checked(
+    const BpeModel *m, const uint8_t *s, size_t len, size_t *cur_ptr,
+    bool has_sab, uint8_t sab, bool do_nfc, LazyNfcState *st
+);
+int bpe_check_span_nfc(
+    const BpeModel *m, const uint8_t *s, size_t len, size_t start, size_t end, bool do_nfc, LazyNfcState *st
+);
+int bpe_next_piece_cl100k_nonascii(
+    const BpeModel *m, const uint8_t *s, size_t len, size_t i,
+    bool has_sab, uint8_t sab, bool do_nfc, LazyNfcState *st, size_t *out_end
+);
+
 int bpe_doc_needs_fallback(const BpeModel *m, const uint8_t *s, size_t len, bool check_nfc);
 size_t bpe_next_piece_cl100k(const BpeModel *m, const uint8_t *s, size_t len, size_t i);
 size_t bpe_next_piece_o200k(const BpeModel *m, const uint8_t *s, size_t len, size_t i);

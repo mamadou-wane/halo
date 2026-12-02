@@ -1,62 +1,5 @@
-/* Native C11 BPE model loader, JSON parser, hash tables, and pthread parallel-for helper. */
+/* Native C11 BPE model loader and compact hash tables. */
 #include "native_bpe_internal.h"
-
-typedef struct { WorkerFn fn; void *ctx; int32_t tid; } ThreadArg;
-
-static void *pthread_trampoline(void *p) {
-    ThreadArg *a = (ThreadArg *)p;
-    a->fn(a->tid, a->ctx);
-    return NULL;
-}
-
-void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx) {
-    if (nthreads <= 1) {
-        fn(0, ctx);
-        return;
-    }
-    pthread_t *ths = (pthread_t *)malloc((size_t)(nthreads - 1) * sizeof(pthread_t));
-    ThreadArg *args = (ThreadArg *)malloc((size_t)(nthreads - 1) * sizeof(ThreadArg));
-    for (int32_t t = 1; t < nthreads; ++t) {
-        args[t - 1].fn = fn;
-        args[t - 1].ctx = ctx;
-        args[t - 1].tid = t;
-        pthread_create(&ths[t - 1], NULL, pthread_trampoline, &args[t - 1]);
-    }
-    fn(0, ctx);
-    for (int32_t t = 1; t < nthreads; ++t) pthread_join(ths[t - 1], NULL);
-    free(ths);
-    free(args);
-}
-
-/* GPT-2 ByteLevel inverse table: Unicode code point (0..511) -> raw byte (0..255), or -1. */
-static int16_t g_bl_inv[512];
-static pthread_once_t g_bl_once = PTHREAD_ONCE_INIT;
-
-static void init_byte_level_inv(void) {
-    for (int i = 0; i < 512; ++i) g_bl_inv[i] = -1;
-    int n = 0;
-    for (int b = 0; b < 256; ++b) {
-        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
-            g_bl_inv[b] = (int16_t)b;
-        } else {
-            g_bl_inv[256 + n] = (int16_t)b;
-            ++n;
-        }
-    }
-}
-
-static bool decode_byte_level(const uint8_t *utf8, size_t len, U8Buf *out) {
-    out->len = 0;
-    u8_reserve(out, len);
-    size_t i = 0;
-    while (i < len) {
-        uint32_t cp = 0;
-        i += decode_utf8(utf8 + i, len - i, &cp);
-        if (cp >= 512 || g_bl_inv[cp] < 0) return false;
-        out->data[out->len++] = (uint8_t)g_bl_inv[cp];
-    }
-    return true;
-}
 
 static void vocab_init(VocabMap *v, size_t initial_cap, size_t arena_reserve) {
     size_t cap = 1024;
@@ -93,7 +36,8 @@ static void vocab_rehash(VocabMap *v) {
 }
 
 static void vocab_insert(VocabMap *v, const uint8_t *data, uint32_t len, int32_t id) {
-    if ((v->count + 1) * 3 >= v->cap) vocab_rehash(v);
+    /* <=60% load keeps 151k-entry vocabs in 262k slots (4 MB instead of 8 MB) for higher L3 residency. */
+    if ((v->count + 1) * 5 >= v->cap * 3) vocab_rehash(v);
     uint64_t h = hash_bytes(data, len);
     uint32_t t = tag32(h);
     size_t pos = h & v->mask;
@@ -155,7 +99,8 @@ static void merges_rehash(MergeMap *m) {
 }
 
 static void merges_insert(MergeMap *m, int32_t a, int32_t b, uint32_t rank, int32_t merged_id) {
-    if ((m->count + 1) * 2 >= m->cap) merges_rehash(m);
+    /* <=60% load keeps 151k merges in 262k slots (4 MB instead of 8 MB). */
+    if ((m->count + 1) * 5 >= m->cap * 3) merges_rehash(m);
     uint64_t key = (((uint64_t)(uint32_t)a) << 32) | (uint32_t)b;
     size_t pos = hash_u64(key) & m->mask;
     while (m->slots[pos].key != UINT64_MAX) {
@@ -174,183 +119,6 @@ static void merges_insert(MergeMap *m, int32_t a, int32_t b, uint32_t rank, int3
     ++m->count;
 }
 
-/* Minimal RFC-8259 JSON cursor. */
-typedef struct {
-    const char *s;
-    size_t len;
-    size_t pos;
-} JsonCursor;
-
-static inline void jc_skip_ws(JsonCursor *c) {
-    while (c->pos < c->len) {
-        char ch = c->s[c->pos];
-        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ++c->pos;
-        else break;
-    }
-}
-
-static inline int hex_val(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-}
-
-static inline void append_utf8(U8Buf *out, uint32_t cp) {
-    if (cp < 0x80) {
-        u8_push(out, (uint8_t)cp);
-    } else if (cp < 0x800) {
-        u8_push(out, (uint8_t)(0xC0 | (cp >> 6)));
-        u8_push(out, (uint8_t)(0x80 | (cp & 0x3F)));
-    } else if (cp < 0x10000) {
-        u8_push(out, (uint8_t)(0xE0 | (cp >> 12)));
-        u8_push(out, (uint8_t)(0x80 | ((cp >> 6) & 0x3F)));
-        u8_push(out, (uint8_t)(0x80 | (cp & 0x3F)));
-    } else {
-        u8_push(out, (uint8_t)(0xF0 | (cp >> 18)));
-        u8_push(out, (uint8_t)(0x80 | ((cp >> 12) & 0x3F)));
-        u8_push(out, (uint8_t)(0x80 | ((cp >> 6) & 0x3F)));
-        u8_push(out, (uint8_t)(0x80 | (cp & 0x3F)));
-    }
-}
-
-static bool jc_parse_string(JsonCursor *c, U8Buf *out) {
-    jc_skip_ws(c);
-    if (c->pos >= c->len || c->s[c->pos] != '"') return false;
-    ++c->pos;
-    out->len = 0;
-    while (c->pos < c->len) {
-        char ch = c->s[c->pos++];
-        if (ch == '"') return true;
-        if (ch != '\\') {
-            u8_push(out, (uint8_t)ch);
-            continue;
-        }
-        if (c->pos >= c->len) return false;
-        char e = c->s[c->pos++];
-        switch (e) {
-            case '"': u8_push(out, '"'); break;
-            case '\\': u8_push(out, '\\'); break;
-            case '/': u8_push(out, '/'); break;
-            case 'b': u8_push(out, '\b'); break;
-            case 'f': u8_push(out, '\f'); break;
-            case 'n': u8_push(out, '\n'); break;
-            case 'r': u8_push(out, '\r'); break;
-            case 't': u8_push(out, '\t'); break;
-            case 'u': {
-                if (c->pos + 4 > c->len) return false;
-                int h0 = hex_val(c->s[c->pos]), h1 = hex_val(c->s[c->pos + 1]),
-                    h2 = hex_val(c->s[c->pos + 2]), h3 = hex_val(c->s[c->pos + 3]);
-                if ((h0 | h1 | h2 | h3) < 0) return false;
-                uint32_t u = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-                c->pos += 4;
-                if (u >= 0xD800 && u <= 0xDBFF && c->pos + 6 <= c->len &&
-                    c->s[c->pos] == '\\' && c->s[c->pos + 1] == 'u') {
-                    int l0 = hex_val(c->s[c->pos + 2]), l1 = hex_val(c->s[c->pos + 3]),
-                        l2 = hex_val(c->s[c->pos + 4]), l3 = hex_val(c->s[c->pos + 5]);
-                    if ((l0 | l1 | l2 | l3) >= 0) {
-                        uint32_t low = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
-                        if (low >= 0xDC00 && low <= 0xDFFF) {
-                            u = 0x10000u + (((u - 0xD800u) << 10) | (low - 0xDC00u));
-                            c->pos += 6;
-                        }
-                    }
-                }
-                append_utf8(out, u);
-                break;
-            }
-            default: return false;
-        }
-    }
-    return false;
-}
-
-static bool jc_parse_int(JsonCursor *c, int64_t *val) {
-    jc_skip_ws(c);
-    if (c->pos >= c->len) return false;
-    bool neg = false;
-    if (c->s[c->pos] == '-') { neg = true; ++c->pos; }
-    if (c->pos >= c->len || c->s[c->pos] < '0' || c->s[c->pos] > '9') return false;
-    int64_t v = 0;
-    while (c->pos < c->len && c->s[c->pos] >= '0' && c->s[c->pos] <= '9') {
-        v = v * 10 + (c->s[c->pos++] - '0');
-    }
-    *val = neg ? -v : v;
-    return true;
-}
-
-static bool jc_parse_bool(JsonCursor *c, bool *val) {
-    jc_skip_ws(c);
-    if (c->pos + 4 <= c->len && memcmp(c->s + c->pos, "true", 4) == 0) {
-        c->pos += 4;
-        *val = true;
-        return true;
-    }
-    if (c->pos + 5 <= c->len && memcmp(c->s + c->pos, "false", 5) == 0) {
-        c->pos += 5;
-        *val = false;
-        return true;
-    }
-    return false;
-}
-
-static bool jc_is_null(JsonCursor *c) {
-    jc_skip_ws(c);
-    if (c->pos + 4 <= c->len && memcmp(c->s + c->pos, "null", 4) == 0) {
-        c->pos += 4;
-        return true;
-    }
-    return false;
-}
-
-static bool jc_skip_value(JsonCursor *c) {
-    jc_skip_ws(c);
-    if (c->pos >= c->len) return false;
-    char ch = c->s[c->pos];
-    if (ch == '"') {
-        ++c->pos;
-        while (c->pos < c->len) {
-            char sc = c->s[c->pos++];
-            if (sc == '\\') {
-                if (c->pos >= c->len) return false;
-                ++c->pos;
-            } else if (sc == '"') {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (ch == '{' || ch == '[') {
-        int depth = 1;
-        ++c->pos;
-        while (c->pos < c->len && depth > 0) {
-            char sc = c->s[c->pos++];
-            if (sc == '"') {
-                while (c->pos < c->len) {
-                    char q = c->s[c->pos++];
-                    if (q == '\\') {
-                        if (c->pos >= c->len) return false;
-                        ++c->pos;
-                    } else if (q == '"') {
-                        break;
-                    }
-                }
-            } else if (sc == '{' || sc == '[') {
-                ++depth;
-            } else if (sc == '}' || sc == ']') {
-                --depth;
-            }
-        }
-        return depth == 0;
-    }
-    while (c->pos < c->len) {
-        char sc = c->s[c->pos];
-        if (sc == ',' || sc == '}' || sc == ']' || sc == ' ' || sc == '\t' || sc == '\n' || sc == '\r') break;
-        ++c->pos;
-    }
-    return true;
-}
-
 static inline bool buf_eq_lit(const U8Buf *b, const char *lit) {
     size_t n = strlen(lit);
     return b->len == n && (n == 0 || memcmp(b->data, lit, n) == 0);
@@ -366,35 +134,43 @@ static uint64_t fnv1a_added(int64_t id, const uint8_t *s, size_t len) {
     return h;
 }
 
-int64_t bpe_model_vocab_count(void *handle) { return ((const BpeModel *)handle)->raw_vocab_count; }
-int64_t bpe_model_added_count(void *handle) { return ((const BpeModel *)handle)->raw_added_count; }
-uint64_t bpe_model_added_fingerprint(void *handle) { return ((const BpeModel *)handle)->added_fingerprint; }
+HALO_EXPORT int64_t bpe_model_vocab_count(void *handle) { return ((const BpeModel *)handle)->raw_vocab_count; }
+HALO_EXPORT int64_t bpe_model_added_count(void *handle) { return ((const BpeModel *)handle)->raw_added_count; }
+HALO_EXPORT uint64_t bpe_model_added_fingerprint(void *handle) { return ((const BpeModel *)handle)->added_fingerprint; }
 
-void bpe_destroy(void *handle) {
+HALO_EXPORT void bpe_destroy(void *handle) {
     if (!handle) return;
     BpeModel *m = (BpeModel *)handle;
     vocab_free(&m->vocab);
     merges_free(&m->merges);
     free(m->uclass);
+    free(m->nfc_ccc_slots);
+    free(m->nfc_no_slots);
+    free(m->nfc_pair_slots);
     u8_free(&m->added_arena);
     free(m->added_lits);
     free(m);
 }
 
 /* Parse tokenizer.json directly; verifies model BPE fields and added_tokens flags inline without Python json.loads. */
-void *bpe_create(
+HALO_EXPORT void *bpe_create(
     const char *json_str,
     size_t json_len,
     const uint8_t *uclass_table,
+    const uint8_t *nfc_detail_blob,
+    size_t nfc_detail_len,
     int regex_kind,
     int is_byte_level,
     int needs_nfc,
     int num_threads
 ) {
-    pthread_once(&g_bl_once, init_byte_level_inv);
+    ensure_byte_level_inv();
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
     m->uclass = (uint8_t *)malloc(0x110000);
     memcpy(m->uclass, uclass_table, 0x110000);
+    if (needs_nfc && nfc_detail_blob && nfc_detail_len > 0) {
+        load_nfc_detail_tables(m, nfc_detail_blob, nfc_detail_len);
+    }
     m->regex_kind = regex_kind;
     m->is_byte_level = is_byte_level != 0;
     m->needs_nfc = needs_nfc != 0;
@@ -597,7 +373,7 @@ void *bpe_create(
         JsonCursor mcur = {json_str, json_len, merges_pos};
         jc_skip_ws(&mcur);
         if (mcur.pos >= mcur.len || mcur.s[mcur.pos++] != '[') goto fail;
-        size_t est_m = m->vocab.count * 2;
+        size_t est_m = (m->vocab.count * 5) / 3 + 1024;
         if (est_m < 2048) est_m = 2048;
         if (est_m > (1u << 20)) est_m = 1u << 20;
         merges_init(&m->merges, est_m);

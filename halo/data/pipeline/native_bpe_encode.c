@@ -1,41 +1,7 @@
-/* Native C11 BPE regex pre-tokenizers, merge engine, canonical marker, and Arrow encode/materialize. */
+/* Native C11 BPE heap/general fallback engine, canonical marker, and multi-chunk Arrow orchestration. */
 #include "native_bpe_internal.h"
 
-/* Thread-local L2-resident word cache for out-of-vocab / multi-token pieces. */
-#define WC_SLOTS 4096u
-#define WC_MASK (WC_SLOTS - 1u)
-#define WC_MAX_KEY 64u
-#define WC_MAX_ARENA (1024u * 1024u)
-
-typedef struct {
-    uint64_t hash;
-    uint64_t key_data;
-    int32_t val_data;
-    uint16_t key_len;
-    uint16_t val_len;
-} WordCacheEntry;
-
-typedef struct {
-    WordCacheEntry *slots;
-    U8Buf key_arena;
-    I32Buf val_arena;
-} WordCache;
-
-static void wc_init(WordCache *c) {
-    c->slots = (WordCacheEntry *)calloc(WC_SLOTS, sizeof(WordCacheEntry));
-    memset(&c->key_arena, 0, sizeof(c->key_arena));
-    memset(&c->val_arena, 0, sizeof(c->val_arena));
-    u8_reserve(&c->key_arena, 64 * 1024);
-    i32_reserve(&c->val_arena, 16 * 1024);
-}
-
-static void wc_free(WordCache *c) {
-    free(c->slots);
-    u8_free(&c->key_arena);
-    i32_free(&c->val_arena);
-}
-
-static inline bool wc_lookup(const WordCache *c, const uint8_t *ptr, uint32_t len, uint64_t h, I32Buf *out) {
+static inline bool wc_lookup_buf(const WordCache *c, const uint8_t *ptr, uint32_t len, uint64_t h, I32Buf *out) {
     const WordCacheEntry *e = &c->slots[h & WC_MASK];
     if (e->hash != h || e->key_len != len) return false;
     if (len <= 8) {
@@ -51,7 +17,9 @@ static inline bool wc_lookup(const WordCache *c, const uint8_t *ptr, uint32_t le
     return true;
 }
 
-static inline void wc_store(WordCache *c, const uint8_t *ptr, uint32_t len, uint64_t h, const int32_t *ids, size_t n) {
+static inline void wc_store_buf(
+    WordCache *c, const uint8_t *ptr, uint32_t len, uint64_t h, const int32_t *ids, size_t n
+) {
     if (len > WC_MAX_KEY || n == 0 || n > 65535) return;
     if (c->key_arena.len + len > WC_MAX_ARENA || c->val_arena.len + n > WC_MAX_ARENA / sizeof(int32_t)) {
         memset(c->slots, 0, WC_SLOTS * sizeof(WordCacheEntry));
@@ -156,7 +124,7 @@ static inline void bpe_short(const BpeModel *m, int32_t *syms, size_t *n_ptr) {
     *n_ptr = n;
 }
 
-static void bpe_heap(const BpeModel *m, HeapScratch *hs) {
+void bpe_heap_run(const BpeModel *m, HeapScratch *hs) {
     const size_t n = hs->syms.len;
     if (n < 2) return;
     i32_reserve(&hs->prev, n);
@@ -235,25 +203,26 @@ static inline void emit_byte_level_piece(
         return;
     }
     uint64_t h = hash_bytes(ptr, len);
+    if (len <= WC_MAX_KEY && wc_lookup_buf(cache, ptr, (uint32_t)len, h, out)) return;
     int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h);
     if (direct >= 0) {
+        if (len <= WC_MAX_KEY) wc_store_buf(cache, ptr, (uint32_t)len, h, &direct, 1);
         i32_push(out, direct);
         return;
     }
-    if (len <= WC_MAX_KEY && wc_lookup(cache, ptr, (uint32_t)len, h, out)) return;
     if (len <= 64) {
         int32_t syms[64];
         size_t n = len;
         for (size_t i = 0; i < len; ++i) syms[i] = m->byte_to_id[ptr[i]];
         bpe_short(m, syms, &n);
-        wc_store(cache, ptr, (uint32_t)len, h, syms, n);
+        wc_store_buf(cache, ptr, (uint32_t)len, h, syms, n);
         if (n == 1) i32_push(out, syms[0]);
         else i32_append(out, syms, n);
     } else {
         i32_reserve(&hs->syms, len);
         hs->syms.len = len;
         for (size_t i = 0; i < len; ++i) hs->syms.data[i] = m->byte_to_id[ptr[i]];
-        bpe_heap(m, hs);
+        bpe_heap_run(m, hs);
         i32_append(out, hs->syms.data, hs->syms.len);
     }
 }
@@ -265,7 +234,7 @@ static void emit_sp_piece(
     uint64_t h = 0;
     if (len <= WC_MAX_KEY) {
         h = hash_bytes(s, len);
-        if (wc_lookup(cache, s, (uint32_t)len, h, out)) return;
+        if (wc_lookup_buf(cache, s, (uint32_t)len, h, out)) return;
     }
     hs->syms.len = 0;
     i32_reserve(&hs->syms, len);
@@ -309,15 +278,15 @@ static void emit_sp_piece(
         bpe_short(m, hs->syms.data, &n);
         hs->syms.len = n;
     } else {
-        bpe_heap(m, hs);
+        bpe_heap_run(m, hs);
         n = hs->syms.len;
     }
-    if (len <= WC_MAX_KEY && n > 0) wc_store(cache, s, (uint32_t)len, h, hs->syms.data, n);
+    if (len <= WC_MAX_KEY && n > 0) wc_store_buf(cache, s, (uint32_t)len, h, hs->syms.data, n);
     if (n == 1) i32_push(out, hs->syms.data[0]);
     else if (n > 1) i32_append(out, hs->syms.data, n);
 }
 
-static void encode_doc(
+void encode_doc_general(
     const BpeModel *m, const uint8_t *s, size_t len, WordCache *cache, I32Buf *out, HeapScratch *hs
 ) {
     if (!m->is_byte_level) {
@@ -403,7 +372,7 @@ static void mark_canonical_worker(int32_t tid, void *arg) {
             i32_reserve(&hs.syms, len);
             hs.syms.len = len;
             for (size_t i = 0; i < len; ++i) hs.syms.data[i] = m->byte_to_id[ptr[i]];
-            bpe_heap(m, &hs);
+            bpe_heap_run(m, &hs);
             if (hs.syms.len == 1 && hs.syms.data[0] == s->id) s->len_flags |= CANONICAL_BIT;
         }
     }
@@ -415,117 +384,88 @@ void bpe_mark_canonical_parallel(BpeModel *m, int32_t num_threads) {
     run_parallel(num_threads, mark_canonical_worker, &mctx);
 }
 
-/* Tokenization result & parallel execution. */
-typedef struct {
-    I32Buf values;
-    int32_t *lengths;
-    size_t num_rows;
-    I64Buf fallbacks;
-    U8Buf fallback_reasons;
-} TokChunk;
+static void *bpe_encode_impl(
+    const BpeModel *m,
+    const ArrowStrChunk *in_chunks,
+    int32_t num_in_chunks,
+    int64_t total_rows,
+    const int64_t *row_indices,
+    int32_t max_length,
+    int truncate,
+    int append_eos,
+    int32_t eos_id,
+    int check_nfc,
+    int32_t num_threads
+) {
+    TokenizeRunResult *res = (TokenizeRunResult *)calloc(1, sizeof(TokenizeRunResult));
+    if (total_rows <= 0 || num_in_chunks <= 0) return res;
 
-typedef struct {
-    int64_t num_docs;
-    int64_t native_tokens;
-    TokChunk *chunks;
-    size_t num_chunks;
-    I64Buf fallback_indices;
-    U8Buf fallback_reasons;
-} TokenizeRunResult;
+    int64_t chunk_size = (row_indices != NULL && total_rows < 2048) ? 8 : 256;
+    int64_t num_chunks = (total_rows + chunk_size - 1) / chunk_size;
+    int32_t nthreads = num_threads < 1 ? 1 : (num_threads > num_chunks ? (int32_t)num_chunks : num_threads);
 
-typedef struct {
-    const BpeModel *m;
-    int64_t num_rows;
-    const void *offsets_ptr;
-    int offsets_is_i64;
-    int64_t array_offset;
-    const uint8_t *data_ptr;
-    const uint8_t *validity_ptr;
-    const int64_t *row_indices;
-    int32_t cap;
-    bool add_eos;
-    int32_t eos_id;
-    bool check_nfc;
-    int64_t chunk_size;
-    int64_t num_chunks;
-    TokChunk *chunks;
-    _Atomic int64_t next_chunk;
-} EncodeCtx;
+    res->chunks = (TokChunk *)calloc((size_t)num_chunks, sizeof(TokChunk));
+    res->num_chunks = (size_t)num_chunks;
+    res->slabs = (I32Buf *)calloc((size_t)nthreads, sizeof(I32Buf));
+    res->num_slabs = nthreads;
+    res->all_lengths = (int32_t *)malloc((size_t)total_rows * sizeof(int32_t));
 
-static inline int64_t enc_get_off(const EncodeCtx *ctx, int64_t idx) {
-    if (ctx->offsets_is_i64) return ((const int64_t *)ctx->offsets_ptr)[idx + ctx->array_offset];
-    return ((const int32_t *)ctx->offsets_ptr)[idx + ctx->array_offset];
-}
-
-static inline bool enc_is_valid(const EncodeCtx *ctx, int64_t idx) {
-    if (!ctx->validity_ptr) return true;
-    int64_t bit = idx + ctx->array_offset;
-    return (ctx->validity_ptr[bit >> 3] & (1u << (bit & 7))) != 0;
-}
-
-static void encode_worker(int32_t tid, void *arg) {
-    (void)tid;
-    EncodeCtx *ctx = (EncodeCtx *)arg;
-    WordCache cache;
-    HeapScratch hs;
-    wc_init(&cache);
-    hs_init(&hs);
-    while (true) {
-        int64_t cid = atomic_fetch_add_explicit(&ctx->next_chunk, 1, memory_order_relaxed);
-        if (cid >= ctx->num_chunks) break;
-        int64_t start_row = cid * ctx->chunk_size;
-        int64_t end_row = start_row + ctx->chunk_size;
-        if (end_row > ctx->num_rows) end_row = ctx->num_rows;
-        TokChunk *out = &ctx->chunks[cid];
-        out->num_rows = (size_t)(end_row - start_row);
-        out->lengths = (int32_t *)malloc(out->num_rows * sizeof(int32_t));
-        int64_t est_bytes = 0;
-        if (!ctx->row_indices) {
-            est_bytes = enc_get_off(ctx, end_row) - enc_get_off(ctx, start_row);
-        } else {
-            for (int64_t r = start_row; r < end_row; ++r) {
-                int64_t ar = ctx->row_indices[r];
-                est_bytes += enc_get_off(ctx, ar + 1) - enc_get_off(ctx, ar);
-            }
+    int64_t total_bytes = 0;
+    if (!row_indices) {
+        for (int32_t c = 0; c < num_in_chunks; ++c) {
+            const ArrowStrChunk *ic = &in_chunks[c];
+            int64_t b0 = ic->offsets_is_i64 ? ((const int64_t *)ic->offsets_ptr)[ic->array_offset]
+                                            : ((const int32_t *)ic->offsets_ptr)[ic->array_offset];
+            int64_t b1 = ic->offsets_is_i64 ? ((const int64_t *)ic->offsets_ptr)[ic->num_rows + ic->array_offset]
+                                            : ((const int32_t *)ic->offsets_ptr)[ic->num_rows + ic->array_offset];
+            if (b1 > b0) total_bytes += (b1 - b0);
         }
-        i32_reserve(&out->values, (size_t)(est_bytes / 3 + (end_row - start_row) * 2 + 64));
+    } else {
+        total_bytes = total_rows * 256;
+    }
 
-        for (int64_t r = start_row; r < end_row; ++r) {
-            int64_t ar = ctx->row_indices ? ctx->row_indices[r] : r;
-            int64_t s0 = enc_get_off(ctx, ar);
-            int64_t s1 = enc_get_off(ctx, ar + 1);
-            if (!enc_is_valid(ctx, ar) || s1 <= s0) {
-                out->lengths[r - start_row] = -1;
-                continue;
-            }
-            const uint8_t *ptr = ctx->data_ptr + s0;
-            size_t slen = (size_t)(s1 - s0);
-            int fb = bpe_doc_needs_fallback(ctx->m, ptr, slen, ctx->check_nfc);
-            if (fb != 0) {
-                out->lengths[r - start_row] = -2;
-                i64_push(&out->fallbacks, r);
-                u8_push(&out->fallback_reasons, (uint8_t)fb);
-                continue;
-            }
-            size_t before = out->values.len;
-            encode_doc(ctx->m, ptr, slen, &cache, &out->values, &hs);
-            size_t doc_len = out->values.len - before;
-            if (ctx->cap >= 0 && doc_len > (size_t)ctx->cap) {
-                doc_len = (size_t)ctx->cap;
-                out->values.len = before + doc_len;
-            }
-            if (ctx->add_eos) {
-                i32_push(&out->values, ctx->eos_id);
-                ++doc_len;
-            }
-            out->lengths[r - start_row] = (doc_len == 0) ? -1 : (int32_t)doc_len;
+    bool add_eos = (append_eos != 0 && eos_id >= 0);
+    int32_t cap = (truncate != 0) ? (add_eos ? max_length - 1 : max_length) : -1;
+    EncodeCtx ctx = {
+        m,
+        in_chunks,
+        num_in_chunks,
+        total_rows,
+        row_indices,
+        cap,
+        add_eos,
+        eos_id,
+        check_nfc != 0,
+        chunk_size,
+        num_chunks,
+        total_bytes / nthreads,
+        res->slabs,
+        res->all_lengths,
+        res->chunks,
+        0,
+    };
+    atomic_init(&ctx.next_chunk, 0);
+    run_parallel(nthreads, encode_worker_hot, &ctx);
+
+    int64_t kept_rows = 0, native_toks = 0;
+    for (size_t cid = 0; cid < res->num_chunks; ++cid) {
+        TokChunk *c = &res->chunks[cid];
+        native_toks += (int64_t)c->num_tokens;
+        const int32_t *lens = res->all_lengths + c->start_row;
+        for (size_t i = 0; i < c->num_rows; ++i) {
+            if (lens[i] != -1) ++kept_rows;
+        }
+        for (size_t i = 0; i < c->fallbacks.len; ++i) {
+            i64_push(&res->fallback_indices, c->fallbacks.data[i]);
+            u8_push(&res->fallback_reasons, c->fallback_reasons.data[i]);
         }
     }
-    wc_free(&cache);
-    hs_free(&hs);
+    res->num_docs = kept_rows;
+    res->native_tokens = native_toks;
+    return res;
 }
 
-void *bpe_encode_arrow(
+HALO_EXPORT void *bpe_encode_arrow(
     void *handle,
     int64_t num_rows,
     const void *offsets_ptr,
@@ -541,46 +481,76 @@ void *bpe_encode_arrow(
     int check_nfc,
     int32_t num_threads
 ) {
-    TokenizeRunResult *res = (TokenizeRunResult *)calloc(1, sizeof(TokenizeRunResult));
-    if (num_rows <= 0) return res;
-    int64_t chunk_size = (row_indices != NULL && num_rows < 2048) ? 8 : 256;
-    int64_t num_chunks = (num_rows + chunk_size - 1) / chunk_size;
-    int32_t nthreads = num_threads < 1 ? 1 : (num_threads > num_chunks ? (int32_t)num_chunks : num_threads);
-    res->chunks = (TokChunk *)calloc((size_t)num_chunks, sizeof(TokChunk));
-    res->num_chunks = (size_t)num_chunks;
+    ArrowStrChunk one = {0, num_rows, offsets_ptr, offsets_is_i64, array_offset, data_ptr, validity_ptr};
+    return bpe_encode_impl(
+        (const BpeModel *)handle,
+        &one,
+        1,
+        num_rows,
+        row_indices,
+        max_length,
+        truncate,
+        append_eos,
+        eos_id,
+        check_nfc,
+        num_threads
+    );
+}
 
-    bool add_eos = (append_eos != 0 && eos_id >= 0);
-    int32_t cap = (truncate != 0) ? (add_eos ? max_length - 1 : max_length) : -1;
-    EncodeCtx ctx = {
-        (const BpeModel *)handle, num_rows, offsets_ptr, offsets_is_i64, array_offset,
-        data_ptr, validity_ptr, row_indices, cap, add_eos, eos_id, check_nfc != 0,
-        chunk_size, num_chunks, res->chunks, 0
-    };
-    atomic_init(&ctx.next_chunk, 0);
-    run_parallel(nthreads, encode_worker, &ctx);
-
-    int64_t kept_rows = 0, native_toks = 0;
-    for (size_t cid = 0; cid < res->num_chunks; ++cid) {
-        TokChunk *c = &res->chunks[cid];
-        native_toks += (int64_t)c->values.len;
-        for (size_t i = 0; i < c->num_rows; ++i) {
-            if (c->lengths[i] != -1) ++kept_rows;
-        }
-        for (size_t i = 0; i < c->fallbacks.len; ++i) {
-            i64_push(&res->fallback_indices, c->fallbacks.data[i]);
-            u8_push(&res->fallback_reasons, c->fallback_reasons.data[i]);
-        }
+HALO_EXPORT void *bpe_encode_arrow_chunks(
+    void *handle,
+    int32_t num_in_chunks,
+    const int64_t *chunk_num_rows,
+    const void *const *chunk_offsets_ptrs,
+    const int32_t *chunk_offsets_is_i64,
+    const int64_t *chunk_array_offsets,
+    const uint8_t *const *chunk_data_ptrs,
+    const uint8_t *const *chunk_validity_ptrs,
+    int64_t total_rows_override,
+    const int64_t *row_indices,
+    int32_t max_length,
+    int truncate,
+    int append_eos,
+    int32_t eos_id,
+    int check_nfc,
+    int32_t num_threads
+) {
+    if (num_in_chunks <= 0) return calloc(1, sizeof(TokenizeRunResult));
+    ArrowStrChunk *chunks = (ArrowStrChunk *)malloc((size_t)num_in_chunks * sizeof(ArrowStrChunk));
+    int64_t rcur = 0;
+    for (int32_t i = 0; i < num_in_chunks; ++i) {
+        chunks[i].row_start = rcur;
+        chunks[i].num_rows = chunk_num_rows[i];
+        chunks[i].offsets_ptr = chunk_offsets_ptrs[i];
+        chunks[i].offsets_is_i64 = chunk_offsets_is_i64[i];
+        chunks[i].array_offset = chunk_array_offsets[i];
+        chunks[i].data_ptr = chunk_data_ptrs[i];
+        chunks[i].validity_ptr = chunk_validity_ptrs[i];
+        rcur += chunk_num_rows[i];
     }
-    res->num_docs = kept_rows;
-    res->native_tokens = native_toks;
+    int64_t total_rows = row_indices ? total_rows_override : rcur;
+    void *res = bpe_encode_impl(
+        (const BpeModel *)handle,
+        chunks,
+        num_in_chunks,
+        total_rows,
+        row_indices,
+        max_length,
+        truncate,
+        append_eos,
+        eos_id,
+        check_nfc,
+        num_threads
+    );
+    free(chunks);
     return res;
 }
 
-int64_t tok_result_num_docs(void *r) { return ((TokenizeRunResult *)r)->num_docs; }
-int64_t tok_result_total_tokens(void *r) { return ((TokenizeRunResult *)r)->native_tokens; }
-int64_t tok_result_num_fallbacks(void *r) { return (int64_t)((TokenizeRunResult *)r)->fallback_indices.len; }
-const int64_t *tok_result_fallbacks(void *r) { return ((TokenizeRunResult *)r)->fallback_indices.data; }
-const uint8_t *tok_result_fallback_reasons(void *r) { return ((TokenizeRunResult *)r)->fallback_reasons.data; }
+HALO_EXPORT int64_t tok_result_num_docs(void *r) { return ((TokenizeRunResult *)r)->num_docs; }
+HALO_EXPORT int64_t tok_result_total_tokens(void *r) { return ((TokenizeRunResult *)r)->native_tokens; }
+HALO_EXPORT int64_t tok_result_num_fallbacks(void *r) { return (int64_t)((TokenizeRunResult *)r)->fallback_indices.len; }
+HALO_EXPORT const int64_t *tok_result_fallbacks(void *r) { return ((TokenizeRunResult *)r)->fallback_indices.data; }
+HALO_EXPORT const uint8_t *tok_result_fallback_reasons(void *r) { return ((TokenizeRunResult *)r)->fallback_reasons.data; }
 
 typedef struct {
     const TokenizeRunResult *res;
@@ -595,17 +565,19 @@ typedef struct {
 
 static void tok_mat_worker(int32_t tid, void *arg) {
     TokMatCtx *ctx = (TokMatCtx *)arg;
-    for (size_t cid = (size_t)tid; cid < ctx->res->num_chunks; cid += (size_t)ctx->nthreads) {
-        const TokChunk *chunk = &ctx->res->chunks[cid];
+    const TokenizeRunResult *res = ctx->res;
+    for (size_t cid = (size_t)tid; cid < res->num_chunks; cid += (size_t)ctx->nthreads) {
+        const TokChunk *chunk = &res->chunks[cid];
+        const int32_t *src = res->slabs[chunk->slab_id].data + chunk->slab_offset;
         int32_t *dst = ctx->out_values + ctx->chunk_dst_off[cid];
         if (ctx->chunk_fb_start[cid] == ctx->chunk_fb_start[cid + 1]) {
-            if (chunk->values.len > 0) memcpy(dst, chunk->values.data, chunk->values.len * sizeof(int32_t));
+            if (chunk->num_tokens > 0) memcpy(dst, src, chunk->num_tokens * sizeof(int32_t));
         } else {
-            const int32_t *src = chunk->values.data;
+            const int32_t *lens = res->all_lengths + chunk->start_row;
             size_t src_pos = 0, pending = 0;
             int64_t k = ctx->chunk_fb_start[cid];
             for (size_t i = 0; i < chunk->num_rows; ++i) {
-                int32_t l = chunk->lengths[i];
+                int32_t l = lens[i];
                 if (l == -1) continue;
                 if (l == -2) {
                     if (pending > 0) {
@@ -631,7 +603,7 @@ static void tok_mat_worker(int32_t tid, void *arg) {
     }
 }
 
-int64_t tok_result_materialize(
+HALO_EXPORT int64_t tok_result_materialize(
     void *r_ptr,
     int64_t fb_count,
     const int64_t *fb_offsets,
@@ -651,8 +623,9 @@ int64_t tok_result_materialize(
         chunk_dst_off[cid] = tok_cursor;
         chunk_fb_start[cid] = fb_k;
         const TokChunk *c = &res->chunks[cid];
+        const int32_t *lens = res->all_lengths + c->start_row;
         for (size_t i = 0; i < c->num_rows; ++i) {
-            int32_t l = c->lengths[i];
+            int32_t l = lens[i];
             if (l == -1) continue;
             if (l == -2) {
                 int64_t flen = (fb_k < fb_count) ? (fb_offsets[fb_k + 1] - fb_offsets[fb_k]) : 0;
@@ -669,6 +642,7 @@ int64_t tok_result_materialize(
     chunk_dst_off[nc] = tok_cursor;
     chunk_fb_start[nc] = fb_k;
 
+    if (out_values && tok_cursor > 0) hint_hugepage(out_values, (size_t)tok_cursor * sizeof(int32_t));
     int32_t nt = num_threads < 1 ? 1 : (num_threads > (int32_t)nc ? (int32_t)nc : num_threads);
     if (tok_cursor < 100000) nt = 1;
     TokMatCtx ctx = {res, chunk_dst_off, chunk_fb_start, fb_count, fb_offsets, fb_values, out_values, nt};
@@ -678,12 +652,13 @@ int64_t tok_result_materialize(
     return out_row;
 }
 
-void tok_result_destroy(void *r_ptr) {
+HALO_EXPORT void tok_result_destroy(void *r_ptr) {
     if (!r_ptr) return;
     TokenizeRunResult *res = (TokenizeRunResult *)r_ptr;
+    for (int32_t t = 0; t < res->num_slabs; ++t) i32_free(&res->slabs[t]);
+    free(res->slabs);
+    free(res->all_lengths);
     for (size_t i = 0; i < res->num_chunks; ++i) {
-        i32_free(&res->chunks[i].values);
-        free(res->chunks[i].lengths);
         i64_free(&res->chunks[i].fallbacks);
         u8_free(&res->chunks[i].fallback_reasons);
     }

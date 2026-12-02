@@ -1,9 +1,5 @@
-/* Parallel C11 Snappy/uncompressed Parquet string column chunk decoder. */
-#define _GNU_SOURCE
+/* Parallel C11 Snappy/uncompressed Parquet string column chunk decoder (streaming & dict). */
 #include "native_bpe_internal.h"
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
 
 #define PQ_COMP_UNCOMPRESSED 0
 #define PQ_COMP_SNAPPY 1
@@ -19,6 +15,12 @@
 static inline uint32_t rd_le32(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
+    return v;
+}
+
+static inline uint16_t rd_le16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
     return v;
 }
 
@@ -205,7 +207,7 @@ static bool parse_page_header(const uint8_t *buf, size_t end, size_t *pos, PageD
     return false;
 }
 
-/* Fast bounds-checked Snappy decompressor. */
+/* Fast bounds-checked Snappy decompressor with 16-byte/8-byte wild-copy fast paths. */
 static bool snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
     size_t spos = 0;
     uint64_t ulen = 0;
@@ -215,6 +217,87 @@ static bool snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
     uint8_t *dp = dst;
     uint8_t *dend = dst + dst_len;
 
+    const uint8_t *sfast = (send - sp >= 20) ? (send - 20) : sp;
+    uint8_t *dfast = (dend - dp >= 32) ? (dend - 32) : dp;
+
+    /* Hot fast loop: guaranteed >=20 src bytes and >=32 dst bytes available before each tag. */
+    while (sp < sfast && dp < dfast) {
+        uint8_t tag = *sp++;
+        uint8_t kind = tag & 3u;
+        if (kind == 0) {
+            size_t len = (size_t)(tag >> 2);
+            if (__builtin_expect(len < 16, 1)) {
+                ++len;
+                memcpy(dp, sp, 16);
+                sp += len;
+                dp += len;
+                continue;
+            }
+            if (len < 60) {
+                ++len;
+            } else {
+                size_t extra = len - 59;
+                if ((size_t)(send - sp) < extra) return false;
+                len = 0;
+                for (size_t k = 0; k < extra; ++k) len |= ((size_t)sp[k]) << (8u * k);
+                sp += extra;
+                ++len;
+            }
+            if ((size_t)(send - sp) < len || (size_t)(dend - dp) < len) return false;
+            memcpy(dp, sp, len);
+            sp += len;
+            dp += len;
+        } else if (kind == 1) {
+            size_t len = (size_t)(((tag >> 2) & 7u) + 4u);
+            size_t off = (((size_t)(tag & 0xE0u)) << 3) | (size_t)(*sp++);
+            if (__builtin_expect(off == 0 || off > (size_t)(dp - dst), 0)) return false;
+            if (__builtin_expect(off >= 8, 1)) {
+                const uint8_t *cp = dp - off;
+                memcpy(dp, cp, 8);
+                if (len > 8) memcpy(dp + 8, cp + 8, 8);
+                dp += len;
+            } else {
+                for (size_t k = 0; k < len; ++k) dp[k] = dp[k - off];
+                dp += len;
+            }
+        } else if (kind == 2) {
+            size_t len = (size_t)((tag >> 2) + 1u);
+            size_t off = (size_t)rd_le16(sp);
+            sp += 2;
+            if (__builtin_expect(off == 0 || off > (size_t)(dp - dst) || (size_t)(dend - dp) < len, 0)) return false;
+            if (__builtin_expect(off >= 16 && len <= 16, 1)) {
+                memcpy(dp, dp - off, 16);
+                dp += len;
+            } else if (off >= 8 && (size_t)(dend - dp) >= len + 8) {
+                uint8_t *target = dp + len;
+                while (dp < target) {
+                    memcpy(dp, dp - off, 8);
+                    dp += 8;
+                }
+                dp = target;
+            } else if (off >= len) {
+                memcpy(dp, dp - off, len);
+                dp += len;
+            } else {
+                for (size_t k = 0; k < len; ++k) dp[k] = dp[k - off];
+                dp += len;
+            }
+        } else {
+            size_t len = (size_t)((tag >> 2) + 1u);
+            size_t off = (size_t)rd_le32(sp);
+            sp += 4;
+            if (off == 0 || off > (size_t)(dp - dst) || (size_t)(dend - dp) < len) return false;
+            if (off >= len) {
+                memcpy(dp, dp - off, len);
+                dp += len;
+            } else {
+                for (size_t k = 0; k < len; ++k) dp[k] = dp[k - off];
+                dp += len;
+            }
+        }
+    }
+
+    /* Exact tail loop with strict per-op bounds checking. */
     while (sp < send) {
         uint8_t tag = *sp++;
         uint8_t kind = tag & 3u;
@@ -243,7 +326,7 @@ static bool snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
             } else if (kind == 2) {
                 if ((size_t)(send - sp) < 2) return false;
                 len = (size_t)((tag >> 2) + 1u);
-                off = (size_t)sp[0] | ((size_t)sp[1] << 8);
+                off = (size_t)rd_le16(sp);
                 sp += 2;
             } else {
                 if ((size_t)(send - sp) < 4) return false;
@@ -333,7 +416,6 @@ static bool decode_def_levels(
     *out_valid = NULL;
     *out_nulls = 0;
     if (count == 0) return true;
-    /* Common case: single all-ones RLE run. */
     size_t pos = 0;
     uint64_t hdr = 0;
     if (rd_varint(buf, len, &pos, &hdr) && (hdr & 1u) == 0 && (hdr >> 1) >= (uint64_t)count && pos < len &&
@@ -383,11 +465,11 @@ static bool decode_def_levels(
 
 typedef struct {
     PageDesc desc;
-    size_t slab_offset;       /* Byte offset inside res->page_slab when Snappy-compressed. */
-    const uint8_t *payload;   /* Start of PLAIN string stream (when encoding == PLAIN). */
+    size_t slab_offset;
+    const uint8_t *payload;
     size_t payload_len;
-    uint8_t *valid;           /* Non-NULL only when null_count > 0 (1 byte per row). */
-    uint32_t *dict_indices;   /* Non-NULL when dictionary-encoded. */
+    uint8_t *valid;
+    uint32_t *dict_indices;
     int32_t null_count;
     int32_t non_null_count;
     int64_t total_str_bytes;
@@ -396,7 +478,7 @@ typedef struct {
 } DecodedPage;
 
 typedef struct {
-    uint8_t *page_slab;       /* Single contiguous buffer holding all Snappy-decompressed pages. */
+    uint8_t *page_slab;
     size_t page_slab_len;
     uint8_t *dict_owned;
     const uint8_t **dict_ptrs;
@@ -409,17 +491,54 @@ typedef struct {
     int64_t total_nulls;
 } ParquetColResult;
 
-static void hint_hugepage(void *ptr, size_t len) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (ptr && len >= (2u << 20)) {
-        uintptr_t p = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
-        uintptr_t end = (uintptr_t)ptr + len;
-        if (end > p) madvise((void *)p, end - p, MADV_HUGEPAGE);
+static bool parse_dict_page(
+    const uint8_t *file_data,
+    const PageDesc *dict_desc,
+    int compression,
+    uint8_t **out_owned,
+    const uint8_t ***out_ptrs,
+    uint32_t **out_lens,
+    uint32_t *out_count
+) {
+    const uint8_t *dsrc = file_data + dict_desc->data_offset;
+    size_t dcomp = (size_t)dict_desc->comp_size;
+    size_t duncomp = (size_t)dict_desc->uncomp_size;
+    const uint8_t *draw = NULL;
+    if (compression == PQ_COMP_UNCOMPRESSED) {
+        if (dcomp != duncomp) return false;
+        draw = dsrc;
+    } else {
+        uint8_t *owned = (uint8_t *)malloc(duncomp ? duncomp : 1);
+        if (!owned || !snappy_decompress(dsrc, dcomp, owned, duncomp)) {
+            free(owned);
+            return false;
+        }
+        *out_owned = owned;
+        draw = owned;
     }
-#else
-    (void)ptr;
-    (void)len;
-#endif
+    uint32_t dcnt = (uint32_t)dict_desc->num_values;
+    const uint8_t **ptrs = (const uint8_t **)malloc((dcnt ? dcnt : 1) * sizeof(uint8_t *));
+    uint32_t *lens = (uint32_t *)malloc((dcnt ? dcnt : 1) * sizeof(uint32_t));
+    if (!ptrs || !lens) {
+        free(ptrs);
+        free(lens);
+        return false;
+    }
+    const uint8_t *p = draw;
+    const uint8_t *pend = draw + duncomp;
+    for (uint32_t i = 0; i < dcnt; ++i) {
+        if ((size_t)(pend - p) < 4) { free(ptrs); free(lens); return false; }
+        uint32_t slen = rd_le32(p);
+        p += 4;
+        if (slen > (size_t)(pend - p)) { free(ptrs); free(lens); return false; }
+        ptrs[i] = p;
+        lens[i] = slen;
+        p += slen;
+    }
+    *out_ptrs = ptrs;
+    *out_lens = lens;
+    *out_count = dcnt;
+    return true;
 }
 
 typedef struct {
@@ -508,7 +627,7 @@ static void pq_decode_worker(int32_t tid, void *arg) {
     }
 }
 
-void pq_col_destroy(void *handle) {
+HALO_EXPORT void pq_col_destroy(void *handle) {
     if (!handle) return;
     ParquetColResult *res = (ParquetColResult *)handle;
     for (size_t i = 0; i < res->num_pages; ++i) {
@@ -523,7 +642,7 @@ void pq_col_destroy(void *handle) {
     free(res);
 }
 
-void *parquet_decode_string_chunk(
+HALO_EXPORT void *parquet_decode_string_chunk(
     const uint8_t *file_data,
     size_t file_size,
     int64_t chunk_start,
@@ -584,37 +703,13 @@ void *parquet_decode_string_chunk(
     }
 
     if (has_dict) {
-        const uint8_t *dsrc = file_data + dict_desc.data_offset;
-        size_t dcomp = (size_t)dict_desc.comp_size;
-        size_t duncomp = (size_t)dict_desc.uncomp_size;
-        const uint8_t *draw = NULL;
-        if (compression == PQ_COMP_UNCOMPRESSED) {
-            if (dcomp != duncomp) { pq_col_destroy(res); return NULL; }
-            draw = dsrc;
-        } else {
-            res->dict_owned = (uint8_t *)malloc(duncomp ? duncomp : 1);
-            if (!res->dict_owned || !snappy_decompress(dsrc, dcomp, res->dict_owned, duncomp)) {
-                pq_col_destroy(res);
-                return NULL;
-            }
-            draw = res->dict_owned;
+        if (!parse_dict_page(
+                file_data, &dict_desc, compression,
+                &res->dict_owned, &res->dict_ptrs, &res->dict_lens, &res->dict_count
+            )) {
+            pq_col_destroy(res);
+            return NULL;
         }
-        uint32_t dcnt = (uint32_t)dict_desc.num_values;
-        res->dict_ptrs = (const uint8_t **)malloc((dcnt ? dcnt : 1) * sizeof(uint8_t *));
-        res->dict_lens = (uint32_t *)malloc((dcnt ? dcnt : 1) * sizeof(uint32_t));
-        if (!res->dict_ptrs || !res->dict_lens) { pq_col_destroy(res); return NULL; }
-        const uint8_t *p = draw;
-        const uint8_t *pend = draw + duncomp;
-        for (uint32_t i = 0; i < dcnt; ++i) {
-            if ((size_t)(pend - p) < 4) { pq_col_destroy(res); return NULL; }
-            uint32_t slen = rd_le32(p);
-            p += 4;
-            if (slen > (size_t)(pend - p)) { pq_col_destroy(res); return NULL; }
-            res->dict_ptrs[i] = p;
-            res->dict_lens[i] = slen;
-            p += slen;
-        }
-        res->dict_count = dcnt;
     }
 
     int32_t nt = num_threads < 1 ? 1 : ((size_t)num_threads > res->num_pages ? (int32_t)res->num_pages : num_threads);
@@ -653,9 +748,9 @@ void *parquet_decode_string_chunk(
     return res;
 }
 
-int64_t pq_col_num_values(void *h) { return ((ParquetColResult *)h)->num_values; }
-int64_t pq_col_total_bytes(void *h) { return ((ParquetColResult *)h)->total_bytes; }
-int64_t pq_col_null_count(void *h) { return ((ParquetColResult *)h)->total_nulls; }
+HALO_EXPORT int64_t pq_col_num_values(void *h) { return ((ParquetColResult *)h)->num_values; }
+HALO_EXPORT int64_t pq_col_total_bytes(void *h) { return ((ParquetColResult *)h)->total_bytes; }
+HALO_EXPORT int64_t pq_col_null_count(void *h) { return ((ParquetColResult *)h)->total_nulls; }
 
 typedef struct {
     ParquetColResult *res;
@@ -737,7 +832,7 @@ static void pq_mat_worker(int32_t tid, void *arg) {
     }
 }
 
-void pq_col_materialize(
+HALO_EXPORT void pq_col_materialize(
     void *handle,
     void *out_offsets,
     int offsets_is_i64,
@@ -771,6 +866,476 @@ void pq_col_materialize(
                     size_t bit = (size_t)(r0 + i);
                     out_validity[bit >> 3] &= (uint8_t)~(1u << (bit & 7u));
                 }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Zero-double-buffer streaming Parquet string decoder (PLAIN + mixed RLE_DICT).
+ * Decompresses each ~1MB PLAIN page into a thread-local L3-hot scratch buffer
+ * and writes strings ONCE directly into per-partition Arrow buffers.
+ * ============================================================================ */
+typedef struct {
+    size_t page_start;
+    size_t page_end;
+    int64_t num_rows;
+    int64_t max_bytes;
+    int64_t actual_bytes;
+    int64_t null_count;
+} StreamPart;
+
+typedef struct {
+    const uint8_t *file_data;
+    int max_def_level;
+    int compression;
+    uint8_t *dict_owned;
+    const uint8_t **dict_ptrs;
+    uint32_t *dict_lens;
+    uint32_t dict_count;
+    DecodedPage *pages;
+    size_t num_pages;
+    StreamPart *parts;
+    int32_t num_parts;
+} ParquetStreamPlan;
+
+HALO_EXPORT void pq_stream_destroy(void *handle) {
+    if (!handle) return;
+    ParquetStreamPlan *plan = (ParquetStreamPlan *)handle;
+    for (size_t i = 0; i < plan->num_pages; ++i) {
+        free(plan->pages[i].valid);
+        free(plan->pages[i].dict_indices);
+    }
+    free(plan->pages);
+    free(plan->parts);
+    free(plan->dict_owned);
+    free(plan->dict_ptrs);
+    free(plan->dict_lens);
+    free(plan);
+}
+
+HALO_EXPORT void *parquet_plan_stream_string_chunk(
+    const uint8_t *file_data,
+    size_t file_size,
+    int64_t chunk_start,
+    int64_t chunk_end,
+    int64_t expected_values,
+    int max_def_level,
+    int compression,
+    int32_t max_parts
+) {
+    if (!file_data || chunk_start < 0 || chunk_end < chunk_start || (size_t)chunk_end > file_size ||
+        expected_values <= 0 || (max_def_level != 0 && max_def_level != 1) ||
+        (compression != PQ_COMP_UNCOMPRESSED && compression != PQ_COMP_SNAPPY) || max_parts < 1) {
+        return NULL;
+    }
+
+    ParquetStreamPlan *plan = (ParquetStreamPlan *)calloc(1, sizeof(ParquetStreamPlan));
+    if (!plan) return NULL;
+    plan->file_data = file_data;
+    plan->max_def_level = max_def_level;
+    plan->compression = compression;
+
+    size_t pos = (size_t)chunk_start;
+    size_t end = (size_t)chunk_end;
+    bool has_dict = false;
+    PageDesc dict_desc;
+    size_t cap = 64;
+    plan->pages = (DecodedPage *)calloc(cap, sizeof(DecodedPage));
+    if (!plan->pages) { pq_stream_destroy(plan); return NULL; }
+
+    int64_t total_rows = 0;
+    int64_t plain_bytes = 0;
+    int64_t total_uncomp = 0;
+    while (pos < end) {
+        PageDesc desc;
+        if (!parse_page_header(file_data, end, &pos, &desc)) { pq_stream_destroy(plan); return NULL; }
+        if ((size_t)desc.comp_size > end - pos) { pq_stream_destroy(plan); return NULL; }
+        pos += (size_t)desc.comp_size;
+        if (desc.page_type == PQ_PAGE_DICT) {
+            if (has_dict || (desc.encoding != PQ_ENC_PLAIN && desc.encoding != PQ_ENC_PLAIN_DICT)) {
+                pq_stream_destroy(plan);
+                return NULL;
+            }
+            dict_desc = desc;
+            has_dict = true;
+        } else if (desc.page_type == PQ_PAGE_DATA) {
+            if (max_def_level == 1 && desc.def_encoding != PQ_ENC_RLE) { pq_stream_destroy(plan); return NULL; }
+            if (desc.encoding != PQ_ENC_PLAIN && desc.encoding != PQ_ENC_RLE_DICT &&
+                desc.encoding != PQ_ENC_PLAIN_DICT) {
+                pq_stream_destroy(plan);
+                return NULL;
+            }
+            if (plan->num_pages >= cap) {
+                size_t ncap = cap * 2;
+                DecodedPage *np = (DecodedPage *)realloc(plan->pages, ncap * sizeof(DecodedPage));
+                if (!np) { pq_stream_destroy(plan); return NULL; }
+                memset(np + cap, 0, (ncap - cap) * sizeof(DecodedPage));
+                plan->pages = np;
+                cap = ncap;
+            }
+            plan->pages[plan->num_pages++].desc = desc;
+            total_rows += desc.num_values;
+            total_uncomp += desc.uncomp_size;
+            if (desc.encoding == PQ_ENC_PLAIN) plain_bytes += desc.uncomp_size;
+        } else {
+            pq_stream_destroy(plan);
+            return NULL;
+        }
+    }
+
+    /* Use streaming path only when PLAIN pages dominate and total size warrants partitioning. */
+    if (total_rows != expected_values || plan->num_pages < 2 || plain_bytes < (4 << 20) ||
+        plain_bytes * 2 < total_uncomp) {
+        pq_stream_destroy(plan);
+        return NULL;
+    }
+
+    if (has_dict) {
+        if (!parse_dict_page(
+                file_data, &dict_desc, compression,
+                &plan->dict_owned, &plan->dict_ptrs, &plan->dict_lens, &plan->dict_count
+            )) {
+            pq_stream_destroy(plan);
+            return NULL;
+        }
+    }
+
+    /* Pre-decode the few RLE_DICT/PLAIN_DICT pages so we know their exact expanded byte sizes. */
+    uint8_t *tmp_scratch = NULL;
+    size_t tmp_cap = 0;
+    int64_t total_est_bytes = 0;
+    for (size_t i = 0; i < plan->num_pages; ++i) {
+        DecodedPage *pg = &plan->pages[i];
+        if (pg->desc.encoding == PQ_ENC_PLAIN) {
+            pg->total_str_bytes = pg->desc.uncomp_size;
+            total_est_bytes += pg->total_str_bytes;
+            continue;
+        }
+        const uint8_t *src = file_data + pg->desc.data_offset;
+        size_t comp_sz = (size_t)pg->desc.comp_size;
+        size_t uncomp_sz = (size_t)pg->desc.uncomp_size;
+        const uint8_t *raw = NULL;
+        if (compression == PQ_COMP_UNCOMPRESSED) {
+            if (comp_sz != uncomp_sz) { free(tmp_scratch); pq_stream_destroy(plan); return NULL; }
+            raw = src;
+        } else {
+            if (uncomp_sz > tmp_cap) {
+                tmp_cap = uncomp_sz;
+                uint8_t *ns = (uint8_t *)realloc(tmp_scratch, tmp_cap ? tmp_cap : 1);
+                if (!ns) { free(tmp_scratch); pq_stream_destroy(plan); return NULL; }
+                tmp_scratch = ns;
+            }
+            if (!snappy_decompress(src, comp_sz, tmp_scratch, uncomp_sz)) {
+                free(tmp_scratch);
+                pq_stream_destroy(plan);
+                return NULL;
+            }
+            raw = tmp_scratch;
+        }
+        size_t rpos = 0;
+        if (max_def_level == 1) {
+            if (rpos + 4 > uncomp_sz) { free(tmp_scratch); pq_stream_destroy(plan); return NULL; }
+            uint32_t def_len = rd_le32(raw + rpos);
+            rpos += 4;
+            if (def_len > uncomp_sz - rpos ||
+                !decode_def_levels(raw + rpos, def_len, pg->desc.num_values, &pg->valid, &pg->null_count)) {
+                free(tmp_scratch);
+                pq_stream_destroy(plan);
+                return NULL;
+            }
+            rpos += def_len;
+        }
+        pg->non_null_count = pg->desc.num_values - pg->null_count;
+        if (plan->dict_count == 0 && pg->non_null_count > 0) {
+            free(tmp_scratch);
+            pq_stream_destroy(plan);
+            return NULL;
+        }
+        if (pg->non_null_count > 0) {
+            if (rpos >= uncomp_sz) { free(tmp_scratch); pq_stream_destroy(plan); return NULL; }
+            uint32_t bw = raw[rpos++];
+            uint32_t *idxs = (uint32_t *)malloc((size_t)pg->non_null_count * sizeof(uint32_t));
+            if (!idxs || !decode_rle_u32(raw + rpos, uncomp_sz - rpos, bw, pg->non_null_count, idxs, plan->dict_count)) {
+                free(idxs);
+                free(tmp_scratch);
+                pq_stream_destroy(plan);
+                return NULL;
+            }
+            pg->dict_indices = idxs;
+            int64_t tot = 0;
+            for (int32_t j = 0; j < pg->non_null_count; ++j) tot += plan->dict_lens[idxs[j]];
+            pg->total_str_bytes = tot;
+        }
+        total_est_bytes += pg->total_str_bytes;
+    }
+    free(tmp_scratch);
+
+    /* Partition pages into K <= max_parts contiguous byte-balanced partitions. */
+    int32_t k_target = (size_t)max_parts > plan->num_pages ? (int32_t)plan->num_pages : max_parts;
+    plan->parts = (StreamPart *)calloc((size_t)k_target, sizeof(StreamPart));
+    if (!plan->parts) { pq_stream_destroy(plan); return NULL; }
+
+    int32_t p_idx = 0;
+    size_t cur_pg = 0;
+    int64_t rem_bytes = total_est_bytes;
+    while (cur_pg < plan->num_pages && p_idx < k_target) {
+        int32_t rem_parts = k_target - p_idx;
+        int64_t target = (rem_bytes + rem_parts - 1) / rem_parts;
+        size_t start_pg = cur_pg;
+        int64_t part_rows = 0, part_bytes = 0;
+        while (cur_pg < plan->num_pages) {
+            size_t left_pages = plan->num_pages - cur_pg;
+            if (part_rows > 0 && (rem_parts == 1 ? false : (part_bytes >= target || (int64_t)left_pages < rem_parts))) {
+                break;
+            }
+            part_rows += plan->pages[cur_pg].desc.num_values;
+            part_bytes += plan->pages[cur_pg].total_str_bytes;
+            ++cur_pg;
+            if (rem_parts > 1 && part_bytes >= target) break;
+        }
+        plan->parts[p_idx].page_start = start_pg;
+        plan->parts[p_idx].page_end = cur_pg;
+        plan->parts[p_idx].num_rows = part_rows;
+        plan->parts[p_idx].max_bytes = part_bytes;
+        rem_bytes -= part_bytes;
+        ++p_idx;
+    }
+    if (cur_pg < plan->num_pages && p_idx > 0) {
+        StreamPart *last = &plan->parts[p_idx - 1];
+        while (cur_pg < plan->num_pages) {
+            last->num_rows += plan->pages[cur_pg].desc.num_values;
+            last->max_bytes += plan->pages[cur_pg].total_str_bytes;
+            ++cur_pg;
+        }
+        last->page_end = cur_pg;
+    }
+    plan->num_parts = p_idx;
+    return plan;
+}
+
+HALO_EXPORT int32_t pq_stream_num_parts(void *h) { return ((ParquetStreamPlan *)h)->num_parts; }
+HALO_EXPORT int64_t pq_stream_part_rows(void *h, int32_t p) { return ((ParquetStreamPlan *)h)->parts[p].num_rows; }
+HALO_EXPORT int64_t pq_stream_part_max_bytes(void *h, int32_t p) { return ((ParquetStreamPlan *)h)->parts[p].max_bytes; }
+
+typedef struct {
+    ParquetStreamPlan *plan;
+    void *const *offs_ptrs;
+    int offsets_is_i64;
+    uint8_t *const *data_ptrs;
+    int64_t *out_actual_bytes;
+    int64_t *out_null_counts;
+    _Atomic int failed;
+} PqStreamCtx;
+
+static void pq_stream_worker(int32_t tid, void *arg) {
+    PqStreamCtx *ctx = (PqStreamCtx *)arg;
+    ParquetStreamPlan *plan = ctx->plan;
+    if (tid >= plan->num_parts) return;
+    StreamPart *part = &plan->parts[tid];
+    uint8_t *dst_data = ctx->data_ptrs[tid];
+    void *dst_offs = ctx->offs_ptrs[tid];
+    hint_hugepage(dst_data, (size_t)part->max_bytes);
+
+    /* Find max PLAIN Snappy page size in this partition for a single reusable L3-hot scratch buffer. */
+    size_t max_scratch = 0;
+    if (plan->compression == PQ_COMP_SNAPPY) {
+        for (size_t pi = part->page_start; pi < part->page_end; ++pi) {
+            if (plan->pages[pi].desc.encoding == PQ_ENC_PLAIN &&
+                (size_t)plan->pages[pi].desc.uncomp_size > max_scratch) {
+                max_scratch = (size_t)plan->pages[pi].desc.uncomp_size;
+            }
+        }
+    }
+    uint8_t *scratch = max_scratch ? (uint8_t *)malloc(max_scratch) : NULL;
+    if (max_scratch && !scratch) { atomic_store(&ctx->failed, 1); return; }
+
+    int64_t rcur = 0;
+    int64_t bcur = 0;
+    int64_t ntot = 0;
+    int64_t max_b = part->max_bytes;
+
+    for (size_t pi = part->page_start; pi < part->page_end; ++pi) {
+        if (atomic_load_explicit(&ctx->failed, memory_order_relaxed)) break;
+        DecodedPage *pg = &plan->pages[pi];
+        pg->row_start = rcur;
+        int32_t nv = pg->desc.num_values;
+
+        if (pg->desc.encoding == PQ_ENC_PLAIN) {
+            const uint8_t *src = plan->file_data + pg->desc.data_offset;
+            size_t comp_sz = (size_t)pg->desc.comp_size;
+            size_t uncomp_sz = (size_t)pg->desc.uncomp_size;
+            const uint8_t *raw = NULL;
+            if (plan->compression == PQ_COMP_UNCOMPRESSED) {
+                if (comp_sz != uncomp_sz) { atomic_store(&ctx->failed, 1); break; }
+                raw = src;
+            } else {
+                if (!snappy_decompress(src, comp_sz, scratch, uncomp_sz)) {
+                    atomic_store(&ctx->failed, 1);
+                    break;
+                }
+                raw = scratch;
+            }
+            size_t pos = 0;
+            if (plan->max_def_level == 1) {
+                if (pos + 4 > uncomp_sz) { atomic_store(&ctx->failed, 1); break; }
+                uint32_t def_len = rd_le32(raw + pos);
+                pos += 4;
+                if (def_len > uncomp_sz - pos ||
+                    !decode_def_levels(raw + pos, def_len, nv, &pg->valid, &pg->null_count)) {
+                    atomic_store(&ctx->failed, 1);
+                    break;
+                }
+                pos += def_len;
+            }
+            ntot += pg->null_count;
+            const uint8_t *valid = pg->valid;
+            const uint8_t *p = raw + pos;
+            const uint8_t *pend = raw + uncomp_sz;
+
+            if (!ctx->offsets_is_i64) {
+                int32_t *offs = (int32_t *)dst_offs;
+                if (!valid) {
+                    for (int32_t i = 0; i < nv; ++i) {
+                        offs[rcur + i] = (int32_t)bcur;
+                        if (__builtin_expect((size_t)(pend - p) < 4, 0)) { atomic_store(&ctx->failed, 1); break; }
+                        uint32_t slen = rd_le32(p);
+                        p += 4;
+                        if (__builtin_expect(slen > (size_t)(pend - p) || bcur + slen > max_b, 0)) {
+                            atomic_store(&ctx->failed, 1);
+                            break;
+                        }
+                        if (slen) memcpy(dst_data + bcur, p, slen);
+                        p += slen;
+                        bcur += slen;
+                    }
+                } else {
+                    for (int32_t i = 0; i < nv; ++i) {
+                        offs[rcur + i] = (int32_t)bcur;
+                        if (valid[i]) {
+                            if ((size_t)(pend - p) < 4) { atomic_store(&ctx->failed, 1); break; }
+                            uint32_t slen = rd_le32(p);
+                            p += 4;
+                            if (slen > (size_t)(pend - p) || bcur + slen > max_b) {
+                                atomic_store(&ctx->failed, 1);
+                                break;
+                            }
+                            if (slen) memcpy(dst_data + bcur, p, slen);
+                            p += slen;
+                            bcur += slen;
+                        }
+                    }
+                }
+            } else {
+                int64_t *offs = (int64_t *)dst_offs;
+                if (!valid) {
+                    for (int32_t i = 0; i < nv; ++i) {
+                        offs[rcur + i] = bcur;
+                        if (__builtin_expect((size_t)(pend - p) < 4, 0)) { atomic_store(&ctx->failed, 1); break; }
+                        uint32_t slen = rd_le32(p);
+                        p += 4;
+                        if (__builtin_expect(slen > (size_t)(pend - p) || bcur + slen > max_b, 0)) {
+                            atomic_store(&ctx->failed, 1);
+                            break;
+                        }
+                        if (slen) memcpy(dst_data + bcur, p, slen);
+                        p += slen;
+                        bcur += slen;
+                    }
+                } else {
+                    for (int32_t i = 0; i < nv; ++i) {
+                        offs[rcur + i] = bcur;
+                        if (valid[i]) {
+                            if ((size_t)(pend - p) < 4) { atomic_store(&ctx->failed, 1); break; }
+                            uint32_t slen = rd_le32(p);
+                            p += 4;
+                            if (slen > (size_t)(pend - p) || bcur + slen > max_b) {
+                                atomic_store(&ctx->failed, 1);
+                                break;
+                            }
+                            if (slen) memcpy(dst_data + bcur, p, slen);
+                            p += slen;
+                            bcur += slen;
+                        }
+                    }
+                }
+            }
+        } else {
+            /* Pre-decoded dictionary page. */
+            ntot += pg->null_count;
+            const uint8_t *valid = pg->valid;
+            const uint32_t *idxs = pg->dict_indices;
+            int32_t di = 0;
+            if (!ctx->offsets_is_i64) {
+                int32_t *offs = (int32_t *)dst_offs;
+                for (int32_t i = 0; i < nv; ++i) {
+                    offs[rcur + i] = (int32_t)bcur;
+                    if (!valid || valid[i]) {
+                        uint32_t idx = idxs[di++];
+                        uint32_t slen = plan->dict_lens[idx];
+                        if (slen) memcpy(dst_data + bcur, plan->dict_ptrs[idx], slen);
+                        bcur += slen;
+                    }
+                }
+            } else {
+                int64_t *offs = (int64_t *)dst_offs;
+                for (int32_t i = 0; i < nv; ++i) {
+                    offs[rcur + i] = bcur;
+                    if (!valid || valid[i]) {
+                        uint32_t idx = idxs[di++];
+                        uint32_t slen = plan->dict_lens[idx];
+                        if (slen) memcpy(dst_data + bcur, plan->dict_ptrs[idx], slen);
+                        bcur += slen;
+                    }
+                }
+            }
+            free(pg->dict_indices);
+            pg->dict_indices = NULL;
+        }
+        rcur += nv;
+    }
+
+    free(scratch);
+    if (ctx->offsets_is_i64) {
+        ((int64_t *)dst_offs)[rcur] = bcur;
+    } else {
+        ((int32_t *)dst_offs)[rcur] = (int32_t)bcur;
+    }
+    part->actual_bytes = bcur;
+    part->null_count = ntot;
+    ctx->out_actual_bytes[tid] = bcur;
+    ctx->out_null_counts[tid] = ntot;
+}
+
+HALO_EXPORT int parquet_stream_string_chunk(
+    void *handle,
+    void *const *offs_ptrs,
+    int offsets_is_i64,
+    uint8_t *const *data_ptrs,
+    int64_t *out_actual_bytes,
+    int64_t *out_null_counts
+) {
+    ParquetStreamPlan *plan = (ParquetStreamPlan *)handle;
+    PqStreamCtx ctx = {plan, offs_ptrs, offsets_is_i64, data_ptrs, out_actual_bytes, out_null_counts, 0};
+    atomic_init(&ctx.failed, 0);
+    run_parallel(plan->num_parts, pq_stream_worker, &ctx);
+    return atomic_load(&ctx.failed) == 0 ? 1 : 0;
+}
+
+HALO_EXPORT void pq_stream_pack_validity(void *handle, int32_t part_idx, uint8_t *out_validity) {
+    ParquetStreamPlan *plan = (ParquetStreamPlan *)handle;
+    const StreamPart *part = &plan->parts[part_idx];
+    size_t nbytes = ((size_t)part->num_rows + 7u) >> 3;
+    memset(out_validity, 0xFF, nbytes);
+    for (size_t pi = part->page_start; pi < part->page_end; ++pi) {
+        const DecodedPage *pg = &plan->pages[pi];
+        if (!pg->valid) continue;
+        int64_t r0 = pg->row_start;
+        int32_t nv = pg->desc.num_values;
+        for (int32_t i = 0; i < nv; ++i) {
+            if (!pg->valid[i]) {
+                size_t bit = (size_t)(r0 + i);
+                out_validity[bit >> 3] &= (uint8_t)~(1u << (bit & 7u));
             }
         }
     }

@@ -255,7 +255,7 @@ static void pack_worker(int32_t tid, void *arg) {
     free(bin_fhead); free(bin_ftail); free(frag_next); free(touched_sp);
 }
 
-void *pack_bfd_arrow(
+HALO_EXPORT void *pack_bfd_arrow(
     int64_t num_rows,
     int32_t seq_length,
     int32_t batch_size,
@@ -294,9 +294,9 @@ void *pack_bfd_arrow(
     return res;
 }
 
-int64_t pack_result_num_rows(void *r) { return ((PackedRunResult *)r)->num_rows; }
-int64_t pack_result_total_tokens(void *r) { return ((PackedRunResult *)r)->total_tokens; }
-int64_t pack_result_total_seq_lengths(void *r) { return ((PackedRunResult *)r)->total_seq_lengths; }
+HALO_EXPORT int64_t pack_result_num_rows(void *r) { return ((PackedRunResult *)r)->num_rows; }
+HALO_EXPORT int64_t pack_result_total_tokens(void *r) { return ((PackedRunResult *)r)->total_tokens; }
+HALO_EXPORT int64_t pack_result_total_seq_lengths(void *r) { return ((PackedRunResult *)r)->total_seq_lengths; }
 
 typedef struct {
     const PackedRunResult *res;
@@ -327,7 +327,7 @@ static void pack_mat_worker(int32_t tid, void *arg) {
     }
 }
 
-void pack_result_materialize(
+HALO_EXPORT void pack_result_materialize(
     void *r_ptr,
     int64_t *out_val_offsets,
     int32_t *out_sl_offsets,
@@ -366,7 +366,7 @@ void pack_result_materialize(
     free(batch_sl_off);
 }
 
-void pack_result_destroy(void *r_ptr) {
+HALO_EXPORT void pack_result_destroy(void *r_ptr) {
     if (!r_ptr) return;
     PackedRunResult *res = (PackedRunResult *)r_ptr;
     for (size_t b = 0; b < res->num_batches; ++b) {

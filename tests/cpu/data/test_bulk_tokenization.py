@@ -1,13 +1,17 @@
 """Parity and edge-case tests for native C11 bulk BPE tokenization, BFD packing and local Parquet loading."""
 
+import json
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
+from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Regex, Tokenizer, normalizers, pre_tokenizers
 from tokenizers.models import BPE
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer
 from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.bulk_tokenization import (
@@ -15,6 +19,7 @@ from halo.data.pipeline.bulk_tokenization import (
     _PAT_GPT2,
     _PAT_O200K,
     _PAT_TEKKEN,
+    _try_prebuilt_tokenizer_model,
     bulk_tokenize_text_dataset,
     get_native_bpe_lib,
     pack_bfd_arrow_table,
@@ -33,11 +38,14 @@ from halo.data.pipeline.unicode_tables import (
     C_OTHER,
     C_SPACE,
     FLAG_CCC_NONZERO,
+    FLAG_DECOMPOSABLE,
     FLAG_NFC_UNSAFE,
     FLAG_UNASSIGNED_PY,
+    get_nfc_detail_tables,
     get_unicode_class_table,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.prepare_dataset_tool import _fast_tokenizer_vocab_len, _try_fast_local_qwen2_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources.loading import load_dataset_from_source
 
@@ -536,6 +544,223 @@ def test_prefetch_native_bpe_lib_idempotent():
     prefetch_native_bpe_lib()
     prefetch_native_bpe_lib()
     assert get_native_bpe_lib() is not None
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "NONE"])
+@pytest.mark.parametrize("use_dictionary", [True, False])
+@pytest.mark.parametrize("use_large_string", [False, True])
+def test_read_parquet_table_fast_streaming_plain_and_mixed_dict(
+    tmp_path, compression, use_dictionary, use_large_string
+):
+    # >4 MiB PLAIN payload across multiple pages exercises the zero-double-buffer streaming reader
+    # (including mixed RLE_DICT + PLAIN when dictionary_pagesize_limit overflows to PLAIN pages).
+    n_rows = 8000
+    payload = "the quick brown fox jumps over the lazy dog café 🚀 " * 15
+    rows = [None if i % 97 == 0 else ("" if i % 53 == 0 else f"r{i:05d} {payload}") for i in range(n_rows)]
+    col_type = pa.large_string() if use_large_string else pa.string()
+    ref = pa.table(
+        {
+            "id": pa.array([f"id_{i % 32}" for i in range(n_rows)], type=pa.string()),
+            "text": pa.array(rows, type=col_type),
+        }
+    )
+    pq_path = tmp_path / f"stream_{compression}_{use_dictionary}_{use_large_string}.parquet"
+    pq.write_table(
+        ref,
+        str(pq_path),
+        compression=compression,
+        use_dictionary=use_dictionary,
+        dictionary_pagesize_limit=32768,
+        data_page_size=262144,
+        data_page_version="1.0",
+    )
+    for nw in (1, 4):
+        got = read_parquet_table_fast(str(pq_path), num_proc=nw)
+        assert got is not None
+        if nw > 1:
+            assert got.column("text").num_chunks > 1
+        assert got.schema.equals(ref.schema)
+        assert got.equals(ref)
+
+
+@pytest.mark.parametrize("use_large_string", [False, True])
+@pytest.mark.parametrize("truncate", [False, True])
+def test_multichunk_arrow_tokenization_and_cache_tiers(use_large_string, truncate):
+    tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K, nfc=True, added_tokens=[AddedToken("<|sep|>", special=True)]
+    )
+    # Exercise 2-8 B (FastPieceCache), 9-16 B (FastLongCache), 17-64 B (WordCache / incremental BPE),
+    # >64 B (heap BPE), plus fallbacks spread across multiple sliced Arrow chunks.
+    long_word = "abcdefghij" * 8
+    chunks_py = [
+        [
+            "the the do n't 12 ab abcdefghi abcdefghijklmno " + long_word,
+            "chunk0 added <|sep|> fallback",
+            "",
+        ],
+        [
+            "skip-me-by-slice",
+            "chunk1 NFD cafe\u0301 and precomposed caf\u00e9\u0323",
+            "the the abcdefghijklm " + ("the " * 20),
+            "chunk1 out-of-order Arabic \u0651\u064e vs canonical \u064e\u0651",
+        ],
+        [
+            "chunk2 Hangul \uac00\u11a8 and Cyrillic \u0435\u0301 and <|sep|>",
+            "ordinary ASCII 1234567890 don't won't I've YOU'LL",
+        ],
+    ]
+    arr_type = pa.large_string() if use_large_string else pa.string()
+    pa_chunks = [
+        pa.array(chunks_py[0], type=arr_type),
+        pa.array(chunks_py[1], type=arr_type).slice(1),  # non-zero Arrow offset
+        pa.array(chunks_py[2], type=arr_type),
+    ]
+    chunked = pa.chunked_array(pa_chunks)
+    assert chunked.num_chunks == 3
+    ds = Dataset(InMemoryTable(pa.table({"text": chunked})))
+    texts = ds["text"]
+    max_len = 24
+    expected = []
+    for t in texts:
+        ids = tok(t, add_special_tokens=False)["input_ids"]
+        if not ids:
+            continue
+        if truncate:
+            ids = ids[: max_len - 1]
+        ids = [*ids, tok.eos_token_id]
+        expected.append(ids)
+    assert len(expected) == len(texts) - 1
+
+    for nw in (1, 4):
+        got = bulk_tokenize_text_dataset(
+            ds,
+            tok,
+            text_field="text",
+            max_length=max_len,
+            append_eos=True,
+            truncate=truncate,
+            include_attention_mask=True,
+            num_proc=nw,
+        )
+        assert got is not None
+        assert got["input_ids"] == expected
+        assert got["attention_mask"] == [[1] * len(r) for r in expected]
+
+
+def test_uax15_nfc_detail_tables_decomposable_and_ordering():
+    uclass = get_unicode_class_table()
+    nfc_blob = get_nfc_detail_tables()
+    assert len(nfc_blob) > 16
+    # Precomposed starters that have non-trivial NFD must carry FLAG_DECOMPOSABLE.
+    for cp in (0x00E9, 0x1EE5, 0x00EA, 0xAC00):
+        assert uclass[cp] & FLAG_DECOMPOSABLE
+    # Plain ASCII and non-decomposable starters must not carry FLAG_DECOMPOSABLE.
+    for cp in (ord("a"), 0x05D0, 0x4E2D):
+        assert not (uclass[cp] & FLAG_DECOMPOSABLE)
+
+    tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K, nfc=True, added_tokens=[AddedToken("<|sep|>", special=True)]
+    )
+    tricky = [
+        "caf\u00e9\u0323",
+        "\u1ee5\u0301",
+        "\u00ea\u0301",
+        "\u00e1\u0302",
+        "\uac00\u11a8",
+        "\u0435\u0301 non-composable Cyrillic",
+        "\u064e\u0651 canonical Arabic order",
+        "\u0651\u064e reversed Arabic order",
+        "mixed caf\u00e9\u0323 + <|sep|> + \u0435\u0301",
+    ]
+    ds = Dataset.from_dict({"text": tricky})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        tok,
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    expected = [[*tok(t, add_special_tokens=False)["input_ids"], tok.eos_token_id] for t in tricky]
+    assert got["input_ids"] == expected
+
+
+def test_try_fast_local_qwen2_tokenizer_parity_and_guards(tmp_path):
+    alphabet = _byte_level_alphabet()
+    vocab = {ch: i for i, ch in enumerate(alphabet)}
+    vocab["<|endoftext|>"] = len(vocab)
+    vocab["<|im_start|>"] = len(vocab)
+    vocab["<|im_end|>"] = len(vocab)
+    t_th = _to_byte_level("t") + _to_byte_level("h")
+    vocab[t_th] = len(vocab)
+    merges = [(_to_byte_level("t"), _to_byte_level("h"))]
+
+    qwen_dir = tmp_path / "qwen2_tok"
+    qwen_dir.mkdir()
+    src_tok = Qwen2Tokenizer(
+        vocab=vocab,
+        merges=merges,
+        unk_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+    )
+    src_tok.add_tokens([AddedToken("<|im_start|>", special=True), AddedToken("<|im_end|>", special=True)])
+    src_tok.save_pretrained(str(qwen_dir))
+
+    auto_tok = AutoTokenizer.from_pretrained(str(qwen_dir))
+    fast_tok = _try_fast_local_qwen2_tokenizer(str(qwen_dir))
+    assert fast_tok is not None
+    assert type(fast_tok) is Qwen2Tokenizer
+    assert fast_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
+    assert fast_tok.eos_token == auto_tok.eos_token
+    assert fast_tok.pad_token == auto_tok.pad_token
+    assert fast_tok.unk_token == auto_tok.unk_token
+    assert fast_tok.add_prefix_space == auto_tok.add_prefix_space
+    assert _fast_tokenizer_vocab_len(fast_tok) == len(auto_tok)
+
+    probes = [
+        "the quick brown fox don't jump 12345",
+        "<|im_start|>user\ncafe\u0301 caf\u00e9\u0323<|im_end|>",
+    ]
+    for p in probes:
+        assert fast_tok(p, add_special_tokens=False)["input_ids"] == auto_tok(p, add_special_tokens=False)["input_ids"]
+
+    # Speculative prebuilt model path + parity through bulk_tokenize_text_dataset.
+    lib = get_native_bpe_lib()
+    assert lib is not None
+    _try_prebuilt_tokenizer_model(lib, str(qwen_dir), num_proc=2)
+    ds = Dataset.from_dict({"text": probes})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        fast_tok,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    expected = [[*auto_tok(p, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for p in probes]
+    assert got["input_ids"] == expected
+
+    # Guard checks: auto_map, non-Qwen2 class, custom tokenizer_file, missing tokenizer.json -> None.
+    cfg_path = qwen_dir / "tokenizer_config.json"
+    orig_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    for mutated in (
+        {**orig_cfg, "auto_map": {"AutoTokenizer": ["custom.Tok", None]}},
+        {**orig_cfg, "tokenizer_class": "LlamaTokenizerFast"},
+        {**orig_cfg, "tokenizer_file": "other.json"},
+    ):
+        cfg_path.write_text(json.dumps(mutated), encoding="utf-8")
+        assert _try_fast_local_qwen2_tokenizer(str(qwen_dir)) is None
+
+    cfg_path.write_text(json.dumps(orig_cfg), encoding="utf-8")
+    (qwen_dir / "tokenizer.json").unlink()
+    assert _try_fast_local_qwen2_tokenizer(str(qwen_dir)) is None
 
 
 if __name__ == "__main__":

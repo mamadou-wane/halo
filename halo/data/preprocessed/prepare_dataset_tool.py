@@ -3,18 +3,28 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from tokenizers import AddedToken, Regex, decoders, normalizers, pre_tokenizers
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, TokenizersBackend
+
+try:
+    from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX as _QWEN2_PRETOKENIZE_REGEX
+    from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer as _Qwen2Tokenizer
+except ImportError:
+    _QWEN2_PRETOKENIZE_REGEX = None
+    _Qwen2Tokenizer = None
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
@@ -82,16 +92,82 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _try_fast_local_qwen2_tokenizer(model_dir: str) -> PreTrainedTokenizer | None:
+    """Fast-load local ``Qwen2Tokenizer`` directly from ``tokenizer.json`` in Rust, matching ``AutoTokenizer``."""
+    root = Path(model_dir)
+    tok_json = root / "tokenizer.json"
+    cfg_json = root / "tokenizer_config.json"
+    if not (tok_json.is_file() and cfg_json.is_file()):
+        return None
+    try:
+        with cfg_json.open(encoding="utf-8") as handle:
+            tcfg = json.load(handle)
+        if (
+            _Qwen2Tokenizer is None
+            or _QWEN2_PRETOKENIZE_REGEX is None
+            or not isinstance(tcfg, dict)
+            or tcfg.get("tokenizer_class") != "Qwen2Tokenizer"
+            or "auto_map" in tcfg
+            or tcfg.get("tokenizer_file") not in (None, "tokenizer.json")
+        ):
+            return None
+
+        qwen2_defaults = {
+            "unk_token": "<|endoftext|>",
+            "eos_token": "<|endoftext|>",
+            "pad_token": "<|endoftext|>",
+            "add_prefix_space": None,
+        }
+        missing_defaults = {k: v for k, v in qwen2_defaults.items() if k not in tcfg}
+        tokenizer = TokenizersBackend.from_pretrained(model_dir, **missing_defaults)
+        tokenizer.__class__ = _Qwen2Tokenizer
+        add_prefix_space = bool(tokenizer.add_prefix_space) if tokenizer.add_prefix_space is not None else False
+        tokenizer._tokenizer.decoder = decoders.ByteLevel()
+        tokenizer._tokenizer.normalizer = normalizers.NFC()
+        tokenizer._tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(_QWEN2_PRETOKENIZE_REGEX), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=add_prefix_space, use_regex=False),
+            ]
+        )
+        vocab_path = root / "vocab.json"
+        if vocab_path.is_file():
+            tokenizer.vocab_file = str(vocab_path)
+            tokenizer.init_kwargs["vocab_file"] = str(vocab_path)
+        merges_path = root / "merges.txt"
+        if merges_path.is_file():
+            tokenizer.init_kwargs["merges_file"] = str(merges_path)
+        tokenizer.add_tokens([AddedToken(token, special=True) for token in tokenizer.all_special_tokens])
+        return tokenizer
+    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+        return None
+
+
+def _fast_tokenizer_vocab_len(tokenizer: PreTrainedTokenizer) -> int:
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None and hasattr(backend, "get_vocab_size") and hasattr(backend, "get_added_tokens_decoder"):
+        base = int(backend.get_vocab_size(with_added_tokens=False))
+        added = backend.get_added_tokens_decoder()
+        if all(int(aid) >= base for aid in added):
+            return base + len(added)
+    return len(tokenizer)
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    prefetch_native_bpe_lib()
+    prefetch_native_bpe_lib(
+        config.model_name_or_path if not config.trust_remote_code else None,
+        num_proc=config.num_proc or available_cpu_count(),
+    )
     try:
         logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
-        )
+        tokenizer = None if config.trust_remote_code else _try_fast_local_qwen2_tokenizer(config.model_name_or_path)
+        if tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
         apply_tokenizer_overrides(tokenizer, config)
 
-        logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+        logger.info(f"Tokenizer vocab size: {_fast_tokenizer_vocab_len(tokenizer)}")
         logger.info(f"Pad token: {tokenizer.pad_token}")
         logger.info(f"EOS token: {tokenizer.eos_token}")
 
