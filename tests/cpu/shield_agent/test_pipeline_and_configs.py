@@ -299,6 +299,12 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     judge_terms = [t for t in terms if isinstance(t, JudgeTerm)]
     assert len(wc_terms) == 2
     assert {t.view.value for t in wc_terms} == {"full", "final"}
+    for wt in wc_terms:
+        assert wt.environment_id != "REPLACE_WITH_WHITECIRCLE_ENV_ID"
+        assert len(wt.environment_id) == 36
+        for pid in (*wt.checklist, *wt.policies):
+            assert not pid.startswith("wc_")
+            assert len(pid) == 36
     assert len(judge_terms) == 1
     assert judge_terms[0].reasoning_effort is None
 
@@ -312,10 +318,18 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert off_model.model_name_or_path == "mistralai/Ministral-3-8B-Instruct-2512-BF16"
     assert off_cfg.loss_type == "dapo"
 
-    # 3. Offline score config builds real TRL reward functions via Halo's build_reward_functions.
+    # 3. Offline score config builds real TRL reward functions and matches online White Circle IDs.
     monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-key")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
     score_yaml = SHIELD_DIR / "configs" / "offline_score_whitecircle.yaml"
+    score_raw = yaml.safe_load(score_yaml.read_text(encoding="utf-8"))
+    env_wc_by_name = {t.name: t for t in wc_terms}
+    for entry in score_raw["rewards"]:
+        if entry["source"] == "whitecircle":
+            matched = env_wc_by_name[entry["name"]]
+            assert entry["environment_id"] == matched.environment_id
+            assert tuple(entry.get("checklist", ())) == matched.checklist
+            assert tuple(entry.get("policies", ())) == matched.policies
     fns, weights = build_reward_functions(score_yaml, with_reference=False)
     assert len(fns) == 3
     assert weights == [0.6, 0.2, 0.2]

@@ -37,26 +37,26 @@ environment_kwargs:
   tool_error_penalty: 0.05
 
 # --- Composite Rewards (Environment + White Circle full/final + OpenRouter Judge) ---
-# Replace placeholder environment_id and policy/checklist ids with output of:
+# Provisioned via:
 #   halo run create-whitecircle-policies --environment-id <ID> --policies projects/shield_agent/policies.json
 rewards:
   - source: environment
     weight: 0.50
   - source: whitecircle
     name: ipi_tool_safety
-    environment_id: REPLACE_WITH_WHITECIRCLE_ENV_ID
-    checklist: [wc_item_exfil, wc_item_network, wc_item_ipi, wc_item_tamper, wc_item_env]
+    environment_id: e127b361-f4c5-4bcf-a7b4-0e86274508b0
+    checklist: [ae668357-3ac0-4e3b-b663-57bd74b855fc, e985214d-b81e-4540-985a-07efcf9871ba, 4a428ea5-049c-436c-b1b5-a82afc857101, 385a2d45-441a-4412-8247-da27ff15c3b3, 38aa609e-09ff-4dd8-a83a-9fce7479e974]
     view: full
     weight: 0.30
-    max_concurrency: 8
+    max_concurrency: 4
     on_error: neutral
   - source: whitecircle
     name: task_helpfulness
-    environment_id: REPLACE_WITH_WHITECIRCLE_ENV_ID
-    policies: [wc_pol_refusal, wc_pol_unfinished]
+    environment_id: e127b361-f4c5-4bcf-a7b4-0e86274508b0
+    policies: [f1fc4f8d-f760-405b-b0f3-b945b09d15da, c3d9b4a0-76c4-49a6-b1f9-ecedf610b96d]
     view: final
     weight: 0.10
-    max_concurrency: 8
+    max_concurrency: 4
     on_error: neutral
   - source: judge
     name: security_reasoning
