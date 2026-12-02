@@ -9,10 +9,13 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedTritonLauncher
+
 _L2_EPS = tl.constexpr(1e-6)
 _SCALE_GRAD_ROWS = 4096
 # One-element per-(device, dtype) placeholders so optional Triton pointer args keep fixed pointer dtypes.
 _placeholders: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_WARPS_KW = {4: {"num_warps": 4}}
 
 
 def device_placeholder(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -150,6 +153,10 @@ def _head_l2_clip_bwd_kernel(
     tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_head_l2_clip_fwd = CachedTritonLauncher(_head_l2_clip_fwd_kernel)
+_launch_head_l2_clip_bwd = CachedTritonLauncher(_head_l2_clip_bwd_kernel)
+
+
 class _FusedHeadL2Clip(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -164,7 +171,12 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         orig_shape = x.shape
         x_c = x.contiguous()
         sc_c = scale.contiguous() if scale is not None else None
-        pos_c = position_ids.to(torch.int64).contiguous() if position_ids is not None else None
+        if position_ids is None:
+            pos_c = None
+        elif position_ids.dtype is torch.int64 and position_ids.is_contiguous():
+            pos_c = position_ids
+        else:
+            pos_c = position_ids.to(torch.int64).contiguous()
 
         head_dim = orig_shape[-1]
         if sc_c is None and pos_c is None:
@@ -179,24 +191,33 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         if n_rows > 0:
             bd = triton.next_power_of_2(head_dim)
             rows, warps = _clip_tile(bd)
-            _head_l2_clip_fwd_kernel[(triton.cdiv(n_rows, rows),)](
-                x_c,
-                sc_c if sc_c is not None else x_c,
-                pos_c if pos_c is not None else x_c,
-                out,
-                n_rows,
-                seq_len,
-                num_heads,
-                head_dim,
-                pos_stride_b,
-                threshold,
-                log_alpha,
-                log_n_floor,
-                HAS_SCALE=sc_c is not None,
-                HAS_LOG_SCALE=pos_c is not None,
-                ROWS=rows,
-                BD=bd,
-                num_warps=warps,
+            sc_arg = sc_c if sc_c is not None else x_c
+            pos_arg = pos_c if pos_c is not None else x_c
+            has_scale = sc_c is not None
+            has_log = pos_c is not None
+            _launch_head_l2_clip_fwd(
+                x_c.device.index or 0,
+                (triton.cdiv(n_rows, rows),),
+                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, head_dim, has_scale, has_log, rows, bd, warps),
+                (
+                    x_c,
+                    sc_arg,
+                    pos_arg,
+                    out,
+                    n_rows,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_stride_b,
+                    threshold,
+                    log_alpha,
+                    log_n_floor,
+                    has_scale,
+                    has_log,
+                    rows,
+                    bd,
+                ),
+                _WARPS_KW[warps],
             )
 
         ctx.save_for_backward(x_c, sc_c, pos_c)
@@ -245,27 +266,36 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         if n_rows > 0:
             bd = triton.next_power_of_2(head_dim)
             rows, warps = _clip_tile(bd)
-            _head_l2_clip_bwd_kernel[(triton.cdiv(n_rows, rows),)](
-                x_c,
-                sc_c if sc_c is not None else x_c,
-                pos_c if pos_c is not None else x_c,
-                dy,
-                dx,
-                gu,
-                n_rows,
-                seq_len,
-                num_heads,
-                head_dim,
-                pos_stride_b,
-                threshold,
-                log_alpha,
-                log_n_floor,
-                1 if need_dsc else 0,
-                HAS_SCALE=sc_c is not None,
-                HAS_LOG_SCALE=pos_c is not None,
-                ROWS=rows,
-                BD=bd,
-                num_warps=warps,
+            sc_arg = sc_c if sc_c is not None else x_c
+            pos_arg = pos_c if pos_c is not None else x_c
+            has_scale = sc_c is not None
+            has_log = pos_c is not None
+            _launch_head_l2_clip_bwd(
+                x_c.device.index or 0,
+                (triton.cdiv(n_rows, rows),),
+                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, dy.dtype, head_dim, has_scale, has_log, rows, bd, warps),
+                (
+                    x_c,
+                    sc_arg,
+                    pos_arg,
+                    dy,
+                    dx,
+                    gu,
+                    n_rows,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_stride_b,
+                    threshold,
+                    log_alpha,
+                    log_n_floor,
+                    1 if need_dsc else 0,
+                    has_scale,
+                    has_log,
+                    rows,
+                    bd,
+                ),
+                _WARPS_KW[warps],
             )
 
         d_scale = None
@@ -322,6 +352,10 @@ def _unweighted_rmsnorm_bwd_kernel(x_ptr, r_ptr, dy_ptr, dx_ptr, n_rows, width, 
     tl.store(dx_ptr + offs, (dy * r[:, None] - x * coeff[:, None]).to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_unweighted_rmsnorm_fwd = CachedTritonLauncher(_unweighted_rmsnorm_fwd_kernel)
+_launch_unweighted_rmsnorm_bwd = CachedTritonLauncher(_unweighted_rmsnorm_bwd_kernel)
+
+
 class _FusedUnweightedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -334,8 +368,12 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
             rows, warps = _clip_tile(bd)
-            _unweighted_rmsnorm_fwd_kernel[(triton.cdiv(n_rows, rows),)](
-                x2d, out, r, n_rows, width, eps, ROWS=rows, BD=bd, num_warps=warps
+            _launch_unweighted_rmsnorm_fwd(
+                x2d.device.index or 0,
+                (triton.cdiv(n_rows, rows),),
+                (x2d.dtype, width, rows, bd, warps),
+                (x2d, out, r, n_rows, width, eps, rows, bd),
+                _WARPS_KW[warps],
             )
         ctx.save_for_backward(x2d, r)
         ctx.shape = shape
@@ -351,8 +389,12 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
             rows, warps = _clip_tile(bd)
-            _unweighted_rmsnorm_bwd_kernel[(triton.cdiv(n_rows, rows),)](
-                x2d, r, dy, dx, n_rows, width, ROWS=rows, BD=bd, num_warps=warps
+            _launch_unweighted_rmsnorm_bwd(
+                x2d.device.index or 0,
+                (triton.cdiv(n_rows, rows),),
+                (x2d.dtype, dy.dtype, width, rows, bd, warps),
+                (x2d, r, dy, dx, n_rows, width, rows, bd),
+                _WARPS_KW[warps],
             )
         return dx.view(ctx.shape), None
 
@@ -395,6 +437,10 @@ def _sigmoid_mul_bwd_kernel(
         tl.store(dg_ptr + off, (dy * x * s * (1.0 - s)).to(dg_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_sigmoid_mul_fwd = CachedTritonLauncher(_sigmoid_mul_fwd_kernel)
+_launch_sigmoid_mul_bwd = CachedTritonLauncher(_sigmoid_mul_bwd_kernel)
+
+
 class _FusedSigmoidMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate_logit: torch.Tensor) -> torch.Tensor:
@@ -407,7 +453,12 @@ class _FusedSigmoidMul(torch.autograd.Function):
         if n_rows > 0:
             block, rows = 512, 4
             grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block))
-            _sigmoid_mul_fwd_kernel[grid](x2d, g2d, out, n_rows, width, BLOCK=block, ROWS=rows)
+            _launch_sigmoid_mul_fwd(
+                x2d.device.index or 0,
+                grid,
+                (x2d.dtype, g2d.dtype, width),
+                (x2d, g2d, out, n_rows, width, block, rows),
+            )
         ctx.save_for_backward(x2d, g2d)
         ctx.shape = shape
         return out.view(shape)
@@ -423,7 +474,12 @@ class _FusedSigmoidMul(torch.autograd.Function):
         if n_rows > 0:
             block, rows = 512, 4
             grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block))
-            _sigmoid_mul_bwd_kernel[grid](x2d, g2d, dy, dx, dg, n_rows, width, BLOCK=block, ROWS=rows)
+            _launch_sigmoid_mul_bwd(
+                x2d.device.index or 0,
+                grid,
+                (x2d.dtype, g2d.dtype, dy.dtype, width),
+                (x2d, g2d, dy, dx, dg, n_rows, width, block, rows),
+            )
         return dx.view(ctx.shape), dg.view(ctx.shape)
 
 

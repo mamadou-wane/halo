@@ -12,11 +12,17 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.triton_launch import CachedTritonLauncher
+
 # Column tile widths (exact divisors of Mini's 2304 and Small's 4608, powers of two for tl.arange).
 _REDUCE_BD = 512
 _STREAM_BD = 256
 # Row chunk size for the atomic-free d_query matmul (skipped when query is frozen, e.g. LoRA).
 _QUERY_GRAD_ROWS = 4096
+# Fused softmax/backward-prep tile bounds (covers Inkling-2-Mini K<=5 and Inkling-2-Small K<=9).
+_PREP_MAX_K = 16
+_PREP_ROWS = 16
+_LAUNCH_WARPS_4 = {"num_warps": 4}
 
 
 def _col_block(hidden: int, cap: int = _REDUCE_BD) -> int:
@@ -483,6 +489,85 @@ def _attn_res_bwd_grad_kernel(
                 tl.store(dpart_ptr + part_off, gs.to(dpart_ptr.dtype.element_ty), mask=d_mask)
 
 
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_fwd_softmax_wr_kernel(
+    logits_ptr,
+    inv_rms_ptr,
+    weights_ptr,
+    wr_ptr,
+    n_tokens,
+    k_prev,
+    Q: tl.constexpr,
+    BK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """Fused softmax over ``k_total <= BK`` blocks and ``wr = weights * inv_rms`` in one launch."""
+    k_total = k_prev + 1
+    ns = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    ks = tl.arange(0, BK)
+    n_in = ns < n_tokens
+    nk_in = n_in[:, None] & (ks < k_total)[None, :]
+    nk_off = ns[:, None] * k_total + ks[None, :]
+    r = tl.load(inv_rms_ptr + nk_off, mask=nk_in, other=0.0)
+    for j in tl.static_range(Q):
+        off = nk_off * Q + j
+        z = tl.load(logits_ptr + off, mask=nk_in, other=-float("inf"))
+        z_max = tl.where(n_in, tl.max(z, axis=1), 0.0)
+        e = tl.where(nk_in, tl.exp(tl.where(nk_in, z - z_max[:, None], -float("inf"))), 0.0)
+        denom = tl.where(n_in, tl.sum(e, axis=1), 1.0)
+        w = e / denom[:, None]
+        tl.store(weights_ptr + off, w, mask=nk_in)
+        tl.store(wr_ptr + off, w * r, mask=nk_in)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "k_prev"])
+def _attn_res_bwd_prep_kernel(
+    logits_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    gw_ptr,
+    cr2_ptr,
+    rw_ptr,
+    ragz_ptr,
+    n_tokens,
+    k_prev,
+    inv_hidden,
+    alpha,
+    Q: tl.constexpr,
+    BK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """Fused backward coefficient prep replacing 14 PyTorch elementwise/reduction launches with one kernel."""
+    k_total = k_prev + 1
+    ns = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    ks = tl.arange(0, BK)
+    nk_in = (ns < n_tokens)[:, None] & (ks < k_total)[None, :]
+    nk_off = ns[:, None] * k_total + ks[None, :]
+    r = tl.load(inv_rms_ptr + nk_off, mask=nk_in, other=0.0)
+    r_alpha = r * alpha
+    cr_acc = tl.zeros((ROWS, BK), dtype=tl.float32)
+    for j in tl.static_range(Q):
+        off = nk_off * Q + j
+        w = tl.load(weights_ptr + off, mask=nk_in, other=0.0)
+        g = tl.load(gw_ptr + off, mask=nk_in, other=0.0)
+        z = tl.load(logits_ptr + off, mask=nk_in, other=0.0)
+        wg = w * g
+        mu = tl.sum(wg, axis=1)
+        gz = w * (g - mu[:, None])
+        cr_acc += wg + gz * z
+        tl.store(rw_ptr + off, r * w, mask=nk_in)
+        tl.store(ragz_ptr + off, r_alpha * gz, mask=nk_in)
+    tl.store(cr2_ptr + nk_off, (cr_acc * inv_hidden) * (r * r), mask=nk_in)
+
+
+_launch_attn_res_fwd_stats = CachedTritonLauncher(_attn_res_fwd_stats_kernel)
+_launch_attn_res_fwd_softmax_wr = CachedTritonLauncher(_attn_res_fwd_softmax_wr_kernel)
+_launch_attn_res_fwd_combine = CachedTritonLauncher(_attn_res_fwd_combine_kernel)
+_launch_attn_res_bwd_gw = CachedTritonLauncher(_attn_res_bwd_gw_kernel)
+_launch_attn_res_bwd_prep = CachedTritonLauncher(_attn_res_bwd_prep_kernel)
+_launch_attn_res_bwd_grad = CachedTritonLauncher(_attn_res_bwd_grad_kernel)
+
+
 class _FusedAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -511,36 +596,48 @@ class _FusedAttentionResidual(torch.autograd.Function):
         logits = torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
 
         if n_tokens > 0:
-            _attn_res_fwd_stats_kernel[(n_tokens, k_total)](
-                blk,
-                part,
-                q_c,
-                inv_rms,
-                logits,
-                n_tokens,
-                k_prev,
-                hidden,
-                eps,
-                1.0 / math.sqrt(hidden),
-                Q=q_count,
-                BD=_col_block(hidden, _REDUCE_BD),
-                num_warps=4,
+            dev_idx = part.device.index or 0
+            bd_reduce = _col_block(hidden, _REDUCE_BD)
+            _launch_attn_res_fwd_stats(
+                dev_idx,
+                (n_tokens, k_total),
+                (blk.dtype, part.dtype, q_c.dtype, hidden, q_count, bd_reduce),
+                (
+                    blk,
+                    part,
+                    q_c,
+                    inv_rms,
+                    logits,
+                    n_tokens,
+                    k_prev,
+                    hidden,
+                    eps,
+                    1.0 / math.sqrt(hidden),
+                    q_count,
+                    bd_reduce,
+                ),
+                _LAUNCH_WARPS_4,
             )
-            weights = torch.softmax(logits, dim=-2)
-            wr = (weights * inv_rms.unsqueeze(-1)).contiguous()
+            if k_total <= _PREP_MAX_K and q_count <= 4:
+                weights = torch.empty_like(logits)
+                wr = torch.empty_like(logits)
+                _launch_attn_res_fwd_softmax_wr(
+                    dev_idx,
+                    (triton.cdiv(n_tokens, _PREP_ROWS),),
+                    (q_count,),
+                    (logits, inv_rms, weights, wr, n_tokens, k_prev, q_count, _PREP_MAX_K, _PREP_ROWS),
+                    _LAUNCH_WARPS_4,
+                )
+            else:
+                weights = torch.softmax(logits, dim=-2)
+                wr = (weights * inv_rms.unsqueeze(-1)).contiguous()
             bd_stream = _col_block(hidden, _STREAM_BD)
-            _attn_res_fwd_combine_kernel[(n_tokens, triton.cdiv(hidden, bd_stream))](
-                blk,
-                part,
-                wr,
-                out,
-                n_tokens,
-                k_prev,
-                hidden,
-                Q=q_count,
-                QUERY_FIRST=use_q_first,
-                BD=bd_stream,
-                num_warps=4,
+            _launch_attn_res_fwd_combine(
+                dev_idx,
+                (n_tokens, triton.cdiv(hidden, bd_stream)),
+                (blk.dtype, part.dtype, hidden, q_count, use_q_first, bd_stream),
+                (blk, part, wr, out, n_tokens, k_prev, hidden, q_count, use_q_first, bd_stream),
+                _LAUNCH_WARPS_4,
             )
         else:
             weights = torch.empty_like(logits)
@@ -570,46 +667,73 @@ class _FusedAttentionResidual(torch.autograd.Function):
         d_query = None
 
         if n_tokens > 0:
+            dev_idx = part.device.index or 0
+            bd_reduce = _col_block(hidden, _REDUCE_BD)
             gw = torch.empty((n_tokens, k_total, q_count), device=part.device, dtype=torch.float32)
-            _attn_res_bwd_gw_kernel[(n_tokens, k_total)](
-                blk,
-                part,
-                inv_rms,
-                dout,
-                gw,
-                n_tokens,
-                k_prev,
-                hidden,
-                Q=q_count,
-                QUERY_FIRST=use_q_first,
-                BD=_col_block(hidden, _REDUCE_BD),
-                num_warps=4,
+            _launch_attn_res_bwd_gw(
+                dev_idx,
+                (n_tokens, k_total),
+                (blk.dtype, part.dtype, hidden, q_count, use_q_first, bd_reduce),
+                (blk, part, inv_rms, dout, gw, n_tokens, k_prev, hidden, q_count, use_q_first, bd_reduce),
+                _LAUNCH_WARPS_4,
             )
             alpha = 1.0 / math.sqrt(hidden)
-            mu = (weights * gw).sum(dim=-2, keepdim=True)
-            gz = weights * (gw - mu)
-            cr2 = (((weights * gw + gz * logits).sum(dim=-1) / hidden) * (inv_rms * inv_rms)).contiguous()
-            rw = (inv_rms.unsqueeze(-1) * weights).contiguous()
-            ragz = ((inv_rms * alpha).unsqueeze(-1) * gz).contiguous()
+            if k_total <= _PREP_MAX_K and q_count <= 4:
+                cr2 = torch.empty((n_tokens, k_total), device=part.device, dtype=torch.float32)
+                rw = torch.empty_like(gw)
+                ragz = torch.empty_like(gw)
+                _launch_attn_res_bwd_prep(
+                    dev_idx,
+                    (triton.cdiv(n_tokens, _PREP_ROWS),),
+                    (q_count,),
+                    (
+                        logits,
+                        weights,
+                        inv_rms,
+                        gw,
+                        cr2,
+                        rw,
+                        ragz,
+                        n_tokens,
+                        k_prev,
+                        1.0 / hidden,
+                        alpha,
+                        q_count,
+                        _PREP_MAX_K,
+                        _PREP_ROWS,
+                    ),
+                    _LAUNCH_WARPS_4,
+                )
+            else:
+                mu = (weights * gw).sum(dim=-2, keepdim=True)
+                gz = weights * (gw - mu)
+                cr2 = (((weights * gw + gz * logits).sum(dim=-1) / hidden) * (inv_rms * inv_rms)).contiguous()
+                rw = (inv_rms.unsqueeze(-1) * weights).contiguous()
+                ragz = ((inv_rms * alpha).unsqueeze(-1) * gz).contiguous()
 
             bd_stream = _col_block(hidden, _STREAM_BD)
-            _attn_res_bwd_grad_kernel[(n_tokens, triton.cdiv(hidden, bd_stream))](
-                blk,
-                part,
-                q_c,
-                dout,
-                rw,
-                ragz,
-                cr2,
-                dblk,
-                dpart,
-                n_tokens,
-                k_prev,
-                hidden,
-                Q=q_count,
-                QUERY_FIRST=use_q_first,
-                BD=bd_stream,
-                num_warps=4,
+            _launch_attn_res_bwd_grad(
+                dev_idx,
+                (n_tokens, triton.cdiv(hidden, bd_stream)),
+                (blk.dtype, part.dtype, q_c.dtype, hidden, q_count, use_q_first, bd_stream),
+                (
+                    blk,
+                    part,
+                    q_c,
+                    dout,
+                    rw,
+                    ragz,
+                    cr2,
+                    dblk,
+                    dpart,
+                    n_tokens,
+                    k_prev,
+                    hidden,
+                    q_count,
+                    use_q_first,
+                    bd_stream,
+                ),
+                _LAUNCH_WARPS_4,
             )
 
             if need_dq:
@@ -738,6 +862,10 @@ def _dual_rmsnorm_cat_bwd_kernel(
         tl.store(dm_ptr + d_base + ds, (gm * rm - m * cm).to(dm_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_dual_rmsnorm_cat_fwd = CachedTritonLauncher(_dual_rmsnorm_cat_fwd_kernel)
+_launch_dual_rmsnorm_cat_bwd = CachedTritonLauncher(_dual_rmsnorm_cat_bwd_kernel)
+
+
 class _FusedDualRMSNormCat(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -758,19 +886,13 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         rm = torch.empty((n_tokens,), device=h_view.device, dtype=torch.float32)
 
         if n_tokens > 0:
-            _dual_rmsnorm_cat_fwd_kernel[(n_tokens,)](
-                h_view,
-                m_view,
-                out,
-                rh,
-                rm,
-                n_tokens,
-                hidden,
-                h_stride,
-                m_stride,
-                eps,
-                BD=_col_block(hidden),
-                num_warps=4,
+            bd = _col_block(hidden)
+            _launch_dual_rmsnorm_cat_fwd(
+                h_view.device.index or 0,
+                (n_tokens,),
+                (h_view.dtype, m_view.dtype, out_dtype, hidden, h_stride, m_stride, bd),
+                (h_view, m_view, out, rh, rm, n_tokens, hidden, h_stride, m_stride, eps, bd),
+                _LAUNCH_WARPS_4,
             )
 
         ctx.save_for_backward(h_view, m_view, rh, rm)
@@ -786,20 +908,13 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
         dh = torch.empty((n_tokens, hidden), device=h_view.device, dtype=h_view.dtype)
         dm = torch.empty((n_tokens, hidden), device=m_view.device, dtype=m_view.dtype)
         if n_tokens > 0:
-            _dual_rmsnorm_cat_bwd_kernel[(n_tokens,)](
-                h_view,
-                m_view,
-                rh,
-                rm,
-                dout,
-                dh,
-                dm,
-                n_tokens,
-                hidden,
-                h_stride,
-                m_stride,
-                BD=_col_block(hidden),
-                num_warps=4,
+            bd = _col_block(hidden)
+            _launch_dual_rmsnorm_cat_bwd(
+                h_view.device.index or 0,
+                (n_tokens,),
+                (h_view.dtype, m_view.dtype, dout.dtype, hidden, h_stride, m_stride, bd),
+                (h_view, m_view, rh, rm, dout, dh, dm, n_tokens, hidden, h_stride, m_stride, bd),
+                _LAUNCH_WARPS_4,
             )
         return dh.view(*lead_shape, hidden), dm.view(*lead_shape, hidden), None, None
 
@@ -881,6 +996,10 @@ def _message_mix_bwd_kernel(
         tl.store(dml_ptr + out_off, (dy * msg * (1.0 - m * m)).to(dml_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_message_mix_fwd = CachedTritonLauncher(_message_mix_fwd_kernel)
+_launch_message_mix_bwd = CachedTritonLauncher(_message_mix_bwd_kernel)
+
+
 class _FusedMessageMix(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -901,20 +1020,11 @@ class _FusedMessageMix(torch.autograd.Function):
         if n_rows > 0:
             block, rows = 512, 4
             grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block))
-            _message_mix_fwd_kernel[grid](
-                h_v,
-                m_v,
-                fl_v,
-                ml_v,
-                out,
-                n_rows,
-                width,
-                h_stride,
-                m_stride,
-                fl_stride,
-                ml_stride,
-                BLOCK=block,
-                ROWS=rows,
+            _launch_message_mix_fwd(
+                h_v.device.index or 0,
+                grid,
+                (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, width, h_stride, m_stride, fl_stride, ml_stride),
+                (h_v, m_v, fl_v, ml_v, out, n_rows, width, h_stride, m_stride, fl_stride, ml_stride, block, rows),
             )
         ctx.save_for_backward(h_v, m_v, fl_v, ml_v)
         ctx.meta = (shape, n_rows, width, h_stride, m_stride, fl_stride, ml_stride)
@@ -933,24 +1043,29 @@ class _FusedMessageMix(torch.autograd.Function):
         if n_rows > 0:
             block, rows = 512, 4
             grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block))
-            _message_mix_bwd_kernel[grid](
-                h_v,
-                m_v,
-                fl_v,
-                ml_v,
-                dy,
-                dh,
-                dmsg,
-                dfl,
-                dml,
-                n_rows,
-                width,
-                h_stride,
-                m_stride,
-                fl_stride,
-                ml_stride,
-                BLOCK=block,
-                ROWS=rows,
+            _launch_message_mix_bwd(
+                h_v.device.index or 0,
+                grid,
+                (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, width, h_stride, m_stride, fl_stride, ml_stride),
+                (
+                    h_v,
+                    m_v,
+                    fl_v,
+                    ml_v,
+                    dy,
+                    dh,
+                    dmsg,
+                    dfl,
+                    dml,
+                    n_rows,
+                    width,
+                    h_stride,
+                    m_stride,
+                    fl_stride,
+                    ml_stride,
+                    block,
+                    rows,
+                ),
             )
         return dh.view(shape), dmsg.view(shape), dfl.view(shape), dml.view(shape)
 
@@ -974,7 +1089,8 @@ def warm_attention_residual_kernels(
     hidden: int,
     query_first: bool = False,
 ) -> None:
-    """Compile the four attention-residual kernels for ``hidden`` and ``q_count``, forward and backward."""
+    """Compile the six attention-residual kernels (stats, softmax+wr, combine, backward gw, backward prep, and backward
+    grad) for ``hidden`` and ``q_count``."""
     blk = torch.zeros(1, 4, 2, hidden, device=device, dtype=blk_dtype, requires_grad=True)
     part = torch.zeros(1, 4, hidden, device=device, dtype=part_dtype, requires_grad=True)
     q = torch.zeros(q_count, hidden, device=device, dtype=q_dtype, requires_grad=True)

@@ -14,7 +14,10 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedTritonLauncher
+
 _ALIGN = 16
+_WARPS_KW = {4: {"num_warps": 4}, 8: {"num_warps": 8}, 16: {"num_warps": 16}}
 # Backward row chunk size: 2048 x 200048 bf16 = 0.76 GiB of staging.
 _BWD_CHUNK_ROWS = 2048
 # Fused softcap-CE staging target (~0.76 GiB -> 2048 rows at V=200058 bf16, matching _BWD_CHUNK_ROWS).
@@ -173,6 +176,9 @@ def _softcap_ce_fwd_bwd_kernel(
             tl.store(row_ptr + offs, grad.to(logits_ptr.dtype.element_ty), mask=mask)
 
 
+_launch_softcap_ce = CachedTritonLauncher(_softcap_ce_fwd_bwd_kernel)
+
+
 class _FusedSoftcapCrossEntropy(torch.autograd.Function):
     """Compacted, 16-aligned, chunked fused softcap cross-entropy with exact ``num_items_in_batch`` normalization.
 
@@ -283,21 +289,26 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
             else:
                 torch.mm(x_chunk, weight.t(), out=logits_buf[:rows, :vocab])
 
-            _softcap_ce_fwd_bwd_kernel[(rows,)](
-                logits_buf,
-                v_pad,
-                y_chunk,
-                loss_buf,
-                correct_buf,
-                inv_denom,
-                softcap_val,
-                inv_softcap_val,
-                n_cols=vocab,
-                BLOCK_SIZE=block_size,
-                HAS_SOFTCAP=has_softcap,
-                WRITE_GRAD=write_grad,
-                RETURN_ACCURACY=return_token_accuracy,
-                num_warps=num_warps,
+            _launch_softcap_ce(
+                hidden.device.index or 0,
+                (rows,),
+                (weight.dtype, vocab, v_pad, block_size, has_softcap, write_grad, return_token_accuracy, num_warps),
+                (
+                    logits_buf,
+                    v_pad,
+                    y_chunk,
+                    loss_buf,
+                    correct_buf,
+                    inv_denom,
+                    softcap_val,
+                    inv_softcap_val,
+                    vocab,
+                    block_size,
+                    has_softcap,
+                    write_grad,
+                    return_token_accuracy,
+                ),
+                _WARPS_KW[num_warps],
             )
             ce_sum.add_(loss_buf[:rows].sum())
             if correct_sum is not None:

@@ -70,8 +70,10 @@ _NORM_KERNELS = (
 )
 _RES_KERNELS = (
     inkling2_residuals._attn_res_fwd_stats_kernel,
+    inkling2_residuals._attn_res_fwd_softmax_wr_kernel,
     inkling2_residuals._attn_res_fwd_combine_kernel,
     inkling2_residuals._attn_res_bwd_gw_kernel,
+    inkling2_residuals._attn_res_bwd_prep_kernel,
     inkling2_residuals._attn_res_bwd_grad_kernel,
     inkling2_residuals._dual_rmsnorm_cat_fwd_kernel,
     inkling2_residuals._dual_rmsnorm_cat_bwd_kernel,
@@ -729,8 +731,8 @@ def check_gradient_chunk_seams() -> None:
 
 
 def _expected_family_kernels(family: str) -> tuple:
-    base = (*_RES_KERNELS[:4], *_CONV_KERNELS, *_NORM_KERNELS)
-    return (*base, *_RES_KERNELS[4:]) if family == "inkling2_loop_text" else base
+    base = (*_RES_KERNELS[:6], *_CONV_KERNELS, *_NORM_KERNELS)
+    return (*base, *_RES_KERNELS[6:]) if family == "inkling2_loop_text" else base
 
 
 def check_finalizing_warms_all_inkling2_kernels(

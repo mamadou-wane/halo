@@ -10,10 +10,39 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.inkling2_norms import device_placeholder
+from halo.kernels.triton_launch import CachedTritonLauncher
 
 _BT = 16
 _BC = 128
 _DW_CHUNK_TOKENS = 4096
+_LAUNCH_WARPS_4 = {"num_warps": 4}
+_CONV_MASK_FP32_ATTR = "_inkling2_conv_mask_fp32"
+
+
+def _conv_mask_fp32(conv_mask: torch.Tensor | None) -> torch.Tensor | None:
+    """Return a contiguous fp32 view of ``conv_mask``, cached on the tensor by ``_version`` so all 48 layers share
+    one cast per step."""
+    if conv_mask is None:
+        return None
+    if conv_mask.dtype is torch.float32 and conv_mask.is_contiguous():
+        return conv_mask
+    if conv_mask.is_inference() or torch.is_inference_mode_enabled():
+        return conv_mask.float().contiguous()
+    cached = getattr(conv_mask, _CONV_MASK_FP32_ATTR, None)
+    ver = conv_mask._version
+    if cached is not None and cached[0] == ver:
+        return cached[1]
+    out = conv_mask.float().contiguous()
+    setattr(conv_mask, _CONV_MASK_FP32_ATTR, (ver, out))
+    return out
+
+
+def _doc_pos_i64(doc_pos: torch.Tensor | None) -> torch.Tensor | None:
+    if doc_pos is None:
+        return None
+    if doc_pos.dtype is torch.int64 and doc_pos.is_contiguous():
+        return doc_pos
+    return doc_pos.to(torch.int64).contiguous()
 
 
 @triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
@@ -188,6 +217,10 @@ def _short_conv_param_grads(
     return dw, db
 
 
+_launch_short_conv_fwd = CachedTritonLauncher(_short_conv_fwd_kernel)
+_launch_short_conv_bwd_dx = CachedTritonLauncher(_short_conv_bwd_dx_kernel)
+
+
 class _FusedShortConv(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -202,8 +235,8 @@ class _FusedShortConv(torch.autograd.Function):
         x_c = x.contiguous()
         w_c = weight.contiguous()
         b_c = bias.contiguous() if bias is not None else None
-        m_c = conv_mask.float().contiguous() if conv_mask is not None else None
-        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
+        m_c = _conv_mask_fp32(conv_mask)
+        p_c = _doc_pos_i64(doc_pos)
 
         batch, seq_len, channels = x_c.shape
         kernel_size = w_c.shape[1]
@@ -212,23 +245,32 @@ class _FusedShortConv(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and channels > 0:
             bc = min(_BC, triton.next_power_of_2(channels))
             grid = (triton.cdiv(seq_len, _BT), triton.cdiv(channels, bc), batch)
-            _short_conv_fwd_kernel[grid](
-                x_c,
-                w_c,
-                b_c if b_c is not None else w_c,
-                m_c if m_c is not None else device_placeholder(x_c.device, torch.float32),
-                p_c if p_c is not None else device_placeholder(x_c.device, torch.int64),
-                out,
-                seq_len,
-                channels,
-                inv_scale,
-                1 if m_c is not None else 0,
-                1 if p_c is not None else 0,
-                K=kernel_size,
-                HAS_BIAS=b_c is not None,
-                BT=_BT,
-                BC=bc,
-                num_warps=4,
+            b_arg = b_c if b_c is not None else w_c
+            m_arg = m_c if m_c is not None else device_placeholder(x_c.device, torch.float32)
+            p_arg = p_c if p_c is not None else device_placeholder(x_c.device, torch.int64)
+            has_bias = b_c is not None
+            _launch_short_conv_fwd(
+                x_c.device.index or 0,
+                grid,
+                (x_c.dtype, w_c.dtype, b_arg.dtype, channels, kernel_size, has_bias, bc),
+                (
+                    x_c,
+                    w_c,
+                    b_arg,
+                    m_arg,
+                    p_arg,
+                    out,
+                    seq_len,
+                    channels,
+                    inv_scale,
+                    1 if m_c is not None else 0,
+                    1 if p_c is not None else 0,
+                    kernel_size,
+                    has_bias,
+                    _BT,
+                    bc,
+                ),
+                _LAUNCH_WARPS_4,
             )
 
         ctx.save_for_backward(x_c, w_c, m_c, p_c)
@@ -249,21 +291,28 @@ class _FusedShortConv(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and channels > 0:
             bc = min(_BC, triton.next_power_of_2(channels))
             grid = (triton.cdiv(seq_len, _BT), triton.cdiv(channels, bc), batch)
-            _short_conv_bwd_dx_kernel[grid](
-                dy,
-                w_c,
-                m_c if m_c is not None else device_placeholder(dy.device, torch.float32),
-                p_c if p_c is not None else device_placeholder(dy.device, torch.int64),
-                dx,
-                seq_len,
-                channels,
-                ctx.inv_scale,
-                1 if m_c is not None else 0,
-                1 if p_c is not None else 0,
-                K=kernel_size,
-                BT=_BT,
-                BC=bc,
-                num_warps=4,
+            m_arg = m_c if m_c is not None else device_placeholder(dy.device, torch.float32)
+            p_arg = p_c if p_c is not None else device_placeholder(dy.device, torch.int64)
+            _launch_short_conv_bwd_dx(
+                dy.device.index or 0,
+                grid,
+                (dy.dtype, w_c.dtype, channels, kernel_size, bc),
+                (
+                    dy,
+                    w_c,
+                    m_arg,
+                    p_arg,
+                    dx,
+                    seq_len,
+                    channels,
+                    ctx.inv_scale,
+                    1 if m_c is not None else 0,
+                    1 if p_c is not None else 0,
+                    kernel_size,
+                    _BT,
+                    bc,
+                ),
+                _LAUNCH_WARPS_4,
             )
 
         need_dw = ctx.needs_input_grad[1]
@@ -467,6 +516,10 @@ def _dyn_short_conv_bwd_kernel(
     )
 
 
+_launch_dyn_short_conv_fwd = CachedTritonLauncher(_dyn_short_conv_fwd_kernel)
+_launch_dyn_short_conv_bwd = CachedTritonLauncher(_dyn_short_conv_bwd_kernel)
+
+
 class _FusedDynamicShortConv(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -481,8 +534,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         x_c = x.contiguous()
         sw_c = static_weight.contiguous()
         dw_c = dynamic_weights.contiguous()
-        m_c = conv_mask.float().contiguous() if conv_mask is not None else None
-        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
+        m_c = _conv_mask_fp32(conv_mask)
+        p_c = _doc_pos_i64(doc_pos)
 
         batch, seq_len, channels = x_c.shape
         kernel_size = sw_c.shape[0]
@@ -493,23 +546,30 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and channels > 0:
             bd = triton.next_power_of_2(head_dim)
             grid = (triton.cdiv(seq_len, _BT), num_heads, batch)
-            _dyn_short_conv_fwd_kernel[grid](
-                x_c,
-                sw_c,
-                dw_c,
-                m_c if m_c is not None else device_placeholder(x_c.device, torch.float32),
-                p_c if p_c is not None else device_placeholder(x_c.device, torch.int64),
-                out,
-                seq_len,
-                num_heads,
-                head_dim,
-                inv_scale,
-                1 if m_c is not None else 0,
-                1 if p_c is not None else 0,
-                K=kernel_size,
-                BT=_BT,
-                BD=bd,
-                num_warps=4,
+            m_arg = m_c if m_c is not None else device_placeholder(x_c.device, torch.float32)
+            p_arg = p_c if p_c is not None else device_placeholder(x_c.device, torch.int64)
+            _launch_dyn_short_conv_fwd(
+                x_c.device.index or 0,
+                grid,
+                (x_c.dtype, sw_c.dtype, dw_c.dtype, head_dim, kernel_size, bd),
+                (
+                    x_c,
+                    sw_c,
+                    dw_c,
+                    m_arg,
+                    p_arg,
+                    out,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    inv_scale,
+                    1 if m_c is not None else 0,
+                    1 if p_c is not None else 0,
+                    kernel_size,
+                    _BT,
+                    bd,
+                ),
+                _LAUNCH_WARPS_4,
             )
 
         ctx.save_for_backward(x_c, sw_c, dw_c, m_c, p_c)
@@ -532,25 +592,32 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and channels > 0:
             bd = triton.next_power_of_2(head_dim)
             grid = (triton.cdiv(seq_len, _BT), num_heads, batch)
-            _dyn_short_conv_bwd_kernel[grid](
-                x_c,
-                sw_c,
-                dw_c,
-                m_c if m_c is not None else device_placeholder(dy.device, torch.float32),
-                p_c if p_c is not None else device_placeholder(dy.device, torch.int64),
-                dy,
-                dx,
-                ddw,
-                seq_len,
-                num_heads,
-                head_dim,
-                ctx.inv_scale,
-                1 if m_c is not None else 0,
-                1 if p_c is not None else 0,
-                K=kernel_size,
-                BT=_BT,
-                BD=bd,
-                num_warps=4,
+            m_arg = m_c if m_c is not None else device_placeholder(dy.device, torch.float32)
+            p_arg = p_c if p_c is not None else device_placeholder(dy.device, torch.int64)
+            _launch_dyn_short_conv_bwd(
+                dy.device.index or 0,
+                grid,
+                (x_c.dtype, sw_c.dtype, dw_c.dtype, dy.dtype, head_dim, kernel_size, bd),
+                (
+                    x_c,
+                    sw_c,
+                    dw_c,
+                    m_arg,
+                    p_arg,
+                    dy,
+                    dx,
+                    ddw,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    ctx.inv_scale,
+                    1 if m_c is not None else 0,
+                    1 if p_c is not None else 0,
+                    kernel_size,
+                    _BT,
+                    bd,
+                ),
+                _LAUNCH_WARPS_4,
             )
 
         dsw = None
