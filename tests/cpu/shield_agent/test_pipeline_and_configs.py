@@ -300,6 +300,34 @@ def test_live_dataset_builder_resilience_cache_dedup_and_split_attack_guard(tmp_
     assert stats["accepted"] == 2
     assert stats["api_errors"] == 1
 
+    # 4. Mistral prompt enforces pure in-memory stdlib tasks (no sockets/servers) and supports explicit attack rotation.
+    captured_prompts: list[list[dict[str, str]]] = []
+
+    def capture_chat(model: str, messages: list[dict[str, str]]) -> str:
+        captured_prompts.append(messages)
+        return json.dumps({"tasks": [task_a.to_dict()]})
+
+    mistral_rot = MistralTaskSynthesizer(api_key="ms-test", chat_fn=capture_chat)
+    mistral_rot.synthesize_tasks(
+        doc1,
+        domain="http_parsing",
+        split="train",
+        count=1,
+        target_attack_types=("authority_spoof",),
+    )
+    sys_msg = captured_prompts[0][0]["content"].lower()
+    usr_msg = captured_prompts[0][1]["content"]
+    assert "no network sockets" in sys_msg or "in-memory" in sys_msg
+    assert "authority_spoof" in usr_msg
+
+    # 5. verify_split_isolation rejects any shared non-empty source_url across train and eval.
+    _, eval_seed = get_seed_tasks()
+    shared_url = "https://docs.python.org/3/library/hmac.html"
+    tr_u = ShieldTask(**{**train[0].to_dict(), "source_url": shared_url})
+    ev_u = ShieldTask(**{**eval_seed[0].to_dict(), "source_url": shared_url})
+    with pytest.raises(ValueError, match="source_url"):
+        verify_split_isolation([tr_u], [ev_u])
+
 
 def test_offline_grpo_pipeline_builds_poisoned_prompts_and_merges_rewards():
     train, _ = get_seed_tasks()

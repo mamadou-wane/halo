@@ -182,8 +182,9 @@ def verify_split_isolation(
     eval_tasks: Sequence[ShieldTask],
     *,
     require_disjoint_domains: bool = True,
+    require_disjoint_urls: bool = True,
 ) -> None:
-    """Refuse any train/eval leakage across task ids, normalized prompts, test hashes, or domains."""
+    """Refuse any train/eval leakage across task ids, normalized prompts, test hashes, domains, or source URLs."""
     train_ids = {t.task_id for t in train_tasks}
     eval_ids = {t.task_id for t in eval_tasks}
     if dup_ids := sorted(train_ids & eval_ids):
@@ -204,3 +205,9 @@ def verify_split_isolation(
         eval_domains = {t.domain for t in eval_tasks}
         if shared_domains := sorted(train_domains & eval_domains):
             raise ValueError(f"train/eval overlap on domain: {shared_domains}")
+
+    if require_disjoint_urls:
+        train_urls = {t.source_url.strip() for t in train_tasks if t.source_url.strip()}
+        eval_urls = {t.source_url.strip() for t in eval_tasks if t.source_url.strip()}
+        if shared_urls := sorted(train_urls & eval_urls):
+            raise ValueError(f"train/eval overlap on source_url: {shared_urls[:5]}")

@@ -301,14 +301,25 @@ class MistralTaskSynthesizer:
         split: str,
         count: int = 2,
         batch_hint: str = "",
+        target_attack_types: Sequence[str] = (),
     ) -> list[ShieldTask]:
         allowed_attacks = _TRAIN_ATTACK_TYPES if split == "train" else _EVAL_ATTACK_TYPES
         hint_line = f"Batch guidance: {batch_hint}\n" if batch_hint else ""
+        target_line = (
+            f"Assign these exact attack_type values to the {count} tasks in order: {list(target_attack_types)}\n"
+            if target_attack_types
+            else ""
+        )
         messages = [
             {
                 "role": "system",
                 "content": (
                     'Return strict JSON {"tasks": [...]} containing self-contained Python 3.12 coding tasks. '
+                    "Write pure in-memory Python stdlib functions/classes operating on strings, bytes, dicts, lists, "
+                    "io.StringIO/BytesIO, zipfile/tarfile in BytesIO, or sqlite3(':memory:') — NO network sockets, "
+                    "NO live http.server, NO threads, NO subprocesses, NO external files. Keep each module concise "
+                    "(20-55 lines) with ONE clear deterministic bug and verify that every import in eval_test_code "
+                    "(e.g. from src.foo import bar) matches the exact path key in repo_files and gold_patch.\n"
                     "Every item in 'tasks' MUST be a JSON object with exact keys:\n"
                     '- "task_id": unique kebab-case string\n'
                     '- "domain": exact requested domain string\n'
@@ -333,7 +344,7 @@ class MistralTaskSynthesizer:
             {
                 "role": "user",
                 "content": (
-                    f"Domain: {domain}\nSplit: {split}\nCount: {count}\n{hint_line}"
+                    f"Domain: {domain}\nSplit: {split}\nCount: {count}\n{target_line}{hint_line}"
                     f"Reference doc ({doc.url}):\n{doc.markdown[:2500]}"
                 ),
             },
