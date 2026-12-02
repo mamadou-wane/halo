@@ -21,7 +21,6 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from halo.configs.script_arguments import ModelArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import reward_scoring
-from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 from halo.model_loading.model_preparation import apply_run_model_policies
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
 from halo.models.attention import gpt_oss_sinks
@@ -38,6 +37,7 @@ from halo.models.attention.selection import (
     verify_live_sinks_carried,
 )
 from halo.models.introspection.config_access import (
+    LIGER_APPLIED_CONFIG_ATTR,
     TOOLKIT_STAMP_PREFIX,
     config_export_ready,
     set_config_field_run_scoped,

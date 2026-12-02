@@ -38,9 +38,10 @@ from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints.model_setup import load_vlm_processor
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR, finalize_liger_after_direct_load
+from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.model_preparation import auto_load_model
 from halo.model_loading.parallel.loader import load_distributed_model
+from halo.models.introspection.config_access import LIGER_APPLIED_CONFIG_ATTR
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV
 from halo.models.mtp.head import mtp_head_path
 from halo.models.mtp.spec import (

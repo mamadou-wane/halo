@@ -23,6 +23,9 @@ ROUTER_AUX_FIELDS = ("output_router_logits", "router_aux_loss_coef")
 # Config attributes recording this run's own decisions, which no artifact describes. ``from_pretrained`` deep-copies
 # the config it is handed, so a stamp written before the load reaches the model with no recorded original to restore.
 TOOLKIT_STAMP_PREFIX = "_halo_"
+# Effective Liger config applied to the run's model classes, stamped run-scoped on ``model.config`` so model forwards
+# and post-load TRL flag reconciliation read the same record.
+LIGER_APPLIED_CONFIG_ATTR = f"{TOOLKIT_STAMP_PREFIX}liger_applied_config"
 
 # A field the level did not hold when captured, which the restore removes rather than writes back.
 _ABSENT = object()
@@ -165,6 +168,12 @@ def drop_toolkit_stamps(cfg) -> None:
             del source.__dict__[key]
         if dropped and is_global_main_process():
             logger.info(f"Ignoring the toolkit stamps {dropped} the checkpoint's {type(source).__name__} carries.")
+
+
+def liger_flag_applied(cfg, flag: str) -> bool:
+    """Whether Liger patched ``cfg``'s model classes with ``flag`` enabled."""
+    applied = getattr(cfg, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+    return bool(applied.get(flag))
 
 
 @contextlib.contextmanager

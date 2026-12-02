@@ -39,11 +39,12 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading import finalization
 from halo.model_loading.liger import cross_entropy
-from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR, finalize_liger_after_direct_load
+from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.model_preparation import auto_load_model
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.mtp_head import attach_mtp_head
+from halo.models.introspection.config_access import LIGER_APPLIED_CONFIG_ATTR
 from halo.models.mtp.head import find_mtp_head
 from halo.models.mtp.spec import MtpHeadRequest, MtpObjective
 from halo.models.segment_markers import document_ids

@@ -18,7 +18,12 @@ from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entrop
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
-from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
+from halo.models.introspection.config_access import (
+    LIGER_APPLIED_CONFIG_ATTR,
+    liger_flag_applied,
+    set_config_field_run_scoped,
+    text_config,
+)
 from halo.models.introspection.model_classes import is_remote_code_class
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import wraps_experts
@@ -26,9 +31,6 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# The effective Liger config the classes were patched with, stamped run-scoped on ``model.config`` for the
-# post-load TRL flag reconciliation to read back.
-LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 # Under CP, whether the run resolves ``fused_linear_cross_entropy`` on for the family: the Ulysses wrapper, which
 # scores the loss outside the model's forward, then runs the fused kernel over its chunk itself.
 LIGER_CP_FUSED_LOSS_ATTR = "_halo_liger_cp_fused_loss"
@@ -74,8 +76,7 @@ LIGER_FLAGS = tuple(_LIGER_DEFAULTS)
 
 def fused_loss_applied(model_config) -> bool:
     """Whether the classes were patched with ``fused_linear_cross_entropy`` on."""
-    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
-    return bool(applied.get("fused_linear_cross_entropy"))
+    return liger_flag_applied(model_config, "fused_linear_cross_entropy")
 
 
 def _liger_model_types(model_config) -> tuple[str | None, str | None]:

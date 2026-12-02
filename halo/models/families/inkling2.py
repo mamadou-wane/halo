@@ -1,9 +1,10 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, and fused Triton kernels on CUDA
-for short convolutions, L2-clipping norms, output gates, and attention residuals (with eager CPU fallbacks)."""
+gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, fused Triton kernels on CUDA
+for short convolutions, L2-clipping norms, output gates, attention residuals, and fused softcap cross-entropy."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import math
@@ -13,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.kernels.inkling2_conv import (
     fused_dynamic_short_conv,
@@ -20,7 +22,14 @@ from halo.kernels.inkling2_conv import (
     warm_dynamic_short_conv_kernels,
     warm_short_conv_kernels,
 )
-from halo.kernels.inkling2_lm_head import install_aligned_lm_head_forward
+from halo.kernels.inkling2_lm_head import (
+    FUSED_CE_DTYPES,
+    fused_softcap_cross_entropy,
+    install_aligned_lm_head_forward,
+    is_plain_2d_weight,
+    supports_fused_softcap_ce,
+    warm_softcap_ce_kernels,
+)
 from halo.kernels.inkling2_norms import (
     fused_head_l2_clip,
     fused_sigmoid_mul,
@@ -38,6 +47,7 @@ from halo.kernels.inkling2_residuals import (
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import liger_flag_applied
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
@@ -74,6 +84,24 @@ _SCALED_L2_CLIP_CLASSES = _both("ScaledL2Clip")
 _LOG_SCALED_L2_CLIP_CLASSES = _both("LogScaledL2Clip")
 _UNWEIGHTED_RMSNORM_CLASSES = _both("UnweightedRMSNorm")
 _GATED_OUT_PROJ_CLASSES = _both("GatedOutputProjection")
+_SOFTCAP_CLASSES = _both("Softcap")
+_CAUSAL_LM_CLASSES = (*_both("ForCausalLM"), *_both("ForConditionalGeneration"))
+
+
+@dataclasses.dataclass
+class _Inkling2FusedCausalLMOutput(inkling2_modeling.Inkling2CausalLMOutputWithPast):
+    token_accuracy: torch.Tensor | None = None
+
+
+@dataclasses.dataclass
+class _Inkling2LoopFusedCausalLMOutput(inkling2_loop_modeling.Inkling2LoopCausalLMOutputWithPast):
+    token_accuracy: torch.Tensor | None = None
+
+
+_FUSED_OUTPUT_CLASSES = {
+    inkling2_modeling.Inkling2CausalLMOutputWithPast: _Inkling2FusedCausalLMOutput,
+    inkling2_loop_modeling.Inkling2LoopCausalLMOutputWithPast: _Inkling2LoopFusedCausalLMOutput,
+}
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -430,14 +458,350 @@ def _gated_output_projection_forward(upstream):
     return forward
 
 
-def _causal_lm_forward(upstream):
-    """Install the 16-aligned split GEMM forward on an unaligned CUDA ``lm_head`` before running upstream's forward."""
+_FUSED_CE_PRECHECK_EXTRA_KWARGS = frozenset({"return_token_accuracy", "use_token_scaling"})
+_LOSS_ONLY_KWARGS = frozenset({"num_items_in_batch", "ignore_index", "label_smoothing"})
 
-    @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
-        install_aligned_lm_head_forward(self.get_output_embeddings())
-        return upstream(self, *args, **kwargs)
 
+def _softcap_value(module: nn.Module) -> tuple[bool, float | None]:
+    """``(supported, softcap)`` for ``module.logit_softcap``."""
+    softcap_mod = getattr(module, "logit_softcap", None)
+    if softcap_mod is None:
+        return True, None
+    if isinstance(softcap_mod, _SOFTCAP_CLASSES):
+        val = softcap_mod.softcap
+        return True, float(val) if val is not None and val > 0.0 else None
+    return False, None
+
+
+def _uses_fused_softcap_ce(
+    module: nn.Module,
+    skip_logits: bool | None,
+    *,
+    has_labels: bool,
+    has_shift_labels: bool,
+) -> bool:
+    if skip_logits is True:
+        return has_labels or has_shift_labels
+    if skip_logits is False or not has_labels:
+        return False
+    return bool(module.training and liger_flag_applied(getattr(module, "config", None), "cross_entropy"))
+
+
+def _is_fused_ce_cuda_ready(weight: torch.Tensor) -> bool:
+    return weight.is_cuda and is_plain_2d_weight(weight, dtypes=FUSED_CE_DTYPES)
+
+
+def _reject_unsupported_fused_ce_options(
+    module: nn.Module,
+    *,
+    skip_logits: bool | None,
+    has_labels: bool,
+    has_shift_labels: bool,
+    use_token_scaling: bool,
+) -> None:
+    if skip_logits is True and not (has_labels or has_shift_labels):
+        raise ValueError("skip_logits is True, but labels and shift_labels are None")
+    if use_token_scaling:
+        raise ValueError(
+            f"Inkling 2 fused softcap cross-entropy on {type(module).__name__} does not support "
+            "use_token_scaling (loss_type='dft'); pass skip_logits=False or use loss_type='nll'."
+        )
+
+
+def _find_plain_ce_head(module: nn.Module) -> tuple[nn.Linear, float | None] | None:
+    head = module.get_output_embeddings()
+    if type(head) is not nn.Linear or head.bias is not None:
+        return None
+    ok_softcap, softcap = _softcap_value(module)
+    if not ok_softcap:
+        return None
+    return head, softcap
+
+
+def _find_fused_ce_head(
+    module: nn.Module,
+    *,
+    use_cache,
+    cache,
+    logits_to_keep,
+    kwargs: dict,
+) -> tuple[nn.Linear, float | None] | None:
+    if (
+        use_cache
+        or cache is not None
+        or kwargs.get("past_key_values") is not None
+        or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
+        or kwargs.get("label_smoothing", 0.0) != 0.0
+        or kwargs.get("return_dict") is False
+        or getattr(module, "loss_function", None) is not ForCausalLMLoss
+    ):
+        return None
+    found = _find_plain_ce_head(module)
+    if found is None or not _is_fused_ce_cuda_ready(found[0].weight):
+        return None
+    return found
+
+
+def _prepare_fused_ce_call(
+    module: nn.Module,
+    *,
+    skip_logits: bool | None,
+    labels,
+    use_cache,
+    cache,
+    logits_to_keep,
+    kwargs: dict,
+) -> tuple[nn.Linear, float | None, torch.Tensor | None, dict, dict] | None:
+    shift_labels = kwargs.get("shift_labels")
+    has_labels = labels is not None
+    has_shift_labels = shift_labels is not None
+    if skip_logits is True and not (has_labels or has_shift_labels):
+        _reject_unsupported_fused_ce_options(
+            module,
+            skip_logits=skip_logits,
+            has_labels=has_labels,
+            has_shift_labels=has_shift_labels,
+            use_token_scaling=False,
+        )
+    if not _uses_fused_softcap_ce(module, skip_logits, has_labels=has_labels, has_shift_labels=has_shift_labels):
+        return None
+    _reject_unsupported_fused_ce_options(
+        module,
+        skip_logits=skip_logits,
+        has_labels=has_labels,
+        has_shift_labels=has_shift_labels,
+        use_token_scaling=bool(kwargs.get("use_token_scaling", False)),
+    )
+    found = _find_fused_ce_head(
+        module,
+        use_cache=use_cache,
+        cache=cache,
+        logits_to_keep=logits_to_keep,
+        kwargs=kwargs,
+    )
+    if found is None:
+        return None
+    head, softcap = found
+    loss_kwargs = {k: kwargs[k] for k in _LOSS_ONLY_KWARGS if k in kwargs}
+    backbone_kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k not in _FUSED_CE_PRECHECK_EXTRA_KWARGS and k not in _LOSS_ONLY_KWARGS and k != "shift_labels"
+    }
+    return head, softcap, shift_labels, loss_kwargs, backbone_kwargs
+
+
+def _finish_head_after_backbone(
+    module: nn.Module,
+    outputs,
+    head: nn.Linear,
+    softcap: float | None,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    loss_kwargs: dict,
+    output_cls,
+    *,
+    is_conditional: bool,
+):
+    hidden_states = outputs.last_hidden_state
+    target = shift_labels if shift_labels is not None else labels
+    if (
+        supports_fused_softcap_ce(hidden_states, head.weight)
+        and target is not None
+        and hidden_states.shape[:-1] == target.shape
+    ):
+        h_in = hidden_states.to(head.weight.dtype) if hidden_states.dtype != head.weight.dtype else hidden_states
+        loss, token_accuracy = fused_softcap_cross_entropy(
+            h_in,
+            head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            softcap=softcap,
+            ignore_index=loss_kwargs.get("ignore_index", -100),
+            num_items_in_batch=loss_kwargs.get("num_items_in_batch"),
+            return_token_accuracy=True,
+        )
+        logits = None
+    else:
+        install_aligned_lm_head_forward(head)
+        logits = head(hidden_states).float()
+        softcap_mod = getattr(module, "logit_softcap", None)
+        if softcap_mod is not None:
+            logits = softcap_mod(logits)
+        loss = module.loss_function(
+            logits=logits,
+            labels=labels,
+            shift_labels=shift_labels,
+            vocab_size=logits.shape[-1],
+            **loss_kwargs,
+        )
+        token_accuracy = None
+
+    extra = {"image_outputs": outputs.image_outputs, "video_outputs": outputs.video_outputs} if is_conditional else {}
+    if token_accuracy is not None:
+        return _FUSED_OUTPUT_CLASSES[output_cls](
+            loss=loss,
+            logits=logits,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+            token_accuracy=token_accuracy,
+            **extra,
+        )
+    return output_cls(
+        loss=loss,
+        logits=logits,
+        cache=outputs.cache,
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        router_logits=outputs.router_logits,
+        **extra,
+    )
+
+
+def _causal_lm_forward(upstream, *, output_cls, is_conditional: bool):
+    """Run compacted, 16-aligned fused softcap cross-entropy on labelled CUDA training/skip-logits steps; otherwise arm
+    the 16-aligned split GEMM forward on ``lm_head`` and delegate to upstream."""
+    if is_conditional:
+
+        def forward(
+            self,
+            input_ids=None,
+            pixel_values=None,
+            image_grid_thw=None,
+            attention_mask=None,
+            position_ids=None,
+            cache=None,
+            inputs_embeds=None,
+            labels=None,
+            use_cache=None,
+            logits_to_keep=0,
+            mm_encoder_outputs=None,
+            *,
+            skip_logits: bool | None = None,
+            **kwargs,
+        ):
+            prepared = _prepare_fused_ce_call(
+                self,
+                skip_logits=skip_logits,
+                labels=labels,
+                use_cache=use_cache,
+                cache=cache,
+                logits_to_keep=logits_to_keep,
+                kwargs=kwargs,
+            )
+            if prepared is not None:
+                head, softcap, shift_labels, loss_kwargs, backbone_kwargs = prepared
+                outputs = self.model(
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    mm_encoder_outputs=mm_encoder_outputs,
+                    **backbone_kwargs,
+                )
+                return _finish_head_after_backbone(
+                    self,
+                    outputs,
+                    head,
+                    softcap,
+                    labels,
+                    shift_labels,
+                    loss_kwargs,
+                    output_cls,
+                    is_conditional=True,
+                )
+            install_aligned_lm_head_forward(self.get_output_embeddings())
+            for key in _FUSED_CE_PRECHECK_EXTRA_KWARGS:
+                kwargs.pop(key, None)
+            return upstream(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+
+    else:
+
+        def forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            cache=None,
+            inputs_embeds=None,
+            labels=None,
+            use_cache=None,
+            logits_to_keep=0,
+            *,
+            skip_logits: bool | None = None,
+            **kwargs,
+        ):
+            prepared = _prepare_fused_ce_call(
+                self,
+                skip_logits=skip_logits,
+                labels=labels,
+                use_cache=use_cache,
+                cache=cache,
+                logits_to_keep=logits_to_keep,
+                kwargs=kwargs,
+            )
+            if prepared is not None:
+                head, softcap, shift_labels, loss_kwargs, backbone_kwargs = prepared
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **backbone_kwargs,
+                )
+                return _finish_head_after_backbone(
+                    self,
+                    outputs,
+                    head,
+                    softcap,
+                    labels,
+                    shift_labels,
+                    loss_kwargs,
+                    output_cls,
+                    is_conditional=False,
+                )
+            install_aligned_lm_head_forward(self.get_output_embeddings())
+            for key in _FUSED_CE_PRECHECK_EXTRA_KWARGS:
+                kwargs.pop(key, None)
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+    forward.__name__ = upstream.__name__
+    forward.__qualname__ = upstream.__qualname__
+    forward.__doc__ = upstream.__doc__
+    forward._halo_inkling2_causal_lm = True
     return forward
 
 
@@ -517,9 +881,50 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
-    for name in ("ForCausalLM", "ForConditionalGeneration"):
+    output_cls = cls("CausalLMOutputWithPast")
+    for name, expected_params, is_cond in (
+        (
+            "ForCausalLM",
+            (
+                "self",
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "labels",
+                "use_cache",
+                "logits_to_keep",
+                "kwargs",
+            ),
+            False,
+        ),
+        (
+            "ForConditionalGeneration",
+            (
+                "self",
+                "input_ids",
+                "pixel_values",
+                "image_grid_thw",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "labels",
+                "use_cache",
+                "logits_to_keep",
+                "mm_encoder_outputs",
+                "kwargs",
+            ),
+            True,
+        ),
+    ):
         lm_cls = cls(name)
-        patch_layer_forward(lm_cls, _causal_lm_forward(lm_cls.forward))
+        if not getattr(lm_cls.forward, "_halo_inkling2_causal_lm", False):
+            verify_upstream_parameters(lm_cls.forward, expected_params, f"_causal_lm_forward({prefix}{name})")
+            patch_layer_forward(
+                lm_cls, _causal_lm_forward(lm_cls.forward, output_cls=output_cls, is_conditional=is_cond)
+            )
 
 
 def _run_compute_dtypes(model: nn.Module) -> tuple[torch.dtype, ...]:
@@ -557,8 +962,8 @@ def _parent_head_dim(parent: nn.Module) -> int | None:
 
 
 def warm_inkling2_kernels(model: nn.Module) -> None:
-    """Compile Inkling 2's residual, message-gate, short-conv, L2-clip, norm, and output-gate Triton kernels at the
-    model's actual dimensions and compute dtypes so no rank compiles a binary mid-step. Rank-local."""
+    """Compile every Inkling 2 Triton kernel signature present on the model at its actual dimensions and compute dtypes
+    so no rank compiles a binary mid-step. Rank-local."""
     if not torch.cuda.is_available():
         return
     default_device = torch.device("cuda", torch.cuda.current_device())
@@ -647,6 +1052,17 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                     g_dts = {dt} | ({gp.dtype} if gp.dtype in _WARMUP_DTYPES else set())
                     for g_dt in g_dts:
                         calls.add(("out_gate", device, dt, g_dt, width))
+        elif isinstance(module, _CAUSAL_LM_CLASSES):
+            found_head = _find_plain_ce_head(module)
+            if found_head is not None:
+                head, softcap = found_head
+                w = head.weight
+                device = cuda_device_for(w)
+                if device is not None:
+                    has_softcap = softcap is not None
+                    for dt in dtypes_for(w.dtype):
+                        if dt in FUSED_CE_DTYPES:
+                            calls.add(("softcap_ce", device, dt, w.shape[0], w.shape[1], has_softcap))
 
         norm = getattr(module, "norm", None)
         if norm is not None and isinstance(norm, (*_L2_CLIP_CLASSES, *_UNWEIGHTED_RMSNORM_CLASSES)):
@@ -669,6 +1085,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         "clip": warm_head_l2_clip_kernels,
         "rms": warm_unweighted_rmsnorm_kernels,
         "out_gate": warm_sigmoid_mul_kernels,
+        "softcap_ce": warm_softcap_ce_kernels,
     }
     with torch.inference_mode(False), torch.enable_grad():
         for kind, *args in sorted(calls, key=str):
