@@ -20,6 +20,7 @@ from halo.kernels.inkling2_conv import (
     warm_dynamic_short_conv_kernels,
     warm_short_conv_kernels,
 )
+from halo.kernels.inkling2_lm_head import install_aligned_lm_head_forward
 from halo.kernels.inkling2_norms import (
     fused_head_l2_clip,
     fused_sigmoid_mul,
@@ -102,7 +103,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     if _use_fused_residual(self.norm, block_states, partial_block_states, self.query):
         hidden_size = partial_block_states.shape[-1]
         queries = self.query.view(-1, hidden_size)
-        return fused_attention_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
+        return fused_attention_residual(
+            block_states, partial_block_states, queries, self.norm.eps, query_first=True
+        ).unbind(0)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -427,6 +430,17 @@ def _gated_output_projection_forward(upstream):
     return forward
 
 
+def _causal_lm_forward(upstream):
+    """Install the 16-aligned split GEMM forward on an unaligned CUDA ``lm_head`` before running upstream's forward."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        install_aligned_lm_head_forward(self.get_output_embeddings())
+        return upstream(self, *args, **kwargs)
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -503,6 +517,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    for name in ("ForCausalLM", "ForConditionalGeneration"):
+        lm_cls = cls(name)
+        patch_layer_forward(lm_cls, _causal_lm_forward(lm_cls.forward))
 
 
 def _run_compute_dtypes(model: nn.Module) -> tuple[torch.dtype, ...]:
@@ -573,10 +590,13 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                     if isinstance(module, _MESSAGE_RESIDUAL_CLASSES)
                     else module.query.numel() // hidden
                 )
+                use_qf = isinstance(module, _BLOCK_RESIDUAL_CLASSES) and q_count > 1
                 dts = dtypes_for(module.query.dtype)
                 for blk_dt in dts:
+                    q_dts = {blk_dt} | ({module.query.dtype} if module.query.dtype in _WARMUP_DTYPES else set())
                     for part_dt in dict.fromkeys((*dts, torch.float32)):
-                        calls.add(("res", device, blk_dt, part_dt, q_count, hidden))
+                        for q_dt in q_dts:
+                            calls.add(("res", device, blk_dt, part_dt, q_dt, q_count, hidden, use_qf))
         elif isinstance(module, _MESSAGE_GATE_CLASSES):
             down_w, fg_w, mg_w = (
                 module.down_proj.weight,
@@ -595,23 +615,29 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             device = cuda_device_for(w)
             if device is not None:
                 for dt in dtypes_for(w.dtype):
-                    calls.add(("sconv", device, dt, w.shape[0], w.shape[-1], module.conv1d.bias is not None))
+                    w_dts = {dt} | ({w.dtype} if w.dtype in _WARMUP_DTYPES else set())
+                    for w_dt in w_dts:
+                        calls.add(("sconv", device, dt, w_dt, w.shape[0], w.shape[-1], module.conv1d.bias is not None))
         elif isinstance(module, _DYN_SHORT_CONV_CLASSES):
             sw, wp = module.static_weight, next(module.weight_proj.parameters(), None)
             device = cuda_device_for(sw)
             if device is not None and wp is not None:
                 head_dim = sw.shape[1] // module.num_heads
                 for dt in dtypes_for(sw.dtype):
+                    sw_dts = {dt} | ({sw.dtype} if sw.dtype in _WARMUP_DTYPES else set())
                     dw_dts = {dt} | ({wp.dtype} if wp.dtype in _WARMUP_DTYPES else set())
-                    for dw_dt in dw_dts:
-                        calls.add(("dconv", device, dt, dw_dt, head_dim, module.conv_kernel_size))
+                    for sw_dt in sw_dts:
+                        for dw_dt in dw_dts:
+                            calls.add(("dconv", device, dt, sw_dt, dw_dt, head_dim, module.conv_kernel_size))
         elif isinstance(module, (*_SCALED_L2_CLIP_CLASSES, *_LOG_SCALED_L2_CLIP_CLASSES)):
             sc = module.scale
             device = cuda_device_for(sc)
             if device is not None:
                 has_log = isinstance(module, _LOG_SCALED_L2_CLIP_CLASSES)
                 for dt in dtypes_for(sc.dtype):
-                    calls.add(("clip", device, dt, sc.shape[-1], True, has_log))
+                    sc_dts = {dt} | ({sc.dtype} if sc.dtype in _WARMUP_DTYPES else set())
+                    for sc_dt in sc_dts:
+                        calls.add(("clip", device, dt, sc_dt, sc.shape[-1], has_log))
         elif isinstance(module, _GATED_OUT_PROJ_CLASSES):
             gp = next(module.gate_proj.parameters(), None)
             device = cuda_device_for(gp) if gp is not None else None
@@ -629,7 +655,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             if dim is not None and param is not None and device is not None:
                 for dt in dtypes_for(param.dtype):
                     if isinstance(norm, _L2_CLIP_CLASSES) and norm not in log_l2_children:
-                        calls.add(("clip", device, dt, dim, False, False))
+                        calls.add(("clip", device, dt, None, dim, False))
                     elif isinstance(norm, _UNWEIGHTED_RMSNORM_CLASSES) and norm not in bypassed_norms:
                         calls.add(("rms", device, dt, dim))
 

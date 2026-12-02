@@ -131,7 +131,7 @@ changes.
 | `halo/model_loading/buffer_repair.py`, `halo/model_loading/finalization.py`, `halo/models/kernel_warmups.py` | `agent-docs/models/README.md`, `agent-docs/models/adding-a-model.md` |
 | `halo/kernels/hub_kernel_dispatch.py` | `agent-docs/models/README.md`, `agent-docs/models/qwen3_5.md` |
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
-| `halo/models/families/inkling2.py`, `halo/kernels/inkling2_residuals.py`, `halo/kernels/inkling2_conv.py`, `halo/kernels/inkling2_norms.py` | `agent-docs/models/inkling2.md` |
+| `halo/models/families/inkling2.py`, `halo/kernels/inkling2_residuals.py`, `halo/kernels/inkling2_conv.py`, `halo/kernels/inkling2_norms.py`, `halo/kernels/inkling2_lm_head.py` | `agent-docs/models/inkling2.md` |
 | `halo/model_loading/parallel/frozen_experts.py` | `agent-docs/models/inkling2.md` |
 | `halo/model_loading/checkpoint_coverage.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`; the full-weight loads under accelerate FSDP also `agent-docs/parallelism/data-parallelism.md` |
 | `halo/model_loading/dtype.py` | `agent-docs/models/README.md`, `agent-docs/reference/configuration-reference.md` |

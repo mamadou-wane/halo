@@ -1,15 +1,22 @@
 #!/usr/bin/env python
 """Inkling 2's residual, message-gate, short-convolution, L2-clip, norm, and output-gate Triton kernels against fp64
-references forward and backward (trained and frozen parameters), mid-run recompile invariance across packed/padded rows
-and mask dtypes, and load-time warm-up coverage through ``finalize_loaded_model`` on both Small and Mini."""
+references forward and backward (trained, frozen, and mixed-dtype parameters), the 16-aligned split ``lm_head`` GEMM
+against ``F.linear``, mid-run recompile invariance across packed/padded rows and mask dtypes, and load-time warm-up
+coverage through ``finalize_loaded_model`` on both Small and Mini."""
 
 from __future__ import annotations
 
 import math
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.inkling2.configuration_inkling2 import Inkling2Config, Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2ForCausalLM, Inkling2ForConditionalGeneration
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
     Inkling2LoopMessageAttentionResidual,
     Inkling2LoopMessageGate,
     Inkling2LoopTextConfig,
@@ -17,6 +24,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 
 from halo.kernels import inkling2_conv, inkling2_norms, inkling2_residuals
 from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv
+from halo.kernels.inkling2_lm_head import install_aligned_lm_head_forward
 from halo.kernels.inkling2_norms import fused_head_l2_clip, fused_sigmoid_mul, fused_unweighted_rmsnorm
 from halo.kernels.inkling2_residuals import fused_attention_residual, fused_dual_rmsnorm_cat, fused_message_mix
 from halo.model_loading.finalization import finalize_loaded_model
@@ -26,9 +34,10 @@ from halo.models.families.inkling2 import (
     _message_attention_residual_forward,
     _message_gate_forward,
     apply_inkling2_patches,
+    warm_inkling2_kernels,
 )
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, TINY_INKLING2_VISION, excite_messages
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -121,6 +130,42 @@ def check_attention_residual(dtype: torch.dtype) -> None:
                                 assert fro_rel_err(f_q.grad, r_q.grad) < tol
                         else:
                             assert f_q.grad is None
+
+    # Query-first layout (incl. generic Q=2 and mixed fp32-master query): unbind(0) yields contiguous [B, T, H].
+    q_dtypes = (torch.float32,) if dtype == torch.float32 else (dtype, torch.float32)
+    for q_dtype in q_dtypes:
+        for q_count in (1, 2, 3, 4):
+            for k_prev in (0, 5):
+                for hidden in (300, 2304):
+                    for train_q in (True, False):
+                        blk = torch.randn(2, 19, k_prev, hidden, device=DEV, dtype=dtype, generator=gen)
+                        part = torch.randn(2, 19, hidden, device=DEV, dtype=torch.float32, generator=gen)
+                        q = torch.randn(q_count, hidden, device=DEV, dtype=q_dtype, generator=gen)
+                        dout_qf = torch.randn(q_count, 2, 19, hidden, device=DEV, dtype=torch.float32, generator=gen)
+
+                        r_blk = blk.double().requires_grad_()
+                        r_part = part.double().requires_grad_()
+                        r_q = q.double().requires_grad_(train_q)
+                        r_out = _ref_attention_residual(r_blk, r_part, r_q, 1e-6).movedim(-2, 0)
+                        r_out.backward(dout_qf.double())
+
+                        f_blk = blk.clone().requires_grad_()
+                        f_part = part.clone().requires_grad_()
+                        f_q = q.clone().requires_grad_(train_q)
+                        f_out = fused_attention_residual(f_blk, f_part, f_q, 1e-6, query_first=True)
+                        assert f_out.shape == (q_count, 2, 19, hidden)
+                        assert all(t.is_contiguous() for t in f_out.unbind(0))
+                        f_out.backward(dout_qf)
+
+                        assert fro_rel_err(f_out, r_out) < tol, (
+                            f"qf out Q={q_count} K={k_prev} H={hidden} {dtype}/{q_dtype}"
+                        )
+                        if k_prev > 0:
+                            assert fro_rel_err(f_blk.grad, r_blk.grad) < tol
+                        assert fro_rel_err(f_part.grad, r_part.grad) < tol
+                        if train_q and k_prev > 0:
+                            assert f_q.grad is not None and f_q.grad.dtype == q_dtype
+                            assert fro_rel_err(f_q.grad, r_q.grad) < tol
 
     # Bitwise repeatability on Q=4.
     blk = torch.randn(1, 33, 5, 300, device=DEV, dtype=dtype, generator=gen)
@@ -244,6 +289,77 @@ def check_message_gate(dtype: torch.dtype) -> None:
     assert fro_rel_err(fm_m.grad, rm_m.grad) < tol
     assert fro_rel_err(fm_fl.grad, rm_fl.grad) < tol
     assert fro_rel_err(fm_ml.grad, rm_ml.grad) < tol
+
+    # Non-contiguous row-strided slice matching MessageAttentionResidual's messages[:, :, i, :] layout.
+    messages = torch.randn(2, 19, 4, 300, device=DEV, dtype=torch.float32, generator=gen)
+    rs_h, rs_msgs = h.double().requires_grad_(), messages.double().requires_grad_()
+    rs_m = rs_msgs[:, :, 2, :]
+    rs_cat = torch.cat(
+        [
+            rs_h * torch.rsqrt(rs_h.pow(2).mean(-1, keepdim=True) + 1e-6),
+            rs_m * torch.rsqrt(rs_m.pow(2).mean(-1, keepdim=True) + 1e-6),
+        ],
+        dim=-1,
+    )
+    rs_cat.backward(dcat.double())
+    fs_h, fs_msgs = h.clone().requires_grad_(), messages.clone().requires_grad_()
+    fs_cat = fused_dual_rmsnorm_cat(fs_h, fs_msgs[:, :, 2, :], 1e-6, dtype)
+    fs_cat.backward(dcat)
+    assert fro_rel_err(fs_cat, rs_cat) < tol
+    assert fro_rel_err(fs_h.grad, rs_h.grad) < tol
+    assert fro_rel_err(fs_msgs.grad, rs_msgs.grad) < tol
+
+    rm2_h, rm2_msgs = h.double().requires_grad_(), messages.double().requires_grad_()
+    rm2_fl, rm2_ml = fl.double().requires_grad_(), ml.double().requires_grad_()
+    rm2_out = (1.0 - torch.tanh(rm2_fl)) * rm2_h + torch.tanh(rm2_ml) * rm2_msgs[:, :, 2, :]
+    rm2_out.backward(dout.double())
+    fm2_h, fm2_msgs = h.clone().requires_grad_(), messages.clone().requires_grad_()
+    fm2_fl, fm2_ml = fl.clone().requires_grad_(), ml.clone().requires_grad_()
+    fm2_out = fused_message_mix(fm2_h, fm2_msgs[:, :, 2, :], fm2_fl, fm2_ml)
+    fm2_out.backward(dout)
+    assert fro_rel_err(fm2_out, rm2_out) < tol
+    assert fro_rel_err(fm2_h.grad, rm2_h.grad) < tol
+    assert fro_rel_err(fm2_msgs.grad, rm2_msgs.grad) < tol
+    assert fro_rel_err(fm2_fl.grad, rm2_fl.grad) < tol
+    assert fro_rel_err(fm2_ml.grad, rm2_ml.grad) < tol
+
+    # Public-API zero-copy verification: a strided messages[:, :, 2, :] forward allocates no extra input-sized buffer.
+    h_big = torch.randn(2, 256, 300, device=DEV, dtype=torch.float32, generator=gen)
+    msgs_big = torch.randn(2, 256, 4, 300, device=DEV, dtype=torch.float32, generator=gen)
+    m_strided = msgs_big[:, :, 2, :]
+    m_contig = m_strided.contiguous()
+    fl_big = torch.randn(2, 256, 300, device=DEV, dtype=dtype, generator=gen)
+    ml_big = torch.randn(2, 256, 300, device=DEV, dtype=dtype, generator=gen)
+
+    def _alloc_bytes(fn) -> int:
+        with torch.no_grad():
+            fn()
+            before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            out_t = fn()
+            after = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+        del out_t
+        return after - before
+
+    assert _alloc_bytes(lambda: fused_dual_rmsnorm_cat(h_big, m_strided, 1e-6, dtype)) == _alloc_bytes(
+        lambda: fused_dual_rmsnorm_cat(h_big, m_contig, 1e-6, dtype)
+    )
+    assert _alloc_bytes(lambda: fused_message_mix(h_big, m_strided, fl_big, ml_big)) == _alloc_bytes(
+        lambda: fused_message_mix(h_big, m_contig, fl_big, ml_big)
+    )
+
+    # Irregular non-uniform slice falls back safely and still matches fp64.
+    h_half = h[:, ::2, :]
+    m_irreg = messages[:, ::2, 2, :]
+    rh_i, rm_i = h_half.double().requires_grad_(), m_irreg.double().requires_grad_()
+    rc_i = torch.cat(
+        [
+            rh_i * torch.rsqrt(rh_i.pow(2).mean(-1, keepdim=True) + 1e-6),
+            rm_i * torch.rsqrt(rm_i.pow(2).mean(-1, keepdim=True) + 1e-6),
+        ],
+        dim=-1,
+    )
+    fc_i = fused_dual_rmsnorm_cat(h_half.clone(), m_irreg, 1e-6, dtype)
+    assert fro_rel_err(fc_i, rc_i) < tol
 
 
 def _ref_short_conv(x, w, b, mask, doc_pos, inv_scale):
@@ -383,6 +499,30 @@ def check_short_convs(dtype: torch.dtype) -> None:
                 else:
                     assert fsw.grad is None
 
+    # Mixed-dtype native weight loads (bf16 activations + fp32 master weights).
+    if dtype == torch.bfloat16:
+        x = torch.randn(1, 23, 128, device=DEV, dtype=dtype, generator=gen)
+        w = torch.randn(128, k, device=DEV, dtype=torch.float32, generator=gen) * 0.5
+        b = torch.randn(128, device=DEV, dtype=torch.float32, generator=gen) * 0.1
+        dy = torch.randn(1, 23, 128, device=DEV, dtype=dtype, generator=gen)
+        rx, rw, rb = x.double().requires_grad_(), w.double().requires_grad_(), b.double().requires_grad_()
+        _ref_short_conv(rx, rw, rb, None, None, inv_s).backward(dy.double())
+        fx, fw, fb = x.clone().requires_grad_(), w.clone().requires_grad_(), b.clone().requires_grad_()
+        fout = fused_short_conv(fx, fw, fb, None, None, inv_s)
+        fout.backward(dy)
+        assert fw.grad is not None and fw.grad.dtype == torch.float32 and fro_rel_err(fw.grad, rw.grad) < tol
+        assert fb.grad is not None and fb.grad.dtype == torch.float32 and fro_rel_err(fb.grad, rb.grad) < tol
+        assert fro_rel_err(fx.grad, rx.grad) < tol
+
+        sw = torch.randn(k, 128, device=DEV, dtype=torch.float32, generator=gen) * 0.5
+        dw = torch.randn(1, 23, 2, k, device=DEV, dtype=dtype, generator=gen) * 0.5
+        rx, rsw, rdw = x.double().requires_grad_(), sw.double().requires_grad_(), dw.double().requires_grad_()
+        _ref_dyn_short_conv(rx, rsw, rdw, None, None, inv_d).backward(dy.double())
+        fx, fsw, fdw = x.clone().requires_grad_(), sw.clone().requires_grad_(), dw.clone().requires_grad_()
+        fused_dynamic_short_conv(fx, fsw, fdw, None, None, inv_d).backward(dy)
+        assert fsw.grad is not None and fsw.grad.dtype == torch.float32 and fro_rel_err(fsw.grad, rsw.grad) < tol
+        assert fro_rel_err(fx.grad, rx.grad) < tol and fro_rel_err(fdw.grad, rdw.grad) < tol
+
 
 def check_conv_no_midrun_recompile() -> None:
     """Packed rows, padded rows (bool or int64 mask), and varying sequence length and head count at 16-aligned channel
@@ -432,20 +572,19 @@ def check_norms_and_gate(dtype: torch.dtype) -> None:
     tol = TOLS[dtype]
     gen = torch.Generator(device=DEV).manual_seed(41)
 
-    for head_dim in (16, 80, 128):
-        x = torch.randn(2, 19, 6, head_dim, device=DEV, dtype=dtype, generator=gen) * 3.0
+    # 2 * 19 * 5 = 190 rows (not divisible by 4, 8, or 16) exercises ragged final tiles on every ROWS={16,8,4} path.
+    sc_dtypes = (torch.float32,) if dtype == torch.float32 else (dtype, torch.float32)
+    for head_dim in (16, 48, 80, 128):
+        x = torch.randn(2, 19, 5, head_dim, device=DEV, dtype=dtype, generator=gen) * 3.0
         # Keep the first half strictly below the clip threshold and the second half strictly above it.
         x[:, :9] = x[:, :9] * (0.15 / math.sqrt(head_dim))
-        sc = torch.randn(6, head_dim, device=DEV, dtype=dtype, generator=gen) * 0.25 + 1.0
-        dout = torch.randn(2, 19, 6, head_dim, device=DEV, dtype=dtype, generator=gen)
+        dout = torch.randn(2, 19, 5, head_dim, device=DEV, dtype=dtype, generator=gen)
         pos_b1 = torch.cat([torch.arange(9, device=DEV), torch.arange(10, device=DEV)]).unsqueeze(0)
         pos_row2 = torch.cat([torch.arange(7, device=DEV), torch.arange(12, device=DEV)])
         pos_b2 = torch.stack([torch.arange(19, device=DEV), pos_row2])
         threshold = 2.0
         raw_norms = x.float().norm(dim=-1)
-        scaled_norms = (x.float() * sc.float()[None, None, :, :]).norm(dim=-1)
         assert bool((raw_norms < threshold).any() and (raw_norms > threshold).any())
-        assert bool((scaled_norms < threshold).any() and (scaled_norms > threshold).any())
 
         # Plain L2Clip
         rx = x.double().requires_grad_()
@@ -456,22 +595,28 @@ def check_norms_and_gate(dtype: torch.dtype) -> None:
         fout.backward(dout)
         assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
 
-        # ScaledL2Clip & LogScaledL2Clip (trained and frozen scale, 1-row & multi-row position_ids)
-        for pos in (None, pos_b1, pos_b2):
-            for train_sc in (True, False):
-                rx, rsc = x.double().requires_grad_(), sc.double().requires_grad_(train_sc)
-                rout = _ref_l2_clip(rx, threshold, scale=rsc, pos=pos, log_alpha=0.15, log_n_floor=4.0)
-                rout.backward(dout.double())
+        # ScaledL2Clip & LogScaledL2Clip (trained/frozen scale, 1-row/multi-row position_ids, mixed fp32-master scale)
+        for sc_dtype in sc_dtypes:
+            sc = torch.randn(5, head_dim, device=DEV, dtype=sc_dtype, generator=gen) * 0.25 + 1.0
+            scaled_norms = (x.float() * sc.float()[None, None, :, :]).norm(dim=-1)
+            assert bool((scaled_norms < threshold).any() and (scaled_norms > threshold).any())
+            for pos in (None, pos_b1, pos_b2):
+                for train_sc in (True, False):
+                    rx, rsc = x.double().requires_grad_(), sc.double().requires_grad_(train_sc)
+                    rout = _ref_l2_clip(rx, threshold, scale=rsc, pos=pos, log_alpha=0.15, log_n_floor=4.0)
+                    rout.backward(dout.double())
 
-                fx, fsc = x.clone().requires_grad_(), sc.clone().requires_grad_(train_sc)
-                fout = fused_head_l2_clip(fx, threshold, scale=fsc, position_ids=pos, log_alpha=0.15, log_n_floor=4.0)
-                fout.backward(dout)
-                assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
-                if train_sc:
-                    assert fsc.grad is not None and fsc.grad.norm().item() > 0.0
-                    assert fro_rel_err(fsc.grad, rsc.grad) < tol
-                else:
-                    assert fsc.grad is None
+                    fx, fsc = x.clone().requires_grad_(), sc.clone().requires_grad_(train_sc)
+                    fout = fused_head_l2_clip(
+                        fx, threshold, scale=fsc, position_ids=pos, log_alpha=0.15, log_n_floor=4.0
+                    )
+                    fout.backward(dout)
+                    assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
+                    if train_sc:
+                        assert fsc.grad is not None and fsc.grad.dtype == sc_dtype and fsc.grad.norm().item() > 0.0
+                        assert fro_rel_err(fsc.grad, rsc.grad) < tol
+                    else:
+                        assert fsc.grad is None
 
         # UnweightedRMSNorm
         rx = x.double().requires_grad_()
@@ -637,6 +782,165 @@ def check_finalizing_warms_all_inkling2_kernels(
     assert after == warmed, f"{family}: {after - warmed} binaries compiled after finalize_loaded_model"
 
 
+def _has_grad_fn(fn, name: str, max_depth: int = 16) -> bool:
+    seen = set()
+    frontier = [(fn, 0)]
+    while frontier:
+        node, depth = frontier.pop()
+        if node is None or id(node) in seen or depth > max_depth:
+            continue
+        seen.add(id(node))
+        if type(node).__name__ == name:
+            return True
+        frontier.extend((nxt, depth + 1) for nxt, _ in node.next_functions)
+    return False
+
+
+def check_aligned_lm_head() -> None:
+    """16-aligned split GEMM on unaligned CUDA ``lm_head`` matches ``F.linear`` forward and backward (frozen and
+    trainable, across the 2048-row backward chunk seam, with and without autocast, including tail slices and in-place
+    ops) without mutating ``weight`` or leaking onto non-Inkling models during warm-up."""
+    gen = torch.Generator(device=DEV).manual_seed(73)
+    for dtype in (torch.bfloat16, torch.float16):
+        tol = 1.5e-2
+        cases = (
+            ((1, 1, 128), 502),
+            ((2, 17, 128), 502),
+            ((2, 1030, 128), 502),  # 2060 rows > _BWD_CHUNK_ROWS (2048)
+            ((0, 128), 502),
+            ((1, 32, 128), 200058),  # Inkling 2's exact unpadded vocab
+        )
+        for x_shape, vocab in cases:
+            v_align = (vocab // 16) * 16
+            v_pad = v_align + 16
+            for train_w in (False, True):
+                linear = nn.Linear(x_shape[-1], vocab, bias=False, device=DEV, dtype=dtype)
+                with torch.no_grad():
+                    linear.weight.normal_(std=0.05, generator=gen)
+                linear.weight.requires_grad_(train_w)
+                orig_ptr = linear.weight.data_ptr()
+                orig_nbytes = linear.weight.untyped_storage().nbytes()
+
+                assert install_aligned_lm_head_forward(linear)
+                assert install_aligned_lm_head_forward(linear)  # idempotent
+                assert type(linear).forward is nn.Linear.forward
+                assert linear.weight.shape == (vocab, x_shape[-1])
+                assert linear.weight.data_ptr() == orig_ptr
+                assert linear.weight.untyped_storage().data_ptr() == orig_ptr
+                assert linear.weight.nelement() * linear.weight.element_size() == orig_nbytes
+
+                x = torch.randn(x_shape, device=DEV, dtype=dtype, generator=gen)
+                dout = torch.randn((*x_shape[:-1], vocab), device=DEV, dtype=dtype, generator=gen)
+
+                rx = x.clone().requires_grad_()
+                rw = linear.weight.detach().clone().requires_grad_(train_w)
+                r_out = F.linear(rx, rw)
+                r_out.backward(dout)
+
+                fx = x.clone().requires_grad_()
+                linear.zero_grad(set_to_none=True)
+                f_out = linear(fx)
+                assert type(f_out.grad_fn).__name__ == "_AlignedLinearBackward"
+                if x.numel() > 0 and f_out.ndim >= 2:
+                    assert f_out.stride(-2) == v_pad
+                f_out.backward(dout)
+
+                assert f_out.shape == r_out.shape and f_out.dtype == dtype
+                if x.numel() > 0:
+                    assert fro_rel_err(f_out, r_out) < tol, f"out {x_shape} V={vocab} {dtype}"
+                    assert fro_rel_err(f_out[..., v_align:], r_out[..., v_align:]) < tol, (
+                        f"tail out {x_shape} V={vocab} {dtype}"
+                    )
+                    assert fro_rel_err(fx.grad, rx.grad) < tol, f"dx {x_shape} V={vocab} {dtype}"
+                if train_w:
+                    assert linear.weight.grad is not None
+                    if x.numel() > 0:
+                        assert fro_rel_err(linear.weight.grad, rw.grad) < tol, f"dw {x_shape} V={vocab} {dtype}"
+                        assert fro_rel_err(linear.weight.grad[v_align:], rw.grad[v_align:]) < tol, (
+                            f"tail dw {x_shape} V={vocab} {dtype}"
+                        )
+                else:
+                    assert linear.weight.grad is None
+
+    # Base-tensor output accepts in-place ops under autograd (matching nn.Linear).
+    linear = nn.Linear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16)
+    linear.weight.requires_grad_(False)
+    assert install_aligned_lm_head_forward(linear)
+    x_ip = torch.randn(2, 13, 128, device=DEV, dtype=torch.bfloat16, generator=gen)
+    dout_ip = torch.randn(2, 13, 502, device=DEV, dtype=torch.bfloat16, generator=gen)
+    rx_ip = x_ip.clone().requires_grad_()
+    (F.linear(rx_ip, linear.weight.detach()) / 2.0).backward(dout_ip)
+    fx_ip = x_ip.clone().requires_grad_()
+    f_ip = linear(fx_ip)
+    assert f_ip._base is None and type(f_ip.grad_fn).__name__ == "_AlignedLinearBackward"
+    f_ip.div_(2.0)
+    f_ip.backward(dout_ip)
+    assert fro_rel_err(fx_ip.grad, rx_ip.grad) < 1e-2
+
+    # Autocast fp32 input + bf16 weight (HF Trainer bf16 path).
+    x_fp32 = torch.randn(2, 13, 128, device=DEV, dtype=torch.float32, generator=gen)
+    dout = torch.randn(2, 13, 502, device=DEV, dtype=torch.bfloat16, generator=gen)
+    rx = x_fp32.clone().requires_grad_()
+    fx = x_fp32.clone().requires_grad_()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        r_out = F.linear(rx, linear.weight.detach())
+        f_out = linear(fx)
+    assert type(f_out.grad_fn).__name__ == "_AlignedLinearBackward" and f_out.stride(-2) == 512
+    r_out.backward(dout)
+    f_out.backward(dout)
+    assert f_out.dtype == torch.bfloat16 and fro_rel_err(f_out, r_out) < 1e-2
+    assert fx.grad.dtype == torch.float32 and fro_rel_err(fx.grad, rx.grad) < 1e-2
+
+    # Refusal guards: aligned vocab, bias, CPU, fp32, or nn.Linear subclass stay untouched.
+    class _SubLinear(nn.Linear):
+        pass
+
+    assert not install_aligned_lm_head_forward(nn.Linear(128, 512, bias=False, device=DEV, dtype=torch.bfloat16))
+    assert not install_aligned_lm_head_forward(nn.Linear(128, 502, bias=True, device=DEV, dtype=torch.bfloat16))
+    assert not install_aligned_lm_head_forward(nn.Linear(128, 502, bias=False, device="cpu", dtype=torch.bfloat16))
+    assert not install_aligned_lm_head_forward(nn.Linear(128, 502, bias=False, device=DEV, dtype=torch.float32))
+    assert not install_aligned_lm_head_forward(_SubLinear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16))
+
+    # Process-wide warm_inkling2_kernels must not arm a non-Inkling model's unaligned head.
+    class _OtherModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lm_head = nn.Linear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    other = _OtherModel()
+    warm_inkling2_kernels(other)
+    assert not getattr(other.lm_head.forward, "_halo_aligned_lm_head", False)
+
+    # All four Inkling 2 CausalLM / ConditionalGeneration classes install and execute _AlignedLinear end to end.
+    text_base = {**TINY_INKLING2_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
+    loop_base = {**TINY_INKLING2_LOOP_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
+    model_specs = (
+        (Inkling2ForCausalLM, Inkling2TextConfig(**text_base)),
+        (Inkling2ForConditionalGeneration, Inkling2Config(text_config=text_base, vision_config=TINY_INKLING2_VISION)),
+        (Inkling2LoopForCausalLM, Inkling2LoopTextConfig(**loop_base)),
+        (
+            Inkling2LoopForConditionalGeneration,
+            Inkling2LoopConfig(text_config=loop_base, vision_config=TINY_INKLING2_VISION),
+        ),
+    )
+    ids = torch.randint(0, 502, (1, 16), device=DEV, generator=gen)
+    for model_cls, cfg in model_specs:
+        cfg._attn_implementation = "eager"
+        if hasattr(cfg, "text_config"):
+            cfg.text_config._attn_implementation = "eager"
+        lm = model_cls(cfg).to(DEV, dtype=torch.bfloat16)
+        out = lm(input_ids=ids, use_cache=False).logits
+        head = lm.get_output_embeddings()
+        assert getattr(head.forward, "_halo_aligned_lm_head", False), model_cls.__name__
+        assert type(head).forward is nn.Linear.forward
+        assert _has_grad_fn(out.grad_fn, "_AlignedLinearBackward"), f"{model_cls.__name__} bypassed _AlignedLinear"
+        assert out.shape == (1, 16, 502)
+        out.float().square().mean().backward()
+
+
 def check_missing_warmup_is_caught() -> None:
     """Negative control: without ``finalize_loaded_model``, a training step compiles every Inkling-2-Mini kernel."""
     torch.manual_seed(0)
@@ -663,6 +967,7 @@ def run(ctx) -> dict:
         record_check(checks, f"norms_and_gate[{dtype}]", lambda d=dtype: check_norms_and_gate(d))
     record_check(checks, "message_residual_module", check_message_residual_module)
     record_check(checks, "gradient_chunk_seams", check_gradient_chunk_seams)
+    record_check(checks, "aligned_lm_head", check_aligned_lm_head)
     record_check(checks, "conv_no_midrun_recompile", check_conv_no_midrun_recompile)
     record_check(checks, "norms_no_midrun_recompile", check_norms_no_midrun_recompile)
     record_check(

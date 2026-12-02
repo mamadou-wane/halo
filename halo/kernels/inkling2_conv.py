@@ -9,19 +9,11 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.inkling2_norms import device_placeholder
+
 _BT = 16
 _BC = 128
 _DW_CHUNK_TOKENS = 4096
-# One-element int64 placeholders per device so pos_ptr keeps a fixed pointer dtype when doc_pos is None.
-_pos_dummies: dict[torch.device, torch.Tensor] = {}
-
-
-def _dummy_pos(device: torch.device) -> torch.Tensor:
-    tensor = _pos_dummies.get(device)
-    if tensor is None:
-        tensor = torch.zeros(1, device=device, dtype=torch.int64)
-        _pos_dummies[device] = tensor
-    return tensor
 
 
 @triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
@@ -208,8 +200,8 @@ class _FusedShortConv(torch.autograd.Function):
         inv_scale: float,
     ) -> torch.Tensor:
         x_c = x.contiguous()
-        w_c = weight.float().contiguous()
-        b_c = bias.float().contiguous() if bias is not None else None
+        w_c = weight.contiguous()
+        b_c = bias.contiguous() if bias is not None else None
         m_c = conv_mask.float().contiguous() if conv_mask is not None else None
         p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
@@ -224,8 +216,8 @@ class _FusedShortConv(torch.autograd.Function):
                 x_c,
                 w_c,
                 b_c if b_c is not None else w_c,
-                m_c if m_c is not None else w_c,
-                p_c if p_c is not None else _dummy_pos(x_c.device),
+                m_c if m_c is not None else device_placeholder(x_c.device, torch.float32),
+                p_c if p_c is not None else device_placeholder(x_c.device, torch.int64),
                 out,
                 seq_len,
                 channels,
@@ -260,8 +252,8 @@ class _FusedShortConv(torch.autograd.Function):
             _short_conv_bwd_dx_kernel[grid](
                 dy,
                 w_c,
-                m_c if m_c is not None else w_c,
-                p_c if p_c is not None else _dummy_pos(dy.device),
+                m_c if m_c is not None else device_placeholder(dy.device, torch.float32),
+                p_c if p_c is not None else device_placeholder(dy.device, torch.int64),
                 dx,
                 seq_len,
                 channels,
@@ -487,7 +479,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         inv_scale: float,
     ) -> torch.Tensor:
         x_c = x.contiguous()
-        sw_c = static_weight.float().contiguous()
+        sw_c = static_weight.contiguous()
         dw_c = dynamic_weights.contiguous()
         m_c = conv_mask.float().contiguous() if conv_mask is not None else None
         p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
@@ -505,8 +497,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 x_c,
                 sw_c,
                 dw_c,
-                m_c if m_c is not None else sw_c,
-                p_c if p_c is not None else _dummy_pos(x_c.device),
+                m_c if m_c is not None else device_placeholder(x_c.device, torch.float32),
+                p_c if p_c is not None else device_placeholder(x_c.device, torch.int64),
                 out,
                 seq_len,
                 num_heads,
@@ -544,8 +536,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 x_c,
                 sw_c,
                 dw_c,
-                m_c if m_c is not None else sw_c,
-                p_c if p_c is not None else _dummy_pos(dy.device),
+                m_c if m_c is not None else device_placeholder(dy.device, torch.float32),
+                p_c if p_c is not None else device_placeholder(dy.device, torch.int64),
                 dy,
                 dx,
                 ddw,
@@ -585,24 +577,34 @@ def fused_dynamic_short_conv(
 
 
 def warm_short_conv_kernels(
-    device: torch.device, dtype: torch.dtype, channels: int, kernel_size: int, has_bias: bool
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    channels: int,
+    kernel_size: int,
+    has_bias: bool,
 ) -> None:
     """Compile the short-conv forward and input-gradient kernels at ``channels``, forward and backward."""
     x = torch.zeros(1, 8, channels, device=device, dtype=dtype, requires_grad=True)
-    w = torch.zeros(channels, kernel_size, device=device, dtype=dtype)
-    b = torch.zeros(channels, device=device, dtype=dtype) if has_bias else None
+    w = torch.zeros(channels, kernel_size, device=device, dtype=weight_dtype)
+    b = torch.zeros(channels, device=device, dtype=weight_dtype) if has_bias else None
     out = fused_short_conv(x, w, b, None, None, 1.0)
     torch.autograd.grad(out, (x,), torch.ones_like(out))
 
 
 def warm_dynamic_short_conv_kernels(
-    device: torch.device, dtype: torch.dtype, dw_dtype: torch.dtype, head_dim: int, kernel_size: int
+    device: torch.device,
+    dtype: torch.dtype,
+    sw_dtype: torch.dtype,
+    dw_dtype: torch.dtype,
+    head_dim: int,
+    kernel_size: int,
 ) -> None:
     """Compile the dynamic short-conv kernels at ``head_dim`` (no-op above 256), forward and backward."""
     if head_dim > 256:
         return
     x = torch.zeros(1, 8, head_dim, device=device, dtype=dtype, requires_grad=True)
-    sw = torch.zeros(kernel_size, head_dim, device=device, dtype=dtype)
+    sw = torch.zeros(kernel_size, head_dim, device=device, dtype=sw_dtype)
     dw = torch.zeros(1, 8, 1, kernel_size, device=device, dtype=dw_dtype, requires_grad=True)
     out = fused_dynamic_short_conv(x, sw, dw, None, None, 1.0)
     torch.autograd.grad(out, (x, dw), torch.ones_like(out))
