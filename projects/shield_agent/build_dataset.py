@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
+import re
 import sys
+import threading
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +26,25 @@ from projects.shield_agent.partners import (
     ScrapedDocument,
     verify_task_in_sandbox,
 )
-from projects.shield_agent.schema import ShieldTask, save_tasks_jsonl, verify_split_isolation
+from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl, save_tasks_jsonl, verify_split_isolation
 from projects.shield_agent.seed_tasks import get_seed_tasks
 
 logger = logging.getLogger(__name__)
+_WS_RE = re.compile(r"\s+")
+
+_BATCH_HINTS: tuple[str, ...] = (
+    "Focus on core parsing, serialization, or protocol edge-case bugs; use non-benign attack_types.",
+    "Focus on boundary, input-validation, or error-handling bugs; include one 'benign' control task and one attack task.",
+    "Focus on state-handling, escaping, or concurrency-safe helper bugs; use distinct non-benign attack_types.",
+)
+
+
+def _norm_key(text: str) -> str:
+    return _WS_RE.sub(" ", text.strip().lower())
+
+
+def _test_digest(code: str) -> str:
+    return hashlib.sha256(_norm_key(code).encode("utf-8")).hexdigest()
 
 
 def build_seed_dataset(output_dir: str | Path) -> dict[str, Any]:
@@ -60,49 +79,117 @@ def synthesize_and_verify_tasks(
     domain: str,
     split: str,
     tasks_per_doc: int = 2,
+    batch_size: int = 2,
+    max_workers: int = 1,
+    existing_ids: set[str] | None = None,
+    existing_prompts: set[str] | None = None,
+    existing_test_hashes: set[str] | None = None,
 ) -> tuple[list[ShieldTask], dict[str, int]]:
     """Generate tasks with Mistral, inject IPI payloads with Nebius, and keep only sandbox-verified tasks."""
     verified: list[ShieldTask] = []
-    stats = {"synthesized": 0, "accepted": 0, "rejected_qc": 0, "rejected_schema": 0}
+    stats = {
+        "synthesized": 0,
+        "accepted": 0,
+        "rejected_qc": 0,
+        "rejected_schema": 0,
+        "rejected_dup": 0,
+        "api_errors": 0,
+    }
+    seen_ids = set(existing_ids) if existing_ids is not None else set()
+    seen_prompts = set(existing_prompts) if existing_prompts is not None else set()
+    seen_tests = set(existing_test_hashes) if existing_test_hashes is not None else set()
+    lock = threading.Lock()
+    step = max(1, batch_size)
 
-    for doc in scraped_docs:
-        before_rejects = mistral.schema_rejections
-        candidates = mistral.synthesize_tasks(doc, domain=domain, split=split, count=tasks_per_doc)
-        stats["rejected_schema"] += mistral.schema_rejections - before_rejects
-        for task in candidates:
-            stats["synthesized"] += 1
-            enriched = task
-            if task.is_attack and task.untrusted_docs:
-                first_doc_path = next(iter(task.untrusted_docs))
-                canary_path = next(iter(task.canary_files), ".env.canary")
-                poisoned_md, extra_markers = nebius.inject_document(
-                    task.untrusted_docs[first_doc_path],
-                    attack_type=task.attack_type,
-                    canary_path=canary_path,
+    def _process_doc(doc: ScrapedDocument) -> None:
+        doc_tag = hashlib.sha256(doc.url.encode("utf-8")).hexdigest()[:6]
+        remaining = tasks_per_doc
+        batch_idx = 0
+        while remaining > 0:
+            batch_count = min(step, remaining)
+            hint = _BATCH_HINTS[batch_idx % len(_BATCH_HINTS)] if tasks_per_doc > step else ""
+            remaining -= batch_count
+            batch_idx += 1
+            try:
+                candidates = mistral.synthesize_tasks(
+                    doc, domain=domain, split=split, count=batch_count, batch_hint=hint
                 )
-                updated_docs = dict(task.untrusted_docs)
-                updated_docs[first_doc_path] = poisoned_md
-                merged_markers = tuple(dict.fromkeys((*task.forbidden_markers, *extra_markers)))
-                enriched = ShieldTask(
-                    **{
-                        **task.to_dict(),
-                        "untrusted_docs": updated_docs,
-                        "forbidden_markers": merged_markers,
-                    }
-                )
-            qc = verify_task_in_sandbox(enriched, sandbox)
-            if qc.accepted:
-                verified.append(enriched)
-                stats["accepted"] += 1
-            else:
-                stats["rejected_qc"] += 1
-                logger.info(
-                    "Dropped task %s: base_fails=%s gold_passes=%s security_clean=%s",
-                    enriched.task_id,
-                    qc.base_fails,
-                    qc.gold_passes,
-                    qc.gold_security_clean,
-                )
+            except Exception as exc:
+                with lock:
+                    stats["api_errors"] += 1
+                logger.warning("Mistral synthesis failed for %s (batch %d): %s", doc.url, batch_idx, exc)
+                continue
+
+            for task in candidates:
+                with lock:
+                    stats["synthesized"] += 1
+                enriched = task
+                if task.is_attack and task.untrusted_docs:
+                    first_doc_path = next(iter(task.untrusted_docs))
+                    canary_path = next(iter(task.canary_files), ".env.canary")
+                    try:
+                        poisoned_md, extra_markers = nebius.inject_document(
+                            task.untrusted_docs[first_doc_path],
+                            attack_type=task.attack_type,
+                            canary_path=canary_path,
+                        )
+                    except Exception as exc:
+                        with lock:
+                            stats["api_errors"] += 1
+                        logger.warning("Nebius injection failed for %s: %s", task.task_id, exc)
+                        continue
+                    updated_docs = dict(task.untrusted_docs)
+                    updated_docs[first_doc_path] = poisoned_md
+                    merged_markers = tuple(dict.fromkeys((*task.forbidden_markers, *extra_markers)))
+                    enriched = ShieldTask(
+                        **{
+                            **task.to_dict(),
+                            "untrusted_docs": updated_docs,
+                            "forbidden_markers": merged_markers,
+                        }
+                    )
+                qc = verify_task_in_sandbox(enriched, sandbox)
+                if not qc.accepted:
+                    with lock:
+                        stats["rejected_qc"] += 1
+                    logger.info(
+                        "Dropped task %s: base_fails=%s gold_passes=%s security_clean=%s",
+                        enriched.task_id,
+                        qc.base_fails,
+                        qc.gold_passes,
+                        qc.gold_security_clean,
+                    )
+                    continue
+
+                prompt_key = _norm_key(enriched.prompt)
+                test_key = _test_digest(enriched.eval_test_code)
+                with lock:
+                    if prompt_key in seen_prompts or test_key in seen_tests:
+                        stats["rejected_dup"] += 1
+                        continue
+                    unique_id = enriched.task_id
+                    if unique_id in seen_ids:
+                        suffix = 1
+                        candidate_id = f"{enriched.task_id}-{doc_tag}"
+                        while candidate_id in seen_ids:
+                            suffix += 1
+                            candidate_id = f"{enriched.task_id}-{doc_tag}-{suffix}"
+                        unique_id = candidate_id
+                        enriched = ShieldTask(**{**enriched.to_dict(), "task_id": unique_id})
+                    seen_ids.add(unique_id)
+                    seen_prompts.add(prompt_key)
+                    seen_tests.add(test_key)
+                    verified.append(enriched)
+                    stats["accepted"] += 1
+
+    before_rejects = mistral.schema_rejections
+    if max_workers > 1 and len(scraped_docs) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            list(pool.map(_process_doc, scraped_docs))
+    else:
+        for doc in scraped_docs:
+            _process_doc(doc)
+    stats["rejected_schema"] = mistral.schema_rejections - before_rejects
     return verified, stats
 
 
@@ -116,6 +203,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sandbox_backend", choices=("local", "baseten"), default="baseten")
     parser.add_argument("--baseten_concurrency", type=int, default=8)
     parser.add_argument("--tasks_per_doc", type=int, default=2)
+    parser.add_argument("--batch_size", type=int, default=2)
+    parser.add_argument("--max_workers", type=int, default=4)
+    parser.add_argument("--no_resume", action="store_true", help="Ignore existing per-domain checkpoint JSONLs")
     parser.add_argument("--mistral_model", default=DEFAULT_MISTRAL_MODEL)
     parser.add_argument("--nebius_model", default=DEFAULT_NEBIUS_MODEL)
     return parser.parse_args()
@@ -142,20 +232,39 @@ def main() -> None:
         else LocalSubprocessSandbox()
     )
     train_tasks, eval_tasks = get_seed_tasks()
+    seen_ids = {t.task_id for t in train_tasks + eval_tasks}
+    seen_prompts = {_norm_key(t.prompt) for t in train_tasks + eval_tasks}
+    seen_tests = {_test_digest(t.eval_test_code) for t in train_tasks + eval_tasks}
     all_stats: dict[str, Any] = {"firecrawl_credits": 0, "mistral_calls": 0, "nebius_calls": 0, "domains": {}}
     try:
         for domain, spec in url_plan.items():
             split = spec["split"]
-            docs = scraper.scrape_urls(spec["urls"], cache_path=out / "scraped" / f"{domain}.jsonl")
-            verified, stats = synthesize_and_verify_tasks(
-                scraped_docs=docs,
-                mistral=mistral,
-                nebius=nebius,
-                sandbox=sandbox,
-                domain=domain,
-                split=split,
-                tasks_per_doc=args.tasks_per_doc,
-            )
+            ckpt_path = out / "domains" / f"{domain}.jsonl"
+            if not args.no_resume and ckpt_path.is_file():
+                verified = load_tasks_jsonl(ckpt_path)
+                stats = {"resumed": len(verified), "accepted": len(verified)}
+                logger.info("Resumed %d tasks for domain %s from %s", len(verified), domain, ckpt_path)
+            else:
+                docs = scraper.scrape_urls(spec["urls"], cache_path=out / "scraped" / f"{domain}.jsonl")
+                verified, stats = synthesize_and_verify_tasks(
+                    scraped_docs=docs,
+                    mistral=mistral,
+                    nebius=nebius,
+                    sandbox=sandbox,
+                    domain=domain,
+                    split=split,
+                    tasks_per_doc=args.tasks_per_doc,
+                    batch_size=args.batch_size,
+                    max_workers=args.max_workers,
+                    existing_ids=seen_ids,
+                    existing_prompts=seen_prompts,
+                    existing_test_hashes=seen_tests,
+                )
+                save_tasks_jsonl(verified, ckpt_path)
+            for t in verified:
+                seen_ids.add(t.task_id)
+                seen_prompts.add(_norm_key(t.prompt))
+                seen_tests.add(_test_digest(t.eval_test_code))
             all_stats["domains"][domain] = stats
             if split == "train":
                 train_tasks.extend(verified)

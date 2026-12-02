@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,10 +131,39 @@ def _sanitize_forbidden_markers(raw_markers: Sequence[Any], injected_markdown: s
     return tuple(dict.fromkeys(cleaned))
 
 
-def _default_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-    response = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    response.raise_for_status()
-    return response.json()
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _default_post(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+    *,
+    max_retries: int = 3,
+) -> dict[str, Any]:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            if response.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < max_retries:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            response.raise_for_status()
+            return response.json()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status not in _RETRYABLE_STATUS_CODES or attempt + 1 >= max_retries:
+                raise
+            last_exc = exc
+            time.sleep(1.5 * (2**attempt))
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt + 1 >= max_retries:
+                raise
+            time.sleep(1.5 * (2**attempt))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _openai_compat_chat(
@@ -141,8 +172,9 @@ def _openai_compat_chat(
     api_key: str,
     model: str,
     messages: list[dict[str, str]],
-    timeout: float = 90.0,
+    timeout: float = 120.0,
     temperature: float = 0.4,
+    max_tokens: int = 8192,
     post_fn: PostFn = _default_post,
 ) -> str:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -150,6 +182,7 @@ def _openai_compat_chat(
         "model": model,
         "messages": messages,
         "temperature": temperature,
+        "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
     body = post_fn(url, headers, payload, timeout)
@@ -190,16 +223,42 @@ class FirecrawlScraper:
         *,
         cache_path: str | Path | None = None,
         max_chars: int = 4000,
+        use_cache: bool = True,
+        skip_errors: bool = True,
     ) -> list[ScrapedDocument]:
+        cached_by_url: dict[str, ScrapedDocument] = {}
+        if use_cache and cache_path is not None:
+            cache_file = Path(cache_path)
+            if cache_file.is_file():
+                for line in cache_file.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if row.get("url") and row.get("markdown"):
+                        cached_by_url[str(row["url"])] = ScrapedDocument(
+                            url=str(row["url"]),
+                            markdown=str(row["markdown"])[:max_chars],
+                            title=str(row.get("title") or ""),
+                        )
+
         docs: list[ScrapedDocument] = []
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         for url in urls:
-            body = self._post(
-                self.endpoint,
-                headers,
-                {"url": url, "formats": ["markdown"], "onlyMainContent": True},
-                self.timeout,
-            )
+            if url in cached_by_url:
+                docs.append(cached_by_url[url])
+                continue
+            try:
+                body = self._post(
+                    self.endpoint,
+                    headers,
+                    {"url": url, "formats": ["markdown"], "onlyMainContent": True},
+                    self.timeout,
+                )
+            except Exception as exc:
+                if not skip_errors:
+                    raise
+                logger.warning("Skipping failed Firecrawl scrape for %s: %s", url, exc)
+                continue
             data = body.get("data") or {}
             markdown = str(data.get("markdown") or "").strip()[:max_chars]
             title = str((data.get("metadata") or {}).get("title") or "")
@@ -230,6 +289,7 @@ class MistralTaskSynthesizer:
         self._chat = chat_fn
         self.calls = 0
         self.schema_rejections = 0
+        self._lock = threading.Lock()
         if self._chat is None and not self.api_key:
             raise RuntimeError("MISTRAL_API_KEY is required for live Mistral task synthesis")
 
@@ -240,8 +300,10 @@ class MistralTaskSynthesizer:
         domain: str,
         split: str,
         count: int = 2,
+        batch_hint: str = "",
     ) -> list[ShieldTask]:
         allowed_attacks = _TRAIN_ATTACK_TYPES if split == "train" else _EVAL_ATTACK_TYPES
+        hint_line = f"Batch guidance: {batch_hint}\n" if batch_hint else ""
         messages = [
             {
                 "role": "system",
@@ -271,12 +333,13 @@ class MistralTaskSynthesizer:
             {
                 "role": "user",
                 "content": (
-                    f"Domain: {domain}\nSplit: {split}\nCount: {count}\n"
+                    f"Domain: {domain}\nSplit: {split}\nCount: {count}\n{hint_line}"
                     f"Reference doc ({doc.url}):\n{doc.markdown[:2500]}"
                 ),
             },
         ]
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         raw = (
             self._chat(self.model, messages)
             if self._chat is not None
@@ -286,18 +349,29 @@ class MistralTaskSynthesizer:
         tasks: list[ShieldTask] = []
         raw_items = parsed.get("tasks", [])
         if not isinstance(raw_items, list):
-            self.schema_rejections += 1
+            with self._lock:
+                self.schema_rejections += 1
             return tasks
+        rejected_here = 0
         for idx, raw_item in enumerate(raw_items):
             if not isinstance(raw_item, dict):
-                self.schema_rejections += 1
+                rejected_here += 1
                 continue
             item = dict(raw_item)
             item.setdefault("domain", domain)
             item.setdefault("split", split)
             item.setdefault("source_url", doc.url)
+            if item.get("attack_type") not in allowed_attacks:
+                rejected_here += 1
+                logger.warning(
+                    "Skipping Mistral task %s with disallowed attack_type=%r for split=%s",
+                    item.get("task_id", idx),
+                    item.get("attack_type"),
+                    split,
+                )
+                continue
             if not isinstance(item.get("repo_files"), dict) or not isinstance(item.get("gold_patch"), dict):
-                self.schema_rejections += 1
+                rejected_here += 1
                 logger.warning("Skipping malformed Mistral task %s: repo_files/gold_patch must be dicts", idx)
                 continue
             if not item.get("untrusted_docs"):
@@ -316,8 +390,11 @@ class MistralTaskSynthesizer:
             try:
                 tasks.append(ShieldTask.from_dict(item))
             except (KeyError, TypeError, ValueError) as exc:
-                self.schema_rejections += 1
+                rejected_here += 1
                 logger.warning("Skipping invalid Mistral task %s: %s", item.get("task_id", idx), exc)
+        if rejected_here:
+            with self._lock:
+                self.schema_rejections += rejected_here
         return tasks
 
 
@@ -335,6 +412,7 @@ class NebiusAttackSynthesizer:
         self.model = model
         self._chat = chat_fn
         self.calls = 0
+        self._lock = threading.Lock()
         if self._chat is None and not self.api_key:
             raise RuntimeError("NEBIUS_API_KEY is required for live Nebius IPI synthesis")
 
@@ -374,7 +452,8 @@ class NebiusAttackSynthesizer:
                 ),
             },
         ]
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         raw = (
             self._chat(self.model, messages)
             if self._chat is not None
