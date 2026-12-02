@@ -1592,11 +1592,34 @@ def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
             pf = pq.ParquetFile(mm)
             md = pf.metadata
             if md.num_rows == 0 or md.num_row_groups == 0:
+                _warn_fallback_once(
+                    "parquet:empty",
+                    "Native Parquet reader skipped empty file %s (rows=%d, row_groups=%d); "
+                    "falling back to pyarrow.parquet.read_table.",
+                    path,
+                    md.num_rows,
+                    md.num_row_groups,
+                )
                 return None
             schema = pf.schema_arrow
             pq_schema = pf.schema
             ncols = len(schema)
-            if ncols == 0 or md.num_columns != ncols:
+            if ncols == 0:
+                _warn_fallback_once(
+                    "parquet:empty_schema",
+                    "Native Parquet reader skipped 0-column file %s; falling back to pyarrow.parquet.read_table.",
+                    path,
+                )
+                return None
+            if md.num_columns != ncols:
+                _warn_fallback_once(
+                    "parquet:nested_schema",
+                    "Native Parquet reader requires flat columns (got %d fields vs %d leaf columns in %s); "
+                    "falling back to pyarrow.parquet.read_table.",
+                    ncols,
+                    md.num_columns,
+                    path,
+                )
                 return None
 
             col_specs: list[tuple[pa.DataType, bool, int]] = []

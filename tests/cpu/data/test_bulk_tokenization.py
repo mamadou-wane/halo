@@ -962,6 +962,33 @@ def test_native_fallbacks_log_warnings_once(tmp_path, monkeypatch, caplog):
             assert bulk_tok_mod.read_parquet_table_fast(str(int_pq), num_proc=2) is None
         assert any("int64" in r.getMessage().lower() and "pyarrow" in r.getMessage().lower() for r in caplog.records)
 
+        # 7b) Multi-leaf nested Parquet column (struct) and empty Parquet file -> WARNING once each.
+        caplog.clear()
+        struct_pq = tmp_path / "struct.parquet"
+        pq.write_table(
+            pa.table({"pair": pa.array([{"a": "x", "b": "y"}, {"a": "p", "b": "q"}])}),
+            str(struct_pq),
+            compression="SNAPPY",
+        )
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.read_parquet_table_fast(str(struct_pq), num_proc=2) is None
+            assert bulk_tok_mod.read_parquet_table_fast(str(struct_pq), num_proc=2) is None
+        nested_warns = [
+            r for r in caplog.records if "leaf" in r.getMessage().lower() and "pyarrow" in r.getMessage().lower()
+        ]
+        assert len(nested_warns) == 1
+
+        caplog.clear()
+        empty_pq = tmp_path / "empty.parquet"
+        pq.write_table(pa.table({"text": pa.array([], type=pa.string())}), str(empty_pq), compression="SNAPPY")
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.read_parquet_table_fast(str(empty_pq), num_proc=2) is None
+            assert bulk_tok_mod.read_parquet_table_fast(str(empty_pq), num_proc=2) is None
+        empty_warns = [
+            r for r in caplog.records if "empty" in r.getMessage().lower() and "pyarrow" in r.getMessage().lower()
+        ]
+        assert len(empty_warns) == 1
+
         # 8) Native BFD packer ineligible column type -> WARNING.
         caplog.clear()
         bad_pack_tbl = pa.table({"input_ids": pa.array(["not_a_list"], type=pa.string())})
@@ -1115,6 +1142,64 @@ def test_reason2_nfc_fallback_matches_hf_normalizer_on_unicode_15_combining_mark
     assert got is not None
     expected = [[*tok.backend_tokenizer.encode(t, add_special_tokens=False).ids, tok.eos_token_id] for t in tricky]
     assert got["input_ids"] == expected
+
+
+def test_threaded_hf_fallback_path_and_high_fallback_warning(monkeypatch, caplog):
+    """_encode_hf_texts threads chunks when num_proc > 1 and n >= 64, truncates to cap, and logs >=10% fallback."""
+    tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K, nfc=True, added_tokens=[AddedToken("<|sep|>", special=True)]
+    )
+    # Every doc carries the added token (routing all 120 docs through _encode_hf_texts) and exceeds cap=16 tokens.
+    texts = [
+        f"item {i} <|sep|> the quick brown fox jumps over the lazy dog near the river bank {i % 17}"
+        for i in range(120)
+    ]
+    untruncated = [tok.backend_tokenizer.encode(t, add_special_tokens=False).ids for t in texts]
+    assert all(len(ids) > 16 for ids in untruncated)
+
+    real_executor = bulk_tok_mod.ThreadPoolExecutor
+    pool_workers: list[int] = []
+
+    def _counting_executor(*args, **kwargs):
+        pool_workers.append(kwargs.get("max_workers", args[0] if args else 0))
+        return real_executor(*args, **kwargs)
+
+    monkeypatch.setattr(bulk_tok_mod, "ThreadPoolExecutor", _counting_executor)
+
+    seq = bulk_tok_mod._encode_hf_texts(
+        tok.backend_tokenizer, texts, cap=16, add_eos=True, eos_id=tok.eos_token_id, num_proc=1
+    )
+    assert pool_workers == []
+    assert seq == [[*ids[:16], tok.eos_token_id] for ids in untruncated]
+
+    par = bulk_tok_mod._encode_hf_texts(
+        tok.backend_tokenizer, texts, cap=16, add_eos=True, eos_id=tok.eos_token_id, num_proc=4
+    )
+    assert len(pool_workers) == 1 and pool_workers[0] > 1
+    assert par == seq
+
+    orig_warned = set(bulk_tok_mod._warned_fallbacks)
+    try:
+        bulk_tok_mod._warned_fallbacks.discard("bpe:hf_row_fallback_high")
+        ds = Dataset.from_dict({"text": texts})
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            got = bulk_tokenize_text_dataset(
+                ds,
+                tok,
+                text_field="text",
+                max_length=17,
+                append_eos=True,
+                truncate=True,
+                include_attention_mask=False,
+                num_proc=4,
+            )
+        assert got is not None
+        assert got["input_ids"] == seq
+        assert len(pool_workers) == 2 and pool_workers[1] > 1
+        assert any("encode_batch_fast fallback" in r.getMessage() for r in caplog.records)
+    finally:
+        bulk_tok_mod._warned_fallbacks.clear()
+        bulk_tok_mod._warned_fallbacks.update(orig_warned)
 
 
 if __name__ == "__main__":
