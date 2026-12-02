@@ -16,11 +16,13 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.pipeline.bulk_tokenization import pack_bfd_arrow_table
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -427,7 +429,32 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
+    if strategy in ("bfd", "bfd_split"):
+        split_overflow = strategy == "bfd_split"
+        parts = []
+        for start in starts:
+            batch = rows[start : start + _PACK_BATCH_ROWS]
+            packed = pack_bfd_arrow_table(
+                batch, seq_length=seq_length, batch_size=_PACK_BATCH_ROWS, split_overflow=split_overflow, num_proc=1
+            )
+            parts.append(packed if packed is not None else packer(batch, seq_length))
+        return pa.concat_tables(parts)
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+
+
+_DEFAULT_PACK_BATCHES = _pack_batches
+
+
+def _restore_pack_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
+    source_format = documents.format
+    added = [name for name in packed.column_names if name not in documents.column_names]
+    return packed.with_format(
+        source_format["type"],
+        columns=source_format["columns"] + added,
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
 
 
 def coordinated_pack(
@@ -447,6 +474,39 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+
+    # Inside scratch_dataset_maps (single-process offline bake, caching disabled), pack the in-memory table directly
+    # across C++ threads without staging intermediate Arrow shards on disk.
+    if (
+        _scratch_cache_dir is not None
+        and not datasets.is_caching_enabled()
+        and strategy in ("bfd", "bfd_split")
+        and _pack_batches is _DEFAULT_PACK_BATCHES
+    ):
+
+        def pack_in_memory() -> Dataset | None:
+            if not len(dataset):
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            source_table = documents.data.table
+            if documents._indices is not None:
+                source_table = source_table.take(documents._indices.column(0))
+            packed_table = pack_bfd_arrow_table(
+                source_table,
+                seq_length=seq_length,
+                batch_size=_PACK_BATCH_ROWS,
+                split_overflow=(strategy == "bfd_split"),
+                num_proc=max(1, num_proc),
+            )
+            if packed_table is None:
+                return None
+            info = DatasetInfo(features=Features.from_arrow_schema(packed_table.schema))
+            return Dataset(InMemoryTable(packed_table), info=info, fingerprint=cache_file_name[:16])
+
+        packed_direct = run_load_rank_first(pack_in_memory, operation_name)
+        if packed_direct is not None:
+            stamp_cache_key(packed_direct, cache_file_name)
+            return _restore_pack_format(packed_direct, documents)
+
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
@@ -466,12 +526,4 @@ def coordinated_pack(
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
-    source_format = documents.format
-    added = [name for name in packed.column_names if name not in documents.column_names]
-    return packed.with_format(
-        source_format["type"],
-        columns=source_format["columns"] + added,
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
-    )
+    return _restore_pack_format(packed, documents)

@@ -5,7 +5,10 @@ import os
 import pickle
 from collections.abc import Mapping
 
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -34,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_cpu_count
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -44,7 +48,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_local_world_size, get_node_rank, is_global_main_process
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -56,6 +60,20 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+# Single-file local Parquet cap for direct Arrow read (avoids a full disk-to-disk cache rewrite).
+_DIRECT_PARQUET_SINGLE_RANK_MAX_BYTES = 1024 * 1024 * 1024
+_DIRECT_PARQUET_MULTI_RANK_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _load_local_parquet_direct(path: str) -> DatasetDict:
+    """Read a local Parquet file straight into an Arrow-backed ``DatasetDict({'train': ...})``."""
+    pa.set_cpu_count(max(1, min(available_cpu_count(), 16)))
+    table = pq.read_table(path, use_threads=True)
+    stat = os.stat(path)
+    fp = hashlib.sha256(f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    info = DatasetInfo(features=Features.from_arrow_schema(table.schema))
+    return DatasetDict({"train": Dataset(InMemoryTable(table), info=info, fingerprint=fp)})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -90,10 +108,18 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key):
+                max_bytes = (
+                    _DIRECT_PARQUET_SINGLE_RANK_MAX_BYTES
+                    if get_local_world_size() == 1
+                    else _DIRECT_PARQUET_MULTI_RANK_MAX_BYTES
+                )
+                if os.path.getsize(key) <= max_bytes:
+                    return _load_local_parquet_direct(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
-        except (FileNotFoundError, OSError, ValueError) as e:
+        except (FileNotFoundError, OSError, ValueError, pa.ArrowInvalid) as e:
             raise FileNotFoundError(
                 f"Could not load dataset from local path '{path}'. A path ending in "
                 f"{'/'.join(DATA_FILE_BUILDERS)} is read as a data file; anything else must be a "
