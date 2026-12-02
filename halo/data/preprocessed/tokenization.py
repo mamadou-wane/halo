@@ -50,7 +50,7 @@ from halo.model_loading.tokenizer_setup import (
 from halo.runtime.ranks import get_global_rank, get_global_world_size
 
 logger = logging.getLogger(__name__)
-_DEFAULT_COORDINATED_MAP = coordinated_map
+_warned_slow_tokenizers: set[str] = set()
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -239,40 +239,45 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     tokenized: Dataset | None = None
-    if (
-        config.mode == "text"
-        and get_global_world_size() == 1
-        and coordinated_map is _DEFAULT_COORDINATED_MAP
-        and (type(tokenizer) is GigatokenTokenizerProxy or hasattr(tokenizer, "backend_tokenizer"))
-    ):
-        op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
-        logger.info(f"{op_label}...")
-        tokenized = bulk_tokenize_text_dataset(
-            dataset,
-            tokenizer,
-            text_field=config.text_field,
-            max_length=config.max_length,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
-            include_attention_mask=not config.pack_sequences,
-            num_proc=resolve_map_num_proc(config.num_proc),
-        )
-        if tokenized is not None:
-            logger.info(f"{op_label} completed")
-            original_len = len(dataset)
-            filtered_len = len(tokenized)
-            if original_len > 0 and filtered_len == 0:
-                raise ValueError(
-                    f"Every example in the '{split_name}' split was dropped during tokenization "
-                    f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
-                    f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
-                    f"not max_length={config.max_length}. Inspect one raw example against the config."
-                )
-            report_rejected_rows(
-                original_len,
-                filtered_len,
-                f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+    if config.mode == "text" and get_global_world_size() == 1:
+        if type(tokenizer) is GigatokenTokenizerProxy or hasattr(tokenizer, "backend_tokenizer"):
+            op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
+            logger.info(f"{op_label}...")
+            tokenized = bulk_tokenize_text_dataset(
+                dataset,
+                tokenizer,
+                text_field=config.text_field,
+                max_length=config.max_length,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                include_attention_mask=not config.pack_sequences,
+                num_proc=resolve_map_num_proc(config.num_proc),
             )
+            if tokenized is not None:
+                logger.info(f"{op_label} completed")
+                original_len = len(dataset)
+                filtered_len = len(tokenized)
+                if original_len > 0 and filtered_len == 0:
+                    raise ValueError(
+                        f"Every example in the '{split_name}' split was dropped during tokenization "
+                        f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                        f"text_field) or an assistant_message_template that does not match the rendered assistant "
+                        f"turn, not max_length={config.max_length}. Inspect one raw example against the config."
+                    )
+                report_rejected_rows(
+                    original_len,
+                    filtered_len,
+                    f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+                )
+        else:
+            tok_name = getattr(tokenizer, "name_or_path", "") or type(tokenizer).__name__
+            if tok_name not in _warned_slow_tokenizers:
+                _warned_slow_tokenizers.add(tok_name)
+                logger.warning(
+                    "Tokenizer %s (%s) has no fast backend_tokenizer; tokenizing via HuggingFace coordinated_map.",
+                    tok_name,
+                    type(tokenizer).__name__,
+                )
 
     if tokenized is None:
         tokenized = coordinated_map(

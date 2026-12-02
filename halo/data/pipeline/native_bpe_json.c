@@ -16,16 +16,32 @@ void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx) {
     }
     pthread_t *ths = (pthread_t *)malloc((size_t)(nthreads - 1) * sizeof(pthread_t));
     ThreadArg *args = (ThreadArg *)malloc((size_t)(nthreads - 1) * sizeof(ThreadArg));
+    uint8_t *started = (uint8_t *)calloc((size_t)(nthreads - 1), sizeof(uint8_t));
+    if (!ths || !args || !started) {
+        free(ths);
+        free(args);
+        free(started);
+        for (int32_t t = 0; t < nthreads; ++t) fn(t, ctx);
+        return;
+    }
     for (int32_t t = 1; t < nthreads; ++t) {
         args[t - 1].fn = fn;
         args[t - 1].ctx = ctx;
         args[t - 1].tid = t;
-        pthread_create(&ths[t - 1], NULL, pthread_trampoline, &args[t - 1]);
+        if (pthread_create(&ths[t - 1], NULL, pthread_trampoline, &args[t - 1]) == 0) {
+            started[t - 1] = 1;
+        }
     }
     fn(0, ctx);
-    for (int32_t t = 1; t < nthreads; ++t) pthread_join(ths[t - 1], NULL);
+    for (int32_t t = 1; t < nthreads; ++t) {
+        if (!started[t - 1]) fn(t, ctx);
+    }
+    for (int32_t t = 1; t < nthreads; ++t) {
+        if (started[t - 1]) pthread_join(ths[t - 1], NULL);
+    }
     free(ths);
     free(args);
+    free(started);
 }
 
 /* GPT-2 ByteLevel inverse table: Unicode code point (0..511) -> raw byte (0..255), or -1. */

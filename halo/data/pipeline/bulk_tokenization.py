@@ -100,6 +100,16 @@ _model_cache: dict[str, _NativeBpeHandle | None] = {}
 _prebuilt_models: dict[tuple[str, int, int, _NativeBpeSpec], int] = {}
 _uclass_buf: bytes | None = None
 _nfc_detail_buf: bytes | None = None
+_warned_fallbacks: set[str] = set()
+
+
+def _warn_fallback_once(key: str, message: str, *args: object) -> None:
+    """Emit a fallback WARNING at most once per distinct reason per process."""
+    with _lib_lock:
+        if key in _warned_fallbacks:
+            return
+        _warned_fallbacks.add(key)
+    logger.warning(message, *args)
 
 
 @dataclass(frozen=True)
@@ -349,7 +359,7 @@ def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool
     objs = [work_dir / f"{src.stem}.o" for src in srcs]
     try:
         qcc = shlex.quote(compiler)
-        common = "-O1 -march=native -std=c11 -fPIC -fvisibility=hidden -pthread -pipe"
+        common = "-O1 -std=c11 -fPIC -fvisibility=hidden -pthread -pipe"
         compile_cmds = [
             f"{qcc} {common} -c {shlex.quote(str(src))} -o {shlex.quote(str(obj))} & p{idx}=$!"
             for idx, (src, obj) in enumerate(zip(srcs, objs, strict=True))
@@ -361,11 +371,20 @@ def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool
         script = "rc=0; " + "; ".join(compile_cmds) + "; " + "; ".join(wait_cmds) + f"; [ $rc -eq 0 ] && {link_cmd}"
         proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            logger.debug("Native C11 build failed (rc=%d): %s", proc.returncode, proc.stderr.strip())
+            _warn_fallback_once(
+                "lib:build_failed",
+                "Native C11 build failed (rc=%d): %s; falling back to standard Python tokenization/packing/Parquet paths.",
+                proc.returncode,
+                proc.stderr.strip(),
+            )
             return False
         return True
     except OSError as exc:
-        logger.debug("Native C11 build failed: %s", exc)
+        _warn_fallback_once(
+            "lib:build_oserror",
+            "Native C11 build failed (%s); falling back to standard Python tokenization/packing/Parquet paths.",
+            exc,
+        )
         return False
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -460,9 +479,13 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             return _native_lib
         paths = _native_source_paths()
         if paths is None:
+            _warn_fallback_once(
+                "lib:missing_sources",
+                "Native C11 source files not found; falling back to standard Python tokenization/packing/Parquet paths.",
+            )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-native-v3\0")
+        hasher = hashlib.sha256(b"O1-portable-v4\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")
@@ -473,7 +496,10 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
         if not so_path.is_file():
             compiler = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
             if compiler is None:
-                logger.debug("No C compiler found; falling back to standard Python tokenization path.")
+                _warn_fallback_once(
+                    "lib:no_compiler",
+                    "No C compiler (gcc/clang/cc) found; falling back to standard Python tokenization/packing/Parquet paths.",
+                )
                 _native_lib_attempted = True
                 return None
             tmp_so = so_path.with_name(f"{so_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{ext}")
@@ -484,14 +510,23 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             try:
                 os.replace(tmp_so, so_path)
             except OSError as exc:
-                logger.debug("Native C11 library publish failed: %s", exc)
+                _warn_fallback_once(
+                    "lib:publish_failed",
+                    "Native C11 library publish failed (%s); falling back to standard Python tokenization/packing/Parquet paths.",
+                    exc,
+                )
                 tmp_so.unlink(missing_ok=True)
                 _native_lib_attempted = True
                 return None
         try:
             _native_lib = _configure_native_lib(ctypes.CDLL(str(so_path)))
         except OSError as exc:
-            logger.debug("Could not load compiled native BPE library %s: %s", so_path, exc)
+            _warn_fallback_once(
+                "lib:load_failed",
+                "Could not load compiled native BPE library %s (%s); falling back to standard Python tokenization/packing/Parquet paths.",
+                so_path,
+                exc,
+            )
             _native_lib = None
         _native_lib_attempted = True
         return _native_lib
@@ -664,8 +699,14 @@ def _try_local_tokenizer_info(tokenizer: Any, backend: Any) -> tuple[Path, str, 
 
 
 def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, _NativeBpeHandle] | None:
+    tok_name = getattr(tokenizer, "name_or_path", "") or type(tokenizer).__name__
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or not hasattr(backend, "to_str"):
+        _warn_fallback_once(
+            f"bpe:no_backend:{tok_name}",
+            "Tokenizer %s has no fast backend_tokenizer; falling back to HuggingFace coordinated_map.",
+            tok_name,
+        )
         return None
     lib = get_native_bpe_lib()
     if lib is None:
@@ -702,8 +743,18 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
             norm_json, pre_json = parsed.get("normalizer"), parsed.get("pre_tokenizer")
         spec = resolve_native_bpe_spec(norm_json, pre_json)
     except (ValueError, TypeError, OSError):
-        spec = None
+        norm_json, pre_json, spec = None, None, None
     if spec is None:
+        norm_type = norm_json.get("type") if isinstance(norm_json, dict) else None
+        pre_type = pre_json.get("type") if isinstance(pre_json, dict) else None
+        _warn_fallback_once(
+            f"bpe:spec:{tok_name}:{norm_type}:{pre_type}",
+            "Unsupported native BPE spec for %s (normalizer=%s, pre_tokenizer=%s); "
+            "falling back to HuggingFace coordinated_map.",
+            tok_name,
+            norm_type,
+            pre_type,
+        )
         with _lib_lock:
             _model_cache[key] = None
         return None
@@ -765,6 +816,12 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
         )
 
     if not ptr:
+        _warn_fallback_once(
+            f"bpe:create:{tok_name}",
+            "Native BPE initialization declined %s (non-BPE model or unsupported added-token flags); "
+            "falling back to HuggingFace coordinated_map.",
+            tok_name,
+        )
         with _lib_lock:
             _model_cache[key] = None
         return None
@@ -773,8 +830,10 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
     got = _encode_probe_with_handle(lib, handle, _PROBE_TEXTS)
     expected = [enc.ids for enc in backend.encode_batch_fast(list(_PROBE_TEXTS), add_special_tokens=False)]
     if got != expected:
-        logger.debug(
-            "Native BPE probe mismatch for %s; falling back to HF backend.", getattr(tokenizer, "name_or_path", "")
+        _warn_fallback_once(
+            f"bpe:probe:{tok_name}",
+            "Native BPE probe mismatch for %s; falling back to HuggingFace coordinated_map.",
+            tok_name,
         )
         handle.close()
         with _lib_lock:
@@ -1236,9 +1295,17 @@ def _bulk_tokenize_gigatoken(
     num_proc: int,
 ) -> Dataset | None:
     if gigatoken is None:
+        _warn_fallback_once(
+            "gigatoken:missing",
+            "Gigatoken package unavailable; falling back to HuggingFace coordinated_map.",
+        )
         return None
     gt_tok = gigatoken.Tokenizer(proxy._wrapped)
     if not hasattr(gt_tok, "encode_batch"):
+        _warn_fallback_once(
+            "gigatoken:no_encode_batch",
+            "Gigatoken tokenizer lacks encode_batch; falling back to HuggingFace coordinated_map.",
+        )
         return None
 
     non_empty = pc.and_kleene(pc.is_valid(raw_col), pc.greater(pc.binary_length(raw_col), 0))
@@ -1313,6 +1380,12 @@ def bulk_tokenize_text_dataset(
         return None
     raw_col = dataset.data.column(text_field)
     if not (pa.types.is_string(raw_col.type) or pa.types.is_large_string(raw_col.type)):
+        _warn_fallback_once(
+            f"bulk:col_type:{raw_col.type}",
+            "Bulk text tokenization skipped for non-string column %r (%s); falling back to HuggingFace coordinated_map.",
+            text_field,
+            raw_col.type,
+        )
         return None
     if len(dataset) == 0:
         empty = [pa.ListArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([], type=pa.int32()))]
@@ -1562,6 +1635,11 @@ def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
                         buf_ptr, fsize, cstart, cend, cc.num_values, max_def, comp_id, nthreads
                     )
                     if not handle:
+                        _warn_fallback_once(
+                            f"parquet:decode:{path}",
+                            "Native Parquet decode failed for %s; falling back to pyarrow.parquet.read_table.",
+                            path,
+                        )
                         return None
                     try:
                         nv = lib.pq_col_num_values(handle)
@@ -1596,5 +1674,12 @@ def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
                 for ci, chunks in enumerate(col_chunks)
             ]
             return pa.Table.from_arrays(arrays, schema=schema)
-    except (OSError, pa.ArrowInvalid, ValueError):
+    except (OSError, pa.ArrowInvalid, ValueError) as exc:
+        _warn_fallback_once(
+            f"parquet:error:{type(exc).__name__}",
+            "Native Parquet reader failed for %s (%s: %s); falling back to pyarrow.parquet.read_table.",
+            path,
+            type(exc).__name__,
+            exc,
+        )
         return None

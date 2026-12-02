@@ -442,9 +442,6 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
-_DEFAULT_PACK_BATCHES = _pack_batches
-
-
 def _restore_pack_format(packed: Dataset, documents: Dataset) -> Dataset:
     """TRL's own restore: the input's format, its format columns joined by the ones the packer added."""
     source_format = documents.format
@@ -477,12 +474,7 @@ def coordinated_pack(
 
     # Inside scratch_dataset_maps (single-process offline bake, caching disabled), pack the in-memory table directly
     # across C++ threads without staging intermediate Arrow shards on disk.
-    if (
-        _scratch_cache_dir is not None
-        and not datasets.is_caching_enabled()
-        and strategy in ("bfd", "bfd_split")
-        and _pack_batches is _DEFAULT_PACK_BATCHES
-    ):
+    if _scratch_cache_dir is not None and not datasets.is_caching_enabled() and strategy in ("bfd", "bfd_split"):
 
         def pack_in_memory() -> Dataset | None:
             if not len(dataset):

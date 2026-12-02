@@ -1,6 +1,11 @@
 """Parity and edge-case tests for native C11 bulk BPE tokenization, BFD packing and local Parquet loading."""
 
 import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pyarrow as pa
@@ -14,6 +19,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer
 from trl.data_utils import _pack_bfd
 
+from halo.data.pipeline import bulk_tokenization as bulk_tok_mod
 from halo.data.pipeline.bulk_tokenization import (
     _PAT_CL100K,
     _PAT_GPT2,
@@ -45,7 +51,7 @@ from halo.data.pipeline.unicode_tables import (
     get_unicode_class_table,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.prepare_dataset_tool import _fast_tokenizer_vocab_len, _try_fast_local_qwen2_tokenizer
+from halo.data.preprocessed.prepare_dataset_tool import _fast_tokenizer_vocab_len, load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources.loading import load_dataset_from_source
 
@@ -688,7 +694,7 @@ def test_uax15_nfc_detail_tables_decomposable_and_ordering():
     assert got["input_ids"] == expected
 
 
-def test_try_fast_local_qwen2_tokenizer_parity_and_guards(tmp_path):
+def test_fast_tokenizer_vocab_len_and_prebuilt_qwen2_parity(tmp_path):
     alphabet = _byte_level_alphabet()
     vocab = {ch: i for i, ch in enumerate(alphabet)}
     vocab["<|endoftext|>"] = len(vocab)
@@ -711,31 +717,22 @@ def test_try_fast_local_qwen2_tokenizer_parity_and_guards(tmp_path):
     src_tok.save_pretrained(str(qwen_dir))
 
     auto_tok = AutoTokenizer.from_pretrained(str(qwen_dir))
-    fast_tok = _try_fast_local_qwen2_tokenizer(str(qwen_dir))
-    assert fast_tok is not None
-    assert type(fast_tok) is Qwen2Tokenizer
-    assert fast_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
-    assert fast_tok.eos_token == auto_tok.eos_token
-    assert fast_tok.pad_token == auto_tok.pad_token
-    assert fast_tok.unk_token == auto_tok.unk_token
-    assert fast_tok.add_prefix_space == auto_tok.add_prefix_space
-    assert _fast_tokenizer_vocab_len(fast_tok) == len(auto_tok)
+    loaded_tok = load_tokenizer(PreprocessingConfig(model_name_or_path=str(qwen_dir), mode="text", num_proc=1))
+    assert type(loaded_tok) is Qwen2Tokenizer
+    assert loaded_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
+    assert _fast_tokenizer_vocab_len(loaded_tok) == len(auto_tok)
 
     probes = [
         "the quick brown fox don't jump 12345",
         "<|im_start|>user\ncafe\u0301 caf\u00e9\u0323<|im_end|>",
     ]
-    for p in probes:
-        assert fast_tok(p, add_special_tokens=False)["input_ids"] == auto_tok(p, add_special_tokens=False)["input_ids"]
-
-    # Speculative prebuilt model path + parity through bulk_tokenize_text_dataset.
     lib = get_native_bpe_lib()
     assert lib is not None
     _try_prebuilt_tokenizer_model(lib, str(qwen_dir), num_proc=2)
     ds = Dataset.from_dict({"text": probes})
     got = bulk_tokenize_text_dataset(
         ds,
-        fast_tok,
+        loaded_tok,
         text_field="text",
         max_length=64,
         append_eos=True,
@@ -747,20 +744,298 @@ def test_try_fast_local_qwen2_tokenizer_parity_and_guards(tmp_path):
     expected = [[*auto_tok(p, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for p in probes]
     assert got["input_ids"] == expected
 
-    # Guard checks: auto_map, non-Qwen2 class, custom tokenizer_file, missing tokenizer.json -> None.
-    cfg_path = qwen_dir / "tokenizer_config.json"
-    orig_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    for mutated in (
-        {**orig_cfg, "auto_map": {"AutoTokenizer": ["custom.Tok", None]}},
-        {**orig_cfg, "tokenizer_class": "LlamaTokenizerFast"},
-        {**orig_cfg, "tokenizer_file": "other.json"},
-    ):
-        cfg_path.write_text(json.dumps(mutated), encoding="utf-8")
-        assert _try_fast_local_qwen2_tokenizer(str(qwen_dir)) is None
 
-    cfg_path.write_text(json.dumps(orig_cfg), encoding="utf-8")
-    (qwen_dir / "tokenizer.json").unlink()
-    assert _try_fast_local_qwen2_tokenizer(str(qwen_dir)) is None
+def test_load_tokenizer_respects_qwen35_model_type_dispatch(tmp_path):
+    """Qwen3.5 ships tokenizer_class=Qwen2Tokenizer alongside model_type=qwen3_5_moe; load_tokenizer must match
+    AutoTokenizer's model_type dispatch (Qwen3_5Tokenizer, whose regex keeps combining marks \\p{M} attached)."""
+    alphabet = _byte_level_alphabet()
+    vocab = {ch: i for i, ch in enumerate(alphabet)}
+    vocab["<|endoftext|>"] = len(vocab)
+    vocab["<|im_end|>"] = len(vocab)
+    # Add byte-by-byte merges spanning Devanagari/Thai letters + combining marks so regex differences change token IDs.
+    hindi = "\u0928\u092e\u0938\u094d\u0924\u0947"
+    thai = "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35"
+    merges: list[tuple[str, str]] = []
+    for sample in (hindi, thai):
+        bl_chars = list(_to_byte_level(sample))
+        acc = bl_chars[0]
+        for nxt in bl_chars[1:]:
+            merged = acc + nxt
+            if merged not in vocab:
+                vocab[merged] = len(vocab)
+                merges.append((acc, nxt))
+            acc = merged
+
+    qwen35_dir = tmp_path / "qwen35_tok"
+    qwen35_dir.mkdir()
+    src_tok = Qwen2Tokenizer(
+        vocab=vocab,
+        merges=merges,
+        unk_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+    )
+    src_tok.save_pretrained(str(qwen35_dir))
+    (qwen35_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe"}), encoding="utf-8")
+
+    auto_tok = AutoTokenizer.from_pretrained(str(qwen35_dir))
+    loaded_tok = load_tokenizer(PreprocessingConfig(model_name_or_path=str(qwen35_dir), mode="text", num_proc=1))
+    assert type(auto_tok).__name__ == "Qwen3_5Tokenizer"
+    assert type(loaded_tok) is type(auto_tok)
+    assert loaded_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
+    for probe in (
+        hindi,
+        thai,
+        "\u0915\u094d\u0937\u0924\u094d\u0930\u093f\u092f \u0914\u0930 \u092e\u0941\u0926\u094d\u0930\u093e",
+    ):
+        assert (
+            loaded_tok(probe, add_special_tokens=False)["input_ids"]
+            == auto_tok(probe, add_special_tokens=False)["input_ids"]
+        )
+
+
+def test_native_compile_uses_portable_flags(tmp_path, monkeypatch):
+    """Compiled native library must be portable across hosts sharing XDG_CACHE_HOME (no -march=native)."""
+    paths = bulk_tok_mod._native_source_paths()
+    assert paths is not None
+    compiler = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if compiler is None:
+        pytest.skip("no C compiler in environment")
+    captured: list[list[str]] = []
+    real_run = bulk_tok_mod.subprocess.run
+
+    def _recording_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(bulk_tok_mod.subprocess, "run", _recording_run)
+    out_so = tmp_path / "portable_test.so"
+    assert bulk_tok_mod._compile_native_units(compiler, paths[1:], out_so)
+    assert out_so.is_file()
+    assert captured
+    assert "-march=native" not in " ".join(captured[0])
+
+
+def test_native_fallbacks_log_warnings_once(tmp_path, monkeypatch, caplog):
+    """Every native fast-path fallback must emit a WARNING naming the reason and fallback path (once per reason)."""
+    orig_lib = bulk_tok_mod._native_lib
+    orig_attempted = bulk_tok_mod._native_lib_attempted
+    orig_prefetch = bulk_tok_mod._prefetch_thread
+    orig_cache = dict(bulk_tok_mod._model_cache)
+    orig_warned = set(getattr(bulk_tok_mod, "_warned_fallbacks", set()))
+    try:
+        # 1) Missing C compiler -> WARNING once.
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache_nocc"))
+        monkeypatch.setattr(bulk_tok_mod.shutil, "which", lambda _name: None)
+        bulk_tok_mod._native_lib = None
+        bulk_tok_mod._native_lib_attempted = False
+        bulk_tok_mod._prefetch_thread = None
+        if hasattr(bulk_tok_mod, "_warned_fallbacks"):
+            bulk_tok_mod._warned_fallbacks.clear()
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.get_native_bpe_lib() is None
+            # Reset attempted to verify duplicate-warning suppression on a repeat trigger.
+            bulk_tok_mod._native_lib_attempted = False
+            assert bulk_tok_mod.get_native_bpe_lib() is None
+        compiler_warns = [r.getMessage() for r in caplog.records if "compiler" in r.getMessage().lower()]
+        assert len(compiler_warns) == 1
+        assert "falling back" in compiler_warns[0].lower()
+
+        # 2) Failed C build -> WARNING with stderr.
+        caplog.clear()
+        bad_cc = tmp_path / "bad_cc.sh"
+        bad_cc.write_text("#!/bin/sh\necho 'synthetic build boom' >&2\nexit 1\n", encoding="utf-8")
+        bad_cc.chmod(0o755)
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache_badcc"))
+        monkeypatch.setattr(bulk_tok_mod.shutil, "which", lambda name: str(bad_cc) if name == "gcc" else None)
+        bulk_tok_mod._native_lib = None
+        bulk_tok_mod._native_lib_attempted = False
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.get_native_bpe_lib() is None
+        assert any("synthetic build boom" in r.getMessage() for r in caplog.records)
+
+        # 3) Library load failure -> WARNING with error.
+        caplog.clear()
+        monkeypatch.undo()
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache_loadfail"))
+        bulk_tok_mod._native_lib = None
+        bulk_tok_mod._native_lib_attempted = False
+        monkeypatch.setattr(bulk_tok_mod.ctypes, "CDLL", lambda _p: (_ for _ in ()).throw(OSError("bad elf")))
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert bulk_tok_mod.get_native_bpe_lib() is None
+        assert any("bad elf" in r.getMessage() for r in caplog.records)
+
+        # Restore working native lib for tokenizer-level fallback warning checks.
+        monkeypatch.undo()
+        bulk_tok_mod._native_lib = orig_lib
+        bulk_tok_mod._native_lib_attempted = orig_attempted
+        bulk_tok_mod._prefetch_thread = orig_prefetch
+        bulk_tok_mod._model_cache.clear()
+        if hasattr(bulk_tok_mod, "_warned_fallbacks"):
+            bulk_tok_mod._warned_fallbacks.clear()
+        assert bulk_tok_mod.get_native_bpe_lib() is not None
+
+        # 4) Unsupported normalizer -> WARNING once naming normalizer/fallback.
+        caplog.clear()
+        tok_lower = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K)
+        tok_lower.backend_tokenizer.normalizer = normalizers.Lowercase()
+        ds = Dataset.from_dict({"text": ["Hello World"]})
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert (
+                bulk_tokenize_text_dataset(
+                    ds,
+                    tok_lower,
+                    text_field="text",
+                    max_length=64,
+                    append_eos=True,
+                    truncate=True,
+                    include_attention_mask=True,
+                    num_proc=1,
+                )
+                is None
+            )
+        assert any("Lowercase" in r.getMessage() and "coordinated_map" in r.getMessage() for r in caplog.records)
+
+        # 5) Unsupported BPE added-token flags -> WARNING.
+        caplog.clear()
+        tok_lstrip = _build_synthetic_byte_level_tokenizer(
+            regex=_PAT_CL100K, added_tokens=[AddedToken("<|strip|>", lstrip=True)]
+        )
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert (
+                bulk_tokenize_text_dataset(
+                    ds,
+                    tok_lstrip,
+                    text_field="text",
+                    max_length=64,
+                    append_eos=True,
+                    truncate=True,
+                    include_attention_mask=True,
+                    num_proc=1,
+                )
+                is None
+            )
+        assert any("coordinated_map" in r.getMessage() for r in caplog.records)
+
+        # 6) Probe mismatch -> WARNING.
+        caplog.clear()
+        tok_probe = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+        monkeypatch.setattr(bulk_tok_mod, "_encode_probe_with_handle", lambda *_a, **_k: [[999999]])
+        with caplog.at_level(logging.WARNING, logger=bulk_tok_mod.__name__):
+            assert (
+                bulk_tokenize_text_dataset(
+                    ds,
+                    tok_probe,
+                    text_field="text",
+                    max_length=64,
+                    append_eos=True,
+                    truncate=True,
+                    include_attention_mask=True,
+                    num_proc=1,
+                )
+                is None
+            )
+        assert any("probe mismatch" in r.getMessage().lower() for r in caplog.records)
+    finally:
+        bulk_tok_mod._native_lib = orig_lib
+        bulk_tok_mod._native_lib_attempted = orig_attempted
+        bulk_tok_mod._prefetch_thread = orig_prefetch
+        bulk_tok_mod._model_cache.clear()
+        bulk_tok_mod._model_cache.update(orig_cache)
+        if hasattr(bulk_tok_mod, "_warned_fallbacks"):
+            bulk_tok_mod._warned_fallbacks.clear()
+            bulk_tok_mod._warned_fallbacks.update(orig_warned)
+
+
+def test_run_parallel_handles_pthread_create_failure(tmp_path):
+    """When pthread_create fails with EAGAIN, run_parallel must run unstarted tids inline instead of hanging."""
+    if sys.platform != "linux":
+        pytest.skip("LD_PRELOAD pthread_create shim requires Linux")
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if compiler is None:
+        pytest.skip("no C compiler in environment")
+
+    shim_c = tmp_path / "fail_pthread.c"
+    shim_so = tmp_path / "fail_pthread.so"
+    flag_file = tmp_path / "fail.flag"
+    shim_c.write_text(
+        """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static _Atomic int g_calls = 0;
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
+    const char *flag = getenv("HALO_FAIL_PTHREAD_FLAG");
+    if (flag && access(flag, F_OK) == 0) {
+        int c = atomic_fetch_add(&g_calls, 1);
+        if ((c & 1) == 0) return EAGAIN;
+    }
+    int (*real_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) =
+        dlsym(RTLD_NEXT, "pthread_create");
+    return real_create(thread, attr, start_routine, arg);
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([compiler, "-shared", "-fPIC", "-O1", str(shim_c), "-ldl", "-o", str(shim_so)], check=True)
+
+    # Build a streaming-eligible Parquet file (>4 MiB PLAIN) so pq_stream_worker uses static tid partitions.
+    n_rows = 6000
+    payload = "the quick brown fox jumps over the lazy dog " * 20
+    ref = pa.table({"text": pa.array([f"row-{i:05d} {payload}" for i in range(n_rows)], type=pa.string())})
+    pq_path = tmp_path / "stream.parquet"
+    pq.write_table(ref, str(pq_path), compression="SNAPPY", use_dictionary=False, data_page_size=262144)
+
+    probe_script = tmp_path / "probe.py"
+    probe_script.write_text(
+        f"""
+from pathlib import Path
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datasets import Dataset
+from halo.data.pipeline.bulk_tokenization import (
+    _PAT_CL100K,
+    bulk_tokenize_text_dataset,
+    get_native_bpe_lib,
+    pack_bfd_arrow_table,
+    read_parquet_table_fast,
+)
+from tests.cpu.data.test_bulk_tokenization import _build_synthetic_byte_level_tokenizer
+
+assert get_native_bpe_lib() is not None
+tok = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+ref = pq.read_table({str(pq_path)!r})
+
+# Arm pthread_create failures right before exercising streaming Parquet, BPE encode, and BFD pack.
+Path({str(flag_file)!r}).write_text("1", encoding="utf-8")
+got = read_parquet_table_fast({str(pq_path)!r}, num_proc=4)
+assert got is not None and got.column("text").num_chunks > 1 and got.equals(ref)
+
+ds = Dataset.from_dict({{"text": [f"doc {{i}} the quick brown fox" for i in range(600)]}})
+tok_ds = bulk_tokenize_text_dataset(
+    ds, tok, text_field="text", max_length=64, append_eos=True, truncate=False,
+    include_attention_mask=False, num_proc=4,
+)
+assert tok_ds is not None and len(tok_ds) == 600
+expected = [[*tok(t, add_special_tokens=False)["input_ids"], tok.eos_token_id] for t in ds["text"]]
+assert tok_ds["input_ids"] == expected
+
+packed = pack_bfd_arrow_table(tok_ds.data.table, seq_length=64, batch_size=200, split_overflow=False, num_proc=4)
+assert packed is not None and packed.num_rows > 0
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["LD_PRELOAD"] = str(shim_so)
+    env["HALO_FAIL_PTHREAD_FLAG"] = str(flag_file)
+    proc = subprocess.run([sys.executable, str(probe_script)], env=env, capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"probe failed (rc={proc.returncode}): {proc.stderr}"
 
 
 if __name__ == "__main__":
