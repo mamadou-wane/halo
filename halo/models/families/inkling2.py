@@ -116,23 +116,11 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
-def _is_fused_cuda(a: torch.Tensor) -> bool:
-    return a.is_cuda and a.dtype is not torch.float64
-
-
-def _are_fused_cuda(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.is_cuda and b.is_cuda and a.dtype is not torch.float64 and b.dtype is not torch.float64
-
-
-def _are_fused_cuda3(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> bool:
-    return (
-        a.is_cuda
-        and b.is_cuda
-        and c.is_cuda
-        and a.dtype is not torch.float64
-        and b.dtype is not torch.float64
-        and c.dtype is not torch.float64
-    )
+def _is_fused_cuda(*tensors: torch.Tensor) -> bool:
+    for tensor in tensors:  # noqa: SIM110 — early-return loop avoids generator allocation on hot path
+        if not tensor.is_cuda or tensor.dtype is torch.float64:
+            return False
+    return True
 
 
 def _is_unweighted_norm(norm: nn.Module) -> bool:
@@ -143,7 +131,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as a fused RMSNorm + attention kernel on CUDA and two
     matmuls with softmax on CPU."""
     query = self.query
-    if _are_fused_cuda3(partial_block_states, block_states, query) and _is_unweighted_norm(self.norm):
+    if _is_fused_cuda(partial_block_states, block_states, query) and _is_unweighted_norm(self.norm):
         hidden_size = partial_block_states.shape[-1]
         queries = query.view(-1, hidden_size)
         return fused_attention_residual(
@@ -168,7 +156,7 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Keeps the three linear projections as module calls
     so FSDP2 and PEFT hooks stay intact, fusing the surrounding norms, concat, tanh and mix on CUDA."""
-    if _are_fused_cuda(hidden_states, message) and _is_unweighted_norm(self.norm):
+    if _is_fused_cuda(hidden_states, message) and _is_unweighted_norm(self.norm):
         gate_hidden = fused_dual_rmsnorm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         gate_hidden = self.down_proj(gate_hidden)
         fg_dt = self.forget_gate_proj.weight.dtype
@@ -188,7 +176,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, fused on CUDA and as two matmuls on CPU."""
     query = self.query
-    if _are_fused_cuda3(partial_block_states, block_states, query) and _is_unweighted_norm(self.norm):
+    if _is_fused_cuda(partial_block_states, block_states, query) and _is_unweighted_norm(self.norm):
         return fused_attention_residual(block_states, partial_block_states, query[loop_layer_idx], self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -337,7 +325,7 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         weight = self.conv1d.weight
-        if cache is None and kwargs.get("seq_idx") is None and _are_fused_cuda(hidden_states, weight):
+        if cache is None and kwargs.get("seq_idx") is None and _is_fused_cuda(hidden_states, weight):
             doc_pos = _conv_doc_positions(self, hidden_states)
             return fused_short_conv(
                 hidden_states,
@@ -385,7 +373,7 @@ def _dynamic_short_convolution_forward(upstream):
             cache is None
             and kwargs.get("seq_idx") is None
             and head_dim <= 256
-            and _are_fused_cuda3(hidden_states, dynamic_input, static_weight)
+            and _is_fused_cuda(hidden_states, dynamic_input, static_weight)
         ):
             doc_pos = _conv_doc_positions(self, hidden_states)
             batch_size, seq_len, _ = hidden_states.shape
@@ -444,7 +432,7 @@ def _l2_clip_forward(upstream):
 def _scaled_l2_clip_forward(upstream):
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
         scale = self.scale
-        if _are_fused_cuda(hidden_states, scale) and hidden_states.ndim == 4 and hidden_states.shape[-1] <= 256:
+        if _is_fused_cuda(hidden_states, scale) and hidden_states.ndim == 4 and hidden_states.shape[-1] <= 256:
             return fused_head_l2_clip(hidden_states, self.threshold, scale=scale)
         return upstream(self, hidden_states, position_ids)
 
@@ -455,7 +443,7 @@ def _log_scaled_l2_clip_forward(upstream):
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         scale = self.scale
         if (
-            _are_fused_cuda(hidden_states, scale)
+            _is_fused_cuda(hidden_states, scale)
             and position_ids.is_cuda
             and hidden_states.ndim == 4
             and hidden_states.shape[-1] <= 256
@@ -484,7 +472,7 @@ def _unweighted_rmsnorm_forward(upstream):
 
 def _gated_output_projection_forward(upstream):
     def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if _are_fused_cuda(attn_output, hidden_states):
+        if _is_fused_cuda(attn_output, hidden_states):
             gate_logit = self.gate_proj(hidden_states)
             return self.linear(fused_sigmoid_mul(attn_output, gate_logit))
         return upstream(self, attn_output, hidden_states)
@@ -525,16 +513,17 @@ def _is_fused_ce_cuda_ready(weight: torch.Tensor) -> bool:
     return weight.is_cuda and is_plain_2d_weight(weight, dtypes=FUSED_CE_DTYPES)
 
 
-def _reject_unsupported_fused_ce_options(
-    module: nn.Module,
-    *,
+def _reject_skip_logits_without_labels(
     skip_logits: bool | None,
+    *,
     has_labels: bool,
     has_shift_labels: bool,
-    use_token_scaling: bool,
 ) -> None:
     if skip_logits is True and not (has_labels or has_shift_labels):
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
+
+
+def _reject_unsupported_fused_ce_options(module: nn.Module, *, use_token_scaling: bool) -> None:
     if use_token_scaling:
         raise ValueError(
             f"Inkling 2 fused softcap cross-entropy on {type(module).__name__} does not support "
@@ -589,23 +578,10 @@ def _prepare_fused_ce_call(
     shift_labels = kwargs.get("shift_labels")
     has_labels = labels is not None
     has_shift_labels = shift_labels is not None
-    if skip_logits is True and not (has_labels or has_shift_labels):
-        _reject_unsupported_fused_ce_options(
-            module,
-            skip_logits=skip_logits,
-            has_labels=has_labels,
-            has_shift_labels=has_shift_labels,
-            use_token_scaling=False,
-        )
+    _reject_skip_logits_without_labels(skip_logits, has_labels=has_labels, has_shift_labels=has_shift_labels)
     if not _uses_fused_softcap_ce(module, skip_logits, has_labels=has_labels, has_shift_labels=has_shift_labels):
         return None
-    _reject_unsupported_fused_ce_options(
-        module,
-        skip_logits=skip_logits,
-        has_labels=has_labels,
-        has_shift_labels=has_shift_labels,
-        use_token_scaling=bool(kwargs.get("use_token_scaling", False)),
-    )
+    _reject_unsupported_fused_ce_options(module, use_token_scaling=bool(kwargs.get("use_token_scaling", False)))
     found = _find_fused_ce_head(
         module,
         use_cache=use_cache,

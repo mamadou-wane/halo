@@ -31,14 +31,13 @@ print({marker!r} + "|".join({fn}({args})))
 """
 
 
-@pytest.mark.parametrize("dtype", ["bf16"])
 @pytest.mark.parametrize("vocab", [170, 192], ids=["unaligned_split", "aligned"])
 @pytest.mark.parametrize("softcap", [30.0, None], ids=["softcap30", "no_softcap"])
-def test_multi_tile_parity_and_chunk_seam(dtype, vocab, softcap):
+def test_multi_tile_parity_and_chunk_seam(vocab, softcap):
     probe = _PROBE.format(
         fn="fused_ce_parity_findings",
         marker=_MARKER,
-        args=f"{dtype!r}, {vocab!r}, {softcap!r}",
+        args=f"'bf16', {vocab!r}, {softcap!r}",
     )
     findings = probe_findings(probe, _MARKER)
     assert not findings, "\n".join(findings)
@@ -88,15 +87,15 @@ def test_shared_liger_stamp_and_vocab_padding_helpers():
     assert not liger_flag_applied(cfg, "cross_entropy")
     assert not liger_dispatch.fused_loss_applied(cfg)
     set_config_field_run_scoped(
-        cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True, "fused_linear_cross_entropy": True}
+        cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True, "fused_linear_cross_entropy": False}
     )
     assert liger_flag_applied(cfg, "cross_entropy")
-    assert liger_dispatch.fused_loss_applied(cfg)
+    assert not liger_dispatch.fused_loss_applied(cfg)
     set_config_field_run_scoped(
-        cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": False, "fused_linear_cross_entropy": False}
+        cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": False, "fused_linear_cross_entropy": True}
     )
     assert not liger_flag_applied(cfg, "cross_entropy")
-    assert not liger_dispatch.fused_loss_applied(cfg)
+    assert liger_dispatch.fused_loss_applied(cfg)
 
     # Hidden divisible by 16 splits unaligned vocab; hidden % 16 != 0 keeps v_pad == vocab (matching warm-up).
     assert _resolve_padded_vocab(200058, 2304) == (True, 200048, 200064)

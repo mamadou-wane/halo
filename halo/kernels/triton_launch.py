@@ -191,17 +191,15 @@ class CachedTritonLauncher:
                     triton_key = next((k for k, v in kernel_cache.items() if v is compiled), None)
                     if triton_key is not None:
                         div16_ptrs, div16_ints, i32_ints, const_guards = guards
-                        old = self._cache.get(cache_key)
-                        if not const_guards or old is None or kernel_cache.get(old.cache_key) is not old.compiled:
-                            self._cache[cache_key] = _LaunchEntry(
-                                triton_key,
-                                compiled,
-                                compiled.run,
-                                compiled.function,
-                                compiled.packed_metadata,
-                                div16_ptrs,
-                                div16_ints,
-                                i32_ints,
-                                const_guards,
-                            )
+                        self._cache[cache_key] = _LaunchEntry(
+                            triton_key,
+                            compiled,
+                            compiled.run,
+                            compiled.function,
+                            compiled.packed_metadata,
+                            div16_ptrs,
+                            div16_ints,
+                            i32_ints,
+                            const_guards,
+                        )
         return compiled
