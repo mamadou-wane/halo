@@ -5,6 +5,8 @@
 
 model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
 use_liger_kernel: false
+chat_template: projects/shield_agent/templates/ministral3-fixed-date.jinja
+force_chat_template: true
 
 dataset:
   - data/shield_agent/offline_scored.jsonl
