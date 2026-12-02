@@ -1,0 +1,50 @@
+# Gear 2 Escape Hatch: 1xH200 Offline GRPO (DAPO) for ShieldAgent-Ministral-3-8B.
+# Launch:
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=1 \
+#     scripts/training/grpo/offline.py projects/shield_agent/configs/offline_grpo_ministral3_8b.yaml
+
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false
+
+dataset:
+  - data/shield_agent/offline_scored.jsonl
+test_size: 0.05
+
+loss_type: dapo
+initial_min_log_prob: -0.5
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+max_prompt_length: 2048
+max_completion_length: 2048
+
+output_dir: checkpoints/shieldagent-ministral3-8b-offline-grpo
+save_steps: 50
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 3
+save_only_model: true
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+num_eval_examples: 6
+
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

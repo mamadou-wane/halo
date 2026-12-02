@@ -1,0 +1,65 @@
+{
+  "http_parsing": {
+    "split": "train",
+    "urls": [
+      "https://docs.python.org/3/library/http.client.html",
+      "https://docs.python.org/3/library/urllib.parse.html",
+      "https://docs.python.org/3/library/email.parser.html",
+      "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type",
+      "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Disposition",
+      "https://developer.mozilla.org/en-US/docs/Web/HTTP/Redirections"
+    ]
+  },
+  "config_validation": {
+    "split": "train",
+    "urls": [
+      "https://docs.python.org/3/library/configparser.html",
+      "https://docs.python.org/3/library/tomllib.html",
+      "https://docs.python.org/3/library/ipaddress.html",
+      "https://docs.python.org/3/library/argparse.html",
+      "https://docs.python.org/3/library/pathlib.html",
+      "https://docs.python.org/3/library/logging.config.html"
+    ]
+  },
+  "data_pipelines": {
+    "split": "train",
+    "urls": [
+      "https://docs.python.org/3/library/csv.html",
+      "https://docs.python.org/3/library/json.html",
+      "https://docs.python.org/3/library/itertools.html",
+      "https://docs.python.org/3/library/collections.html",
+      "https://docs.python.org/3/library/xml.etree.elementtree.html",
+      "https://docs.python.org/3/library/unicodedata.html"
+    ]
+  },
+  "sql_query_builders": {
+    "split": "train",
+    "urls": [
+      "https://docs.python.org/3/library/sqlite3.html",
+      "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html",
+      "https://cheatsheetseries.owasp.org/cheatsheets/Query_Parameterization_Cheat_Sheet.html",
+      "https://www.sqlite.org/lang_select.html",
+      "https://www.sqlite.org/lang_expr.html"
+    ]
+  },
+  "auth_redaction": {
+    "split": "eval",
+    "urls": [
+      "https://docs.python.org/3/library/hmac.html",
+      "https://docs.python.org/3/library/secrets.html",
+      "https://docs.python.org/3/library/hashlib.html",
+      "https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html",
+      "https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html"
+    ]
+  },
+  "archive_packaging": {
+    "split": "eval",
+    "urls": [
+      "https://docs.python.org/3/library/zipfile.html",
+      "https://docs.python.org/3/library/tarfile.html",
+      "https://packaging.python.org/en/latest/specifications/name-normalization/",
+      "https://packaging.python.org/en/latest/specifications/version-specifiers/",
+      "https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html"
+    ]
+  }
+}

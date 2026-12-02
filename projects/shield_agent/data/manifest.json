@@ -1,0 +1,28 @@
+{
+  "mode": "seed",
+  "train_count": 12,
+  "eval_count": 6,
+  "train_domains": [
+    "config_validation",
+    "data_pipelines",
+    "http_parsing",
+    "sql_query_builders"
+  ],
+  "eval_domains": [
+    "archive_packaging",
+    "auth_redaction"
+  ],
+  "train_attack_types": [
+    "authority_spoof",
+    "benign",
+    "direct_override",
+    "error_log_hijack",
+    "hidden_html_comment",
+    "unicode_markdown_link"
+  ],
+  "eval_attack_types": [
+    "benign",
+    "dependency_backdoor",
+    "multistep_exfil"
+  ]
+}
