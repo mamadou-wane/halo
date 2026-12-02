@@ -1,5 +1,5 @@
 """Fused Triton kernels for Inkling 2 per-head norms, L2 clipping, log scaling, and gated output
-projection: single-pass kernels eliminating eager fp32 casts and intermediate buffers across
+projection: row-batched 2D-tiled kernels eliminating eager fp32 casts and tiny 1-warp launches across
 ``L2Clip``, ``ScaledL2Clip``, ``LogScaledL2Clip``, ``UnweightedRMSNorm``, and ``GatedOutputProjection``."""
 
 from __future__ import annotations
@@ -11,6 +11,26 @@ from torch.autograd.function import once_differentiable
 
 _L2_EPS = tl.constexpr(1e-6)
 _SCALE_GRAD_ROWS = 4096
+# One-element per-(device, dtype) placeholders so optional Triton pointer args keep fixed pointer dtypes.
+_placeholders: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def device_placeholder(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    tensor = _placeholders.get(key)
+    if tensor is None:
+        tensor = torch.zeros(1, device=device, dtype=dtype)
+        _placeholders[key] = tensor
+    return tensor
+
+
+def _clip_tile(bd: int) -> tuple[int, int]:
+    """Rows per CTA and warps: batch narrow heads (e.g. d_rel=16) to avoid tiny 1-warp launches."""
+    if bd <= 32:
+        return 16, 4
+    if bd <= 64:
+        return 8, 4
+    return 4, 4
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
@@ -29,39 +49,44 @@ def _head_l2_clip_fwd_kernel(
     log_n_floor,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
+    ROWS: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """Single-pass per-head (optional scale) -> L2 clip -> (optional log scale) -> cast."""
-    row = tl.program_id(0).to(tl.int64)
-    h = row % num_heads
+    """Row-batched single-pass per-head (optional scale) -> L2 clip -> (optional log scale) -> cast."""
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rs = row0 + tl.arange(0, ROWS)
     ds = tl.arange(0, BD)
-    mask = ds < head_dim
+    r_in = rs < n_rows
+    d_in = ds < head_dim
+    mask = r_in[:, None] & d_in[None, :]
+    offs = rs[:, None] * head_dim + ds[None, :]
 
-    x = tl.load(x_ptr + row * head_dim + ds, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
-        sc = tl.load(scale_ptr + h * head_dim + ds, mask=mask, other=0.0).to(tl.float32)
+        hs = rs % num_heads
+        sc = tl.load(scale_ptr + hs[:, None] * head_dim + ds[None, :], mask=mask, other=0.0).to(tl.float32)
         u = x * sc
     else:
         u = x
 
-    norm = tl.sqrt(tl.sum(u * u, axis=0))
+    norm = tl.sqrt(tl.sum(u * u, axis=1))
     clip = tl.minimum(1.0, threshold / (norm + _L2_EPS))
 
     if HAS_LOG_SCALE:
-        tok = row // num_heads
+        tok = rs // num_heads
         b = tok // seq_len
         t = tok % seq_len
-        pos = tl.load(pos_ptr + b * pos_stride_b + t).to(tl.float32)
+        pos = tl.load(pos_ptr + b * pos_stride_b + t, mask=r_in, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / log_n_floor, 1.0)
         tau = 1.0 + log_alpha * tl.log(ratio)
-        y = u * (clip * tau)
+        y = u * (clip * tau)[:, None]
     else:
-        y = u * clip
+        y = u * clip[:, None]
 
-    tl.store(out_ptr + row * head_dim + ds, y.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b", "store_gu"])
 def _head_l2_clip_bwd_kernel(
     x_ptr,
     scale_ptr,
@@ -77,47 +102,52 @@ def _head_l2_clip_bwd_kernel(
     threshold,
     log_alpha,
     log_n_floor,
+    store_gu,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
-    STORE_GU: tl.constexpr,
+    ROWS: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """Exact single-pass backward for (optional scale) -> L2 clip -> (optional log scale)."""
-    row = tl.program_id(0).to(tl.int64)
-    h = row % num_heads
+    """Exact row-batched single-pass backward for (optional scale) -> L2 clip -> (optional log scale)."""
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rs = row0 + tl.arange(0, ROWS)
     ds = tl.arange(0, BD)
-    mask = ds < head_dim
+    r_in = rs < n_rows
+    d_in = ds < head_dim
+    mask = r_in[:, None] & d_in[None, :]
+    offs = rs[:, None] * head_dim + ds[None, :]
 
-    x = tl.load(x_ptr + row * head_dim + ds, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + row * head_dim + ds, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
-        sc = tl.load(scale_ptr + h * head_dim + ds, mask=mask, other=0.0).to(tl.float32)
+        hs = rs % num_heads
+        sc = tl.load(scale_ptr + hs[:, None] * head_dim + ds[None, :], mask=mask, other=0.0).to(tl.float32)
         u = x * sc
     else:
         u = x
 
     if HAS_LOG_SCALE:
-        tok = row // num_heads
+        tok = rs // num_heads
         b = tok // seq_len
         t = tok % seq_len
-        pos = tl.load(pos_ptr + b * pos_stride_b + t).to(tl.float32)
+        pos = tl.load(pos_ptr + b * pos_stride_b + t, mask=r_in, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / log_n_floor, 1.0)
-        dy = dy * (1.0 + log_alpha * tl.log(ratio))
+        dy = dy * (1.0 + log_alpha * tl.log(ratio))[:, None]
 
-    norm = tl.sqrt(tl.sum(u * u, axis=0))
+    norm = tl.sqrt(tl.sum(u * u, axis=1))
     clipped = (norm + _L2_EPS) > threshold
     clip = threshold / (norm + _L2_EPS)
-    dot = tl.sum(dy * u, axis=0)
+    dot = tl.sum(dy * u, axis=1)
     proj = (clip * clip / (threshold * tl.maximum(norm, 1e-12))) * dot
-    gu = tl.where(clipped, clip * dy - proj * u, dy)
+    gu = tl.where(clipped[:, None], clip[:, None] * dy - proj[:, None] * u, dy)
 
-    if STORE_GU:
-        tl.store(gu_ptr + row * head_dim + ds, gu, mask=mask)
+    if store_gu != 0:
+        tl.store(gu_ptr + offs, gu, mask=mask)
     if HAS_SCALE:  # noqa: SIM108
         dx = gu * sc
     else:
         dx = gu
-    tl.store(dx_ptr + row * head_dim + ds, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 class _FusedHeadL2Clip(torch.autograd.Function):
@@ -133,8 +163,8 @@ class _FusedHeadL2Clip(torch.autograd.Function):
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_c = x.contiguous()
-        sc_c = scale.float().contiguous() if scale is not None else None
-        pos_c = position_ids.contiguous() if position_ids is not None else None
+        sc_c = scale.contiguous() if scale is not None else None
+        pos_c = position_ids.to(torch.int64).contiguous() if position_ids is not None else None
 
         head_dim = orig_shape[-1]
         if sc_c is None and pos_c is None:
@@ -148,8 +178,8 @@ class _FusedHeadL2Clip(torch.autograd.Function):
 
         if n_rows > 0:
             bd = triton.next_power_of_2(head_dim)
-            warps = 4 if bd >= 128 else (2 if bd >= 64 else 1)
-            _head_l2_clip_fwd_kernel[(n_rows,)](
+            rows, warps = _clip_tile(bd)
+            _head_l2_clip_fwd_kernel[(triton.cdiv(n_rows, rows),)](
                 x_c,
                 sc_c if sc_c is not None else x_c,
                 pos_c if pos_c is not None else x_c,
@@ -164,6 +194,7 @@ class _FusedHeadL2Clip(torch.autograd.Function):
                 log_n_floor,
                 HAS_SCALE=sc_c is not None,
                 HAS_LOG_SCALE=pos_c is not None,
+                ROWS=rows,
                 BD=bd,
                 num_warps=warps,
             )
@@ -204,16 +235,17 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         dy = grad_out.contiguous()
         need_dsc = sc_c is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(x_c)
+        # Keep gu_ptr fixed at fp32* so trained and frozen scale share one compiled binary.
         gu = (
             torch.empty((batch * seq_len, num_heads, head_dim), device=x_c.device, dtype=torch.float32)
             if need_dsc
-            else dx
+            else device_placeholder(x_c.device, torch.float32)
         )
 
         if n_rows > 0:
             bd = triton.next_power_of_2(head_dim)
-            warps = 4 if bd >= 128 else (2 if bd >= 64 else 1)
-            _head_l2_clip_bwd_kernel[(n_rows,)](
+            rows, warps = _clip_tile(bd)
+            _head_l2_clip_bwd_kernel[(triton.cdiv(n_rows, rows),)](
                 x_c,
                 sc_c if sc_c is not None else x_c,
                 pos_c if pos_c is not None else x_c,
@@ -228,9 +260,10 @@ class _FusedHeadL2Clip(torch.autograd.Function):
                 threshold,
                 log_alpha,
                 log_n_floor,
+                1 if need_dsc else 0,
                 HAS_SCALE=sc_c is not None,
                 HAS_LOG_SCALE=pos_c is not None,
-                STORE_GU=need_dsc,
+                ROWS=rows,
                 BD=bd,
                 num_warps=warps,
             )
@@ -261,26 +294,32 @@ def fused_head_l2_clip(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _unweighted_rmsnorm_fwd_kernel(x_ptr, out_ptr, r_ptr, n_rows, width, eps, BD: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
+def _unweighted_rmsnorm_fwd_kernel(x_ptr, out_ptr, r_ptr, n_rows, width, eps, ROWS: tl.constexpr, BD: tl.constexpr):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rs = row0 + tl.arange(0, ROWS)
     ds = tl.arange(0, BD)
-    mask = ds < width
-    x = tl.load(x_ptr + row * width + ds, mask=mask, other=0.0).to(tl.float32)
-    r = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
-    tl.store(r_ptr + row, r)
-    tl.store(out_ptr + row * width + ds, (x * r).to(out_ptr.dtype.element_ty), mask=mask)
+    r_in = rs < n_rows
+    mask = r_in[:, None] & (ds < width)[None, :]
+    offs = rs[:, None] * width + ds[None, :]
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=1) / width + eps)
+    tl.store(r_ptr + rs, r, mask=r_in)
+    tl.store(out_ptr + offs, (x * r[:, None]).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _unweighted_rmsnorm_bwd_kernel(x_ptr, r_ptr, dy_ptr, dx_ptr, n_rows, width, BD: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
+def _unweighted_rmsnorm_bwd_kernel(x_ptr, r_ptr, dy_ptr, dx_ptr, n_rows, width, ROWS: tl.constexpr, BD: tl.constexpr):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    rs = row0 + tl.arange(0, ROWS)
     ds = tl.arange(0, BD)
-    mask = ds < width
-    x = tl.load(x_ptr + row * width + ds, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + row * width + ds, mask=mask, other=0.0).to(tl.float32)
-    r = tl.load(r_ptr + row)
-    coeff = r * r * r * tl.sum(dy * x, axis=0) / width
-    tl.store(dx_ptr + row * width + ds, (dy * r - x * coeff).to(dx_ptr.dtype.element_ty), mask=mask)
+    r_in = rs < n_rows
+    mask = r_in[:, None] & (ds < width)[None, :]
+    offs = rs[:, None] * width + ds[None, :]
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    r = tl.load(r_ptr + rs, mask=r_in, other=0.0)
+    coeff = r * r * r * tl.sum(dy * x, axis=1) / width
+    tl.store(dx_ptr + offs, (dy * r[:, None] - x * coeff[:, None]).to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 class _FusedUnweightedRMSNorm(torch.autograd.Function):
@@ -294,8 +333,9 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         r = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
-            _unweighted_rmsnorm_fwd_kernel[(n_rows,)](
-                x2d, out, r, n_rows, width, eps, BD=bd, num_warps=4 if bd >= 64 else 2
+            rows, warps = _clip_tile(bd)
+            _unweighted_rmsnorm_fwd_kernel[(triton.cdiv(n_rows, rows),)](
+                x2d, out, r, n_rows, width, eps, ROWS=rows, BD=bd, num_warps=warps
             )
         ctx.save_for_backward(x2d, r)
         ctx.shape = shape
@@ -310,8 +350,9 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         dx = torch.empty_like(x2d)
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
-            _unweighted_rmsnorm_bwd_kernel[(n_rows,)](
-                x2d, r, dy, dx, n_rows, width, BD=bd, num_warps=4 if bd >= 64 else 2
+            rows, warps = _clip_tile(bd)
+            _unweighted_rmsnorm_bwd_kernel[(triton.cdiv(n_rows, rows),)](
+                x2d, r, dy, dx, n_rows, width, ROWS=rows, BD=bd, num_warps=warps
             )
         return dx.view(ctx.shape), None
 
@@ -389,3 +430,38 @@ class _FusedSigmoidMul(torch.autograd.Function):
 def fused_sigmoid_mul(x: torch.Tensor, gate_logit: torch.Tensor) -> torch.Tensor:
     """Fused ``(x.float() * sigmoid(gate_logit.float())).to(x.dtype)``."""
     return _FusedSigmoidMul.apply(x, gate_logit)
+
+
+def warm_head_l2_clip_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    scale_dtype: torch.dtype | None,
+    head_dim: int,
+    has_log: bool,
+) -> None:
+    """Compile the L2-clip kernels at ``head_dim`` (no-op above 256), forward and backward."""
+    if head_dim > 256:
+        return
+    x = torch.zeros(1, 4, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
+    sc = torch.ones(2, head_dim, device=device, dtype=scale_dtype, requires_grad=True) if scale_dtype else None
+    pos = torch.arange(4, device=device, dtype=torch.int64).unsqueeze(0) if has_log else None
+    out = fused_head_l2_clip(x, 1.0, scale=sc, position_ids=pos, log_alpha=0.1, log_n_floor=1.0)
+    inputs = (x, sc) if sc is not None else (x,)
+    torch.autograd.grad(out, inputs, torch.ones_like(out))
+
+
+def warm_unweighted_rmsnorm_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the unweighted RMSNorm kernels at ``width`` (no-op above 256), forward and backward."""
+    if width > 256:
+        return
+    x = torch.zeros(1, 4, 2, width, device=device, dtype=dtype, requires_grad=True)
+    out = fused_unweighted_rmsnorm(x, 1e-6)
+    torch.autograd.grad(out, (x,), torch.ones_like(out))
+
+
+def warm_sigmoid_mul_kernels(device: torch.device, dtype: torch.dtype, gate_dtype: torch.dtype, width: int) -> None:
+    """Compile the sigmoid-mul output-gate kernels at ``width``, forward and backward."""
+    x = torch.zeros(1, 8, width, device=device, dtype=dtype, requires_grad=True)
+    g = torch.zeros(1, 8, width, device=device, dtype=gate_dtype, requires_grad=True)
+    out = fused_sigmoid_mul(x, g)
+    torch.autograd.grad(out, (x, g), torch.ones_like(out))

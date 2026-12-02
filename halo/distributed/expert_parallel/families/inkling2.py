@@ -39,15 +39,11 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` runs through the packed fused GLU kernel when both softcaps are
-        present, falling back to the module's own eager forward otherwise."""
+        """Attribute reads: a missing softcap raises at construction instead of falling back silently."""
         self.act_fn = experts.act_fn
-        gate_cap = getattr(getattr(experts.act_fn, "gate_softcap", None), "softcap", None)
-        up_cap = getattr(getattr(experts.act_fn, "up_softcap", None), "softcap", None)
-        if gate_cap is not None and up_cap is not None:
-            self._fused_glu_mul = GluCombine.softcapped_swiglu(gate_cap, up_cap)
-        else:
-            self._fused_glu_mul = experts.act_fn.forward
+        gate_cap = float(self.act_fn.gate_softcap.softcap)
+        up_cap = float(self.act_fn.up_softcap.softcap)
+        self._fused_glu_mul = GluCombine.softcapped_swiglu(gate_cap, up_cap)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

@@ -19,6 +19,7 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_swiglu_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -225,6 +226,32 @@ def test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants():
     torch.testing.assert_close(difference, torch.nn.functional.silu(gate.clamp(max=LIMIT)), rtol=0, atol=2e-4)
 
 
+def test_softcapped_swiglu_matches_eager(dtype, tol):
+    """Inkling 2's softcapped SwiGLU matches the fp32 eager reference forward and backward, packed and split, and
+    honours varying runtime softcaps in one process."""
+    for gate_cap, up_cap in ((4.0, 25.0), (1.5, 3.0), (0.5, 2.0)):
+        combine = GluCombine.softcapped_swiglu(gate_cap, up_cap)
+        for n in (1, 17, 333, 4096):
+            generator = torch.Generator(device="cuda").manual_seed(n + int(gate_cap * 10))
+            base = torch.randn(n, 2 * 1152, generator=generator, device="cuda", dtype=dtype) * 4
+            grad = torch.randn(n, 1152, generator=generator, device="cuda", dtype=dtype)
+            ref = base.double().requires_grad_(True)
+            ref_out = softcapped_swiglu_eager(*ref.chunk(2, dim=-1), gate_cap, up_cap)
+            ref_out.backward(grad.double())
+
+            packed_in = base.clone().requires_grad_(True)
+            packed_out = combine.packed(packed_in)
+            packed_out.backward(grad)
+            assert max_abs_rel_err(packed_out, ref_out) < tol
+            assert max_abs_rel_err(packed_in.grad, ref.grad) < tol
+
+            gate, up = (half.contiguous().requires_grad_(True) for half in base.chunk(2, dim=-1))
+            split_out = combine(gate, up)
+            split_out.backward(grad)
+            assert torch.equal(packed_out, split_out)
+            assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+
+
 def test_the_switch_runs_every_combine_eagerly_on_cuda():
     """``HALO_FUSED_GLU=0`` is the documented escape: no combine may reach a Triton kernel, and each returns its eager
     reference."""
@@ -236,6 +263,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_swiglu(4.0, 25.0): softcapped_swiglu_eager(gate, up, 4.0, 25.0),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +271,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_swiglu",
     }
 
     def no_kernel(*_args):
@@ -337,6 +366,12 @@ def run(ctx) -> dict:
             checks,
             f"clamped_glu_subgradient_at_the_bound[{variant.name}]",
             lambda: test_clamped_glu_subgradient_at_the_bound(variant),
+        )
+    for dtype, tol in CLAMPED_DTYPE_TOLS:
+        record_check(
+            checks,
+            f"softcapped_swiglu_matches_eager[{dtype}]",
+            lambda dtype=dtype, tol=tol: test_softcapped_swiglu_matches_eager(dtype, tol),
         )
     record_check(
         checks,
