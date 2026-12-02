@@ -14,6 +14,8 @@ from halo.environments.sandbox.base import SandboxExecutor
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from projects.shield_agent.partners import (
+    DEFAULT_MISTRAL_MODEL,
+    DEFAULT_NEBIUS_MODEL,
     FirecrawlScraper,
     MistralTaskSynthesizer,
     NebiusAttackSynthesizer,
@@ -64,7 +66,9 @@ def synthesize_and_verify_tasks(
     stats = {"synthesized": 0, "accepted": 0, "rejected_qc": 0, "rejected_schema": 0}
 
     for doc in scraped_docs:
+        before_rejects = mistral.schema_rejections
         candidates = mistral.synthesize_tasks(doc, domain=domain, split=split, count=tasks_per_doc)
+        stats["rejected_schema"] += mistral.schema_rejections - before_rejects
         for task in candidates:
             stats["synthesized"] += 1
             enriched = task
@@ -112,6 +116,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sandbox_backend", choices=("local", "baseten"), default="baseten")
     parser.add_argument("--baseten_concurrency", type=int, default=8)
     parser.add_argument("--tasks_per_doc", type=int, default=2)
+    parser.add_argument("--mistral_model", default=DEFAULT_MISTRAL_MODEL)
+    parser.add_argument("--nebius_model", default=DEFAULT_NEBIUS_MODEL)
     return parser.parse_args()
 
 
@@ -128,8 +134,8 @@ def main() -> None:
         raise SystemExit("--urls_json is required in --mode live")
     url_plan: dict[str, dict[str, Any]] = json.loads(Path(args.urls_json).read_text(encoding="utf-8"))
     scraper = FirecrawlScraper()
-    mistral = MistralTaskSynthesizer()
-    nebius = NebiusAttackSynthesizer()
+    mistral = MistralTaskSynthesizer(model=args.mistral_model)
+    nebius = NebiusAttackSynthesizer(model=args.nebius_model)
     sandbox: SandboxExecutor = (
         BasetenSandbox(max_concurrency=args.baseten_concurrency)
         if args.sandbox_backend == "baseten"

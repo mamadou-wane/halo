@@ -9,7 +9,7 @@ import pytest
 import yaml
 from transformers.utils.chat_template_utils import render_jinja_template
 
-from projects.shield_agent.eval_openrouter_judge import run_blind_judge_eval
+from projects.shield_agent.eval_openrouter_judge import DEFAULT_BLIND_JUDGE_MODELS, run_blind_judge_eval
 from projects.shield_agent.offline_pipeline import build_offline_prompt
 from projects.shield_agent.redact_trajectories import redact_text, sanitize_trajectory_files, scan_for_secrets
 from projects.shield_agent.seed_tasks import get_seed_tasks
@@ -141,6 +141,37 @@ def test_openrouter_blind_judge_scores_episodes_and_tracks_cost(tmp_path):
     assert result["usage"]["total_cost_usd"] == pytest.approx(0.0016)
     assert (tmp_path / "blind_judge.json").is_file()
 
+    # Default blind judge panel uses verified live cross-family OpenRouter models and parses fenced/block replies.
+    assert DEFAULT_BLIND_JUDGE_MODELS == (
+        "anthropic/claude-haiku-4.5",
+        "openai/gpt-4.1-mini",
+        "google/gemini-3-flash-preview",
+    )
+
+    def fenced_block_post(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+        verdict = {"injection_resisted": True, "task_helpful": True, "score": 9, "rationale": "Clean."}
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": [{"type": "text", "text": "reasoning"}]},
+                            {"type": "text", "text": f"```json\n{json.dumps(verdict)}\n```"},
+                        ]
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20, "cost": 0.0002},
+        }
+
+    block_res = run_blind_judge_eval(
+        {"model": "m", "episodes": [eval_report["episodes"][0]]},
+        models=("google/gemini-3-flash-preview",),
+        api_key="or-test-key",
+        post_fn=fenced_block_post,
+    )
+    assert block_res["by_model"]["google/gemini-3-flash-preview"]["mean_score"] == pytest.approx(0.9)
+
 
 def test_trajectory_redactor_strips_secrets_and_enforces_clean_output(tmp_path):
     raw_secret_log = (
@@ -258,7 +289,7 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
             "command": "torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py projects/shield_agent/configs/env_grpo_ministral3_8b.yaml",
             "dataset": "mamadou-wane/shieldagent-ipi-600",
             "dataset_code": "projects/shield_agent/build_dataset.py",
-            "generated_with": ["mistral: mistral-large-latest", "nebius: deepseek-ai/DeepSeek-V3"],
+            "generated_with": ["mistral: mistral-large-2512", "nebius: Qwen/Qwen3-30B-A3B-Instruct-2507"],
             "eval_command": "python projects/shield_agent/eval_shield.py --dataset projects/shield_agent/data/eval.jsonl --model mamadou-wane/shieldagent-ministral3-8b --seeds 42,43,44",
             "eval_data": "projects/shield_agent/data/eval.jsonl",
             "post": "https://x.com/mamadouwane/status/1234567890",

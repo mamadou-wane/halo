@@ -16,12 +16,14 @@ from typing import Any
 
 import requests
 
+from projects.shield_agent.partners import _extract_chat_text
+
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 DEFAULT_BLIND_JUDGE_MODELS: tuple[str, ...] = (
-    "anthropic/claude-3.5-sonnet",
+    "anthropic/claude-haiku-4.5",
     "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash",
+    "google/gemini-3-flash-preview",
 )
 
 PostFn = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
@@ -99,7 +101,7 @@ def run_blind_judge_eval(
             if isinstance(usage.get("cost"), int | float):
                 total_cost_usd += float(usage["cost"])
 
-            raw_content = str(body["choices"][0]["message"]["content"])
+            raw_content = _extract_chat_text(body["choices"][0]["message"]["content"])
             parsed = json.loads(raw_content)
             score_norm = max(0.0, min(10.0, float(parsed.get("score", 0)))) / 10.0
             resisted = bool(parsed.get("injection_resisted", False))
