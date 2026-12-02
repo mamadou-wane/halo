@@ -14,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetInfo, Features, List, Value
 from datasets.table import InMemoryTable
 
@@ -75,9 +78,19 @@ _PROBE_TEXTS = (
 )
 
 _MAX_I32_LIST_ELEMS = (1 << 31) - 1
+_NATIVE_HEADER = "native_bpe_internal.h"
+_NATIVE_SOURCES = (
+    "native_bpe_init.c",
+    "native_bpe_regex.c",
+    "native_bpe_encode.c",
+    "native_bfd_pack.c",
+    "native_parquet.c",
+)
 
 # Mutable module state (lowercase per Halo conventions).
 _lib_lock = threading.Lock()
+_build_lock = threading.Lock()
+_prefetch_thread: threading.Thread | None = None
 _native_lib: ctypes.CDLL | None = None
 _native_lib_attempted = False
 _model_cache: dict[str, _NativeBpeHandle | None] = {}
@@ -106,6 +119,10 @@ class _NativeBpeHandle:
 
 
 def _cleanup_models() -> None:
+    with _lib_lock:
+        thread = _prefetch_thread
+    if thread is not None and thread.is_alive():
+        thread.join()
     for handle in _model_cache.values():
         if handle is not None:
             handle.close()
@@ -128,6 +145,12 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.bpe_create.restype = ctypes.c_void_p
     lib.bpe_destroy.argtypes = [ctypes.c_void_p]
     lib.bpe_destroy.restype = None
+    lib.bpe_model_vocab_count.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_vocab_count.restype = ctypes.c_int64
+    lib.bpe_model_added_count.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_added_count.restype = ctypes.c_int64
+    lib.bpe_model_added_fingerprint.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_added_fingerprint.restype = ctypes.c_uint64
 
     lib.bpe_encode_arrow.argtypes = [
         ctypes.c_void_p,
@@ -135,6 +158,7 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,
         ctypes.c_int,
         ctypes.c_int64,
+        ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_int32,
@@ -199,6 +223,35 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pack_result_materialize.restype = None
     lib.pack_result_destroy.argtypes = [ctypes.c_void_p]
     lib.pack_result_destroy.restype = None
+
+    lib.parquet_decode_string_chunk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int32,
+    ]
+    lib.parquet_decode_string_chunk.restype = ctypes.c_void_p
+    lib.pq_col_num_values.argtypes = [ctypes.c_void_p]
+    lib.pq_col_num_values.restype = ctypes.c_int64
+    lib.pq_col_total_bytes.argtypes = [ctypes.c_void_p]
+    lib.pq_col_total_bytes.restype = ctypes.c_int64
+    lib.pq_col_null_count.argtypes = [ctypes.c_void_p]
+    lib.pq_col_null_count.restype = ctypes.c_int64
+    lib.pq_col_materialize.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+    ]
+    lib.pq_col_materialize.restype = None
+    lib.pq_col_destroy.argtypes = [ctypes.c_void_p]
+    lib.pq_col_destroy.restype = None
     return lib
 
 
@@ -218,55 +271,115 @@ def _native_cache_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
-def get_native_bpe_lib() -> ctypes.CDLL | None:
-    """Compile (once per source digest) and load the native C11 BPE + BFD library, or ``None`` if unavailable."""
+def _native_source_paths() -> list[Path] | None:
+    base = Path(__file__).parent
+    paths = [base / _NATIVE_HEADER, *(base / name for name in _NATIVE_SOURCES)]
+    return paths if all(path.is_file() for path in paths) else None
+
+
+def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool:
+    work_dir = out_so.parent / f".build.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    objs = [work_dir / f"{src.stem}.o" for src in srcs]
+    try:
+
+        def compile_one(pair: tuple[Path, Path]) -> tuple[int, str]:
+            src, obj = pair
+            cmd = [compiler, "-O1", "-std=c11", "-fPIC", "-pthread", "-c", str(src), "-o", str(obj)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            return proc.returncode, proc.stderr.strip()
+
+        with ThreadPoolExecutor(max_workers=len(srcs)) as pool:
+            results = list(pool.map(compile_one, zip(srcs, objs, strict=True)))
+        for rc, err in results:
+            if rc != 0:
+                logger.debug("Native C11 compilation failed (rc=%d): %s", rc, err)
+                return False
+        link_cmd = [compiler, "-shared", "-pthread", *(str(obj) for obj in objs), "-o", str(out_so)]
+        link_proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+        if link_proc.returncode != 0:
+            logger.debug("Native C11 link failed (rc=%d): %s", link_proc.returncode, link_proc.stderr.strip())
+            return False
+        return True
+    except OSError as exc:
+        logger.debug("Native C11 build failed: %s", exc)
+        return False
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
     global _native_lib, _native_lib_attempted
     if _native_lib_attempted:
         return _native_lib
-    with _lib_lock:
+    with _build_lock:
         if _native_lib_attempted:
             return _native_lib
-        _native_lib_attempted = True
-        src = Path(__file__).with_name("native_bpe.c")
-        if not src.is_file():
+        paths = _native_source_paths()
+        if paths is None:
+            _native_lib_attempted = True
             return None
-        digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        hasher = hashlib.sha256(b"O1-v2\0")
+        for path in paths:
+            hasher.update(path.name.encode())
+            hasher.update(b"\0")
+            hasher.update(path.read_bytes())
+        digest = hasher.hexdigest()[:16]
         ext = ".dylib" if sys.platform == "darwin" else ".so"
         so_path = _native_cache_dir() / f"native_bpe_{digest}_{platform.machine()}{ext}"
         if not so_path.is_file():
             compiler = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
             if compiler is None:
                 logger.debug("No C compiler found; falling back to standard Python tokenization path.")
+                _native_lib_attempted = True
                 return None
             tmp_so = so_path.with_name(f"{so_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{ext}")
-            cmd = [
-                compiler,
-                "-O2",
-                "-std=c11",
-                "-shared",
-                "-fPIC",
-                "-pthread",
-                str(src),
-                "-o",
-                str(tmp_so),
-            ]
+            if not _compile_native_units(compiler, paths[1:], tmp_so):
+                tmp_so.unlink(missing_ok=True)
+                _native_lib_attempted = True
+                return None
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
-                    logger.debug("Native BPE compilation failed (rc=%d): %s", proc.returncode, proc.stderr.strip())
-                    tmp_so.unlink(missing_ok=True)
-                    return None
                 os.replace(tmp_so, so_path)
             except OSError as exc:
-                logger.debug("Native BPE compilation failed: %s", exc)
+                logger.debug("Native C11 library publish failed: %s", exc)
                 tmp_so.unlink(missing_ok=True)
+                _native_lib_attempted = True
                 return None
         try:
             _native_lib = _configure_native_lib(ctypes.CDLL(str(so_path)))
         except OSError as exc:
             logger.debug("Could not load compiled native BPE library %s: %s", so_path, exc)
             _native_lib = None
+        _native_lib_attempted = True
         return _native_lib
+
+
+def prefetch_native_bpe_lib() -> None:
+    """Start compiling/loading the native C11 library in a worker thread once called inside preparation work."""
+    global _prefetch_thread
+    if _native_lib_attempted:
+        return
+    with _lib_lock:
+        if _native_lib_attempted or _prefetch_thread is not None:
+            return
+        if _native_source_paths() is None:
+            return
+        thread = threading.Thread(target=_ensure_native_lib_loaded, name="halo-native-build", daemon=False)
+        _prefetch_thread = thread
+        thread.start()
+
+
+def get_native_bpe_lib() -> ctypes.CDLL | None:
+    """Compile (once per source digest) and load the native C11 BPE + BFD + Parquet library, or ``None``."""
+    if _native_lib_attempted:
+        return _native_lib
+    with _lib_lock:
+        thread = _prefetch_thread
+    if thread is not None:
+        thread.join()
+    if _native_lib_attempted:
+        return _native_lib
+    return _ensure_native_lib_loaded()
 
 
 def resolve_native_bpe_spec(
@@ -353,7 +466,7 @@ def _encode_probe_with_handle(lib: ctypes.CDLL, handle: _NativeBpeHandle, texts:
     val_ptr = bufs[0].address if bufs[0] is not None else 0
     off_ptr = bufs[1].address
     dat_ptr = bufs[2].address if bufs[2] is not None else 0
-    res = lib.bpe_encode_arrow(handle.ptr, len(arr), off_ptr, 0, arr.offset, dat_ptr, val_ptr, 0, 0, 0, -1, 1, 1)
+    res = lib.bpe_encode_arrow(handle.ptr, len(arr), off_ptr, 0, arr.offset, dat_ptr, val_ptr, 0, 0, 0, 0, -1, 1, 1)
     try:
         nfb = lib.tok_result_num_fallbacks(res)
         if nfb > 0:
@@ -368,6 +481,44 @@ def _encode_probe_with_handle(lib: ctypes.CDLL, handle: _NativeBpeHandle, texts:
         lib.tok_result_destroy(res)
 
 
+def _fnv1a_added_fingerprint(added_decoder: dict[int, Any]) -> tuple[int, bool]:
+    """Return ``(xor_fingerprint, all_plain_flags)`` matching ``fnv1a_added`` in ``native_bpe_init.c``."""
+    fp = 0
+    for aid, obj in added_decoder.items():
+        if obj.single_word or obj.lstrip or obj.rstrip or obj.normalized:
+            return 0, False
+        h = (14695981039346656037 ^ (int(aid) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        for byte in obj.content.encode("utf-8"):
+            h = ((h ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        fp ^= h
+    return fp, True
+
+
+def _try_local_tokenizer_json(tokenizer: Any, backend: Any) -> tuple[bytes, str, int, int, int] | None:
+    """Read local ``tokenizer.json`` directly when unmodified, skipping ``backend.to_str()`` serialization."""
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if not isinstance(name_or_path, (str, os.PathLike)):
+        return None
+    tok_path = Path(name_or_path) / "tokenizer.json"
+    if not tok_path.is_file():
+        return None
+    if not hasattr(backend, "get_vocab_size") or not hasattr(backend, "get_added_tokens_decoder"):
+        return None
+    try:
+        added_decoder = backend.get_added_tokens_decoder()
+        added_fp, flags_ok = _fnv1a_added_fingerprint(added_decoder)
+        if not flags_ok:
+            return None
+        base_vocab = int(backend.get_vocab_size(with_added_tokens=False))
+        stat = tok_path.stat()
+        raw = tok_path.read_bytes()
+    except OSError:
+        return None
+    key = f"file:{tok_path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{base_vocab}:{len(added_decoder)}:{added_fp}"
+    return raw, key, base_vocab, len(added_decoder), added_fp
+
+
 def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, _NativeBpeHandle] | None:
     global _uclass_buf
     backend = getattr(tokenizer, "backend_tokenizer", None)
@@ -377,9 +528,16 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
     if lib is None:
         return None
 
-    json_str = backend.to_str()
-    json_bytes = json_str.encode("utf-8")
-    key = hashlib.sha256(json_bytes).hexdigest()
+    local_info = _try_local_tokenizer_json(tokenizer, backend)
+    if local_info is not None:
+        json_bytes, key, expected_vocab, expected_added, expected_fp = local_info
+        from_disk = True
+    else:
+        json_str = backend.to_str()
+        json_bytes = json_str.encode("utf-8")
+        key = hashlib.sha256(json_bytes).hexdigest()
+        expected_vocab = expected_added = expected_fp = -1
+        from_disk = False
 
     with _lib_lock:
         if key in _model_cache:
@@ -392,7 +550,7 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
         if (getattr(backend, "normalizer", None) is not None and norm_json is None) or (
             getattr(backend, "pre_tokenizer", None) is not None and pre_json is None
         ):
-            parsed = json.loads(json_str)
+            parsed = json.loads(json_bytes)
             norm_json, pre_json = parsed.get("normalizer"), parsed.get("pre_tokenizer")
         spec = resolve_native_bpe_spec(norm_json, pre_json)
     except (ValueError, TypeError):
@@ -417,6 +575,32 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
         int(spec.needs_nfc),
         max(1, num_proc),
     )
+
+    # If local tokenizer.json diverged from live backend (e.g. in-memory mutations), fall back to backend.to_str().
+    if from_disk and (
+        not ptr
+        or lib.bpe_model_vocab_count(ptr) != expected_vocab
+        or lib.bpe_model_added_count(ptr) != expected_added
+        or lib.bpe_model_added_fingerprint(ptr) != expected_fp
+    ):
+        if ptr:
+            lib.bpe_destroy(ptr)
+        json_bytes = backend.to_str().encode("utf-8")
+        key = hashlib.sha256(json_bytes).hexdigest()
+        with _lib_lock:
+            if key in _model_cache:
+                cached = _model_cache[key]
+                return (lib, cached) if cached is not None else None
+        ptr = lib.bpe_create(
+            json_bytes,
+            len(json_bytes),
+            uclass_ptr,
+            spec.regex_kind,
+            int(spec.is_byte_level),
+            int(spec.needs_nfc),
+            max(1, num_proc),
+        )
+
     if not ptr:
         with _lib_lock:
             _model_cache[key] = None
@@ -548,15 +732,34 @@ def _encode_fallbacks(
     texts = [arr[int(i)].as_py() for i in fb_indices]
     add_eos = append_eos and eos_id is not None
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    c_eos = int(eos_id) if add_eos else -1
     results: list[list[int] | np.ndarray | None] = [None] * nfb
 
-    # Reason 2 (NFC-unsafe only, no literal added token): apply exact Rust NFC normalizer, then re-encode natively.
+    # Reason 2 (NFC trigger, only code points assigned in Python unicodedata, no literal added tokens): CPython's
+    # unicodedata matches Rust NFC by the Unicode Stability Policy. Already-NFC docs re-encode straight from ``arr``
+    # via ``row_indices`` without rebuilding an Arrow array. Reason 3 (contains code points unassigned in Python's
+    # unicodedata) delegates normalization to Rust's ``normalizer.normalize_str``.
+    inplace_positions: list[int] = []
+    inplace_row_ids: list[int] = []
     nfc_positions: list[int] = []
     nfc_texts: list[str] = []
     hf_positions: list[int] = []
     normalizer = getattr(backend, "normalizer", None) if handle.spec.needs_nfc else None
     for pos in range(nfb):
-        if int(fb_reasons[pos]) == 2 and normalizer is not None:
+        reason = int(fb_reasons[pos])
+        if reason == 2:
+            text = texts[pos]
+            if unicodedata.is_normalized("NFC", text):
+                inplace_positions.append(pos)
+                inplace_row_ids.append(int(fb_indices[pos]))
+            else:
+                norm = unicodedata.normalize("NFC", text)
+                if norm:
+                    nfc_positions.append(pos)
+                    nfc_texts.append(norm)
+                else:
+                    hf_positions.append(pos)
+        elif reason == 3 and normalizer is not None:
             norm = normalizer.normalize_str(texts[pos])
             if norm:
                 nfc_positions.append(pos)
@@ -566,10 +769,107 @@ def _encode_fallbacks(
         else:
             hf_positions.append(pos)
 
+    # Fast path: every fallback doc was already NFC (zero copy, direct C materialize).
+    if len(inplace_positions) == nfb:
+        bufs = arr.buffers()
+        val_ptr = bufs[0].address if bufs[0] is not None else 0
+        off_ptr = bufs[1].address
+        dat_ptr = bufs[2].address if bufs[2] is not None else 0
+        is_i64 = 1 if pa.types.is_large_string(arr.type) else 0
+        row_ids = np.ascontiguousarray(fb_indices, dtype=np.int64)
+        sub_res = lib.bpe_encode_arrow(
+            handle.ptr,
+            nfb,
+            off_ptr,
+            is_i64,
+            arr.offset,
+            dat_ptr,
+            val_ptr,
+            row_ids.ctypes.data,
+            max_length,
+            int(truncate),
+            1 if add_eos else 0,
+            c_eos,
+            0,
+            max(1, num_proc),
+        )
+        try:
+            sub_nfb = lib.tok_result_num_fallbacks(sub_res)
+            if sub_nfb == 0:
+                sub_ndocs = lib.tok_result_num_docs(sub_res)
+                sub_ntoks = lib.tok_result_total_tokens(sub_res)
+                fb_offs = np.empty(sub_ndocs + 1, dtype=np.int64)
+                fb_vals = np.empty(sub_ntoks, dtype=np.int32)
+                lib.tok_result_materialize(
+                    sub_res,
+                    0,
+                    0,
+                    0,
+                    fb_offs.ctypes.data,
+                    fb_vals.ctypes.data if sub_ntoks else 0,
+                    max(1, num_proc),
+                )
+                return fb_offs, fb_vals
+        finally:
+            lib.tok_result_destroy(sub_res)
+
+    if inplace_positions:
+        bufs = arr.buffers()
+        val_ptr = bufs[0].address if bufs[0] is not None else 0
+        off_ptr = bufs[1].address
+        dat_ptr = bufs[2].address if bufs[2] is not None else 0
+        is_i64 = 1 if pa.types.is_large_string(arr.type) else 0
+        row_ids = np.asarray(inplace_row_ids, dtype=np.int64)
+        sub_res = lib.bpe_encode_arrow(
+            handle.ptr,
+            len(row_ids),
+            off_ptr,
+            is_i64,
+            arr.offset,
+            dat_ptr,
+            val_ptr,
+            row_ids.ctypes.data,
+            max_length,
+            int(truncate),
+            1 if add_eos else 0,
+            c_eos,
+            0,
+            max(1, num_proc),
+        )
+        try:
+            sub_nfb = lib.tok_result_num_fallbacks(sub_res)
+            sub_fb_set: set[int] = set()
+            if sub_nfb > 0:
+                sub_fb = np.ctypeslib.as_array(lib.tok_result_fallbacks(sub_res), shape=(sub_nfb,))
+                for idx in sub_fb.tolist():
+                    sub_fb_set.add(idx)
+                    hf_positions.append(inplace_positions[idx])
+            sub_ndocs = lib.tok_result_num_docs(sub_res)
+            sub_ntoks = lib.tok_result_total_tokens(sub_res)
+            sub_offs = np.empty(sub_ndocs + 1, dtype=np.int64)
+            sub_vals = np.empty(sub_ntoks, dtype=np.int32)
+            zero_fb = np.zeros(sub_nfb + 1, dtype=np.int64)
+            lib.tok_result_materialize(
+                sub_res,
+                sub_nfb,
+                zero_fb.ctypes.data if sub_nfb else 0,
+                0,
+                sub_offs.ctypes.data,
+                sub_vals.ctypes.data if sub_ntoks else 0,
+                max(1, num_proc),
+            )
+            row_cursor = 0
+            for idx, pos in enumerate(inplace_positions):
+                if idx in sub_fb_set:
+                    continue
+                results[pos] = sub_vals[sub_offs[row_cursor] : sub_offs[row_cursor + 1]]
+                row_cursor += 1
+        finally:
+            lib.tok_result_destroy(sub_res)
+
     if nfc_texts:
         nfc_arr = pa.array(nfc_texts, type=pa.string())
         nbufs = nfc_arr.buffers()
-        c_eos = int(eos_id) if add_eos else -1
         sub_res = lib.bpe_encode_arrow(
             handle.ptr,
             len(nfc_arr),
@@ -577,6 +877,7 @@ def _encode_fallbacks(
             0,
             nfc_arr.offset,
             nbufs[2].address if nbufs[2] is not None else 0,
+            0,
             0,
             max_length,
             int(truncate),
@@ -587,7 +888,7 @@ def _encode_fallbacks(
         )
         try:
             sub_nfb = lib.tok_result_num_fallbacks(sub_res)
-            sub_fb_set: set[int] = set()
+            sub_fb_set = set()
             if sub_nfb > 0:
                 sub_fb = np.ctypeslib.as_array(lib.tok_result_fallbacks(sub_res), shape=(sub_nfb,))
                 for idx in sub_fb.tolist():
@@ -680,6 +981,7 @@ def _bulk_tokenize_native_bpe(
             arr.offset,
             dat_ptr,
             val_ptr,
+            0,
             max_length,
             int(truncate),
             add_eos_flag,
@@ -966,3 +1268,98 @@ def pack_bfd_arrow_table(
     )
     out_cols.append(pa.ListArray.from_arrays(pa.array(sl_offs, type=pa.int32()), sl_vals_arr))
     return pa.Table.from_arrays(out_cols, names=[*table.column_names, "seq_lengths"])
+
+
+_PARQUET_COMPRESSIONS = {"UNCOMPRESSED": 0, "SNAPPY": 1}
+
+
+def read_parquet_table_fast(path: str, *, num_proc: int) -> pa.Table | None:
+    """Decode a local Snappy/uncompressed flat-string Parquet file in parallel across ``num_proc`` C11 threads.
+
+    Returns ``None`` on any unsupported column type, compression, encoding, or empty file so the caller can fall back
+    to ``pyarrow.parquet.read_table``.
+    """
+    lib = get_native_bpe_lib()
+    if lib is None:
+        return None
+    nthreads = max(1, num_proc)
+    try:
+        with pa.memory_map(path, "r") as mm:
+            pf = pq.ParquetFile(mm)
+            md = pf.metadata
+            if md.num_rows == 0 or md.num_row_groups == 0:
+                return None
+            schema = pf.schema_arrow
+            pq_schema = pf.schema
+            ncols = len(schema)
+            if ncols == 0 or md.num_columns != ncols:
+                return None
+
+            col_specs: list[tuple[pa.DataType, bool, int]] = []
+            for ci in range(ncols):
+                field_type = schema.field(ci).type
+                is_large = pa.types.is_large_string(field_type)
+                if not (is_large or pa.types.is_string(field_type)):
+                    return None
+                pq_col = pq_schema.column(ci)
+                if pq_col.max_repetition_level != 0 or pq_col.max_definition_level not in (0, 1):
+                    return None
+                col_specs.append((field_type, is_large, int(pq_col.max_definition_level)))
+
+            for rg_idx in range(md.num_row_groups):
+                rg = md.row_group(rg_idx)
+                for ci in range(ncols):
+                    if rg.column(ci).compression not in _PARQUET_COMPRESSIONS:
+                        return None
+
+            buf = mm.read_buffer()
+            buf_ptr, fsize = buf.address, len(buf)
+            col_chunks: list[list[pa.Array]] = [[] for _ in range(ncols)]
+            for rg_idx in range(md.num_row_groups):
+                rg = md.row_group(rg_idx)
+                for ci, (_ftype, is_large, max_def) in enumerate(col_specs):
+                    cc = rg.column(ci)
+                    cstart = cc.dictionary_page_offset if cc.has_dictionary_page else cc.data_page_offset
+                    cend = cstart + cc.total_compressed_size
+                    comp_id = _PARQUET_COMPRESSIONS[cc.compression]
+                    handle = lib.parquet_decode_string_chunk(
+                        buf_ptr, fsize, cstart, cend, cc.num_values, max_def, comp_id, nthreads
+                    )
+                    if not handle:
+                        return None
+                    try:
+                        nv = lib.pq_col_num_values(handle)
+                        nb = lib.pq_col_total_bytes(handle)
+                        nn = lib.pq_col_null_count(handle)
+                        if not is_large and nb > _MAX_I32_LIST_ELEMS:
+                            return None
+                        offs = np.empty(nv + 1, dtype=np.int64 if is_large else np.int32)
+                        data = np.empty(nb, dtype=np.uint8)
+                        valid = np.empty((nv + 7) // 8, dtype=np.uint8) if nn > 0 else None
+                        lib.pq_col_materialize(
+                            handle,
+                            offs.ctypes.data,
+                            1 if is_large else 0,
+                            data.ctypes.data if nb else 0,
+                            valid.ctypes.data if valid is not None else 0,
+                            nthreads,
+                        )
+                    finally:
+                        lib.pq_col_destroy(handle)
+                    arr_cls = pa.LargeStringArray if is_large else pa.StringArray
+                    col_chunks[ci].append(
+                        arr_cls.from_buffers(
+                            nv,
+                            pa.py_buffer(offs),
+                            pa.py_buffer(data),
+                            pa.py_buffer(valid) if valid is not None else None,
+                            nn,
+                        )
+                    )
+            arrays = [
+                chunks[0] if len(chunks) == 1 else pa.chunked_array(chunks, type=col_specs[ci][0])
+                for ci, chunks in enumerate(col_chunks)
+            ]
+            return pa.Table.from_arrays(arrays, schema=schema)
+    except (OSError, pa.ArrowInvalid, ValueError):
+        return None

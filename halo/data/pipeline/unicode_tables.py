@@ -4,7 +4,10 @@ import base64
 import zlib
 
 # Class nibble (low 4 bits): 0=other, 1=space, 2=N, 3=M, 4=Lu, 5=Ll, 6=Lt, 7=Lm, 8=Lo.
-# High bit (0x80): set on code points that may change or compose under Unicode NFC.
+# High flags:
+#   0x80: NFC_QC != Yes (changes alone, can compose as second char, or unassigned in Python unicodedata).
+#   0x40: ccc > 0 and NFC_QC == Yes (already NFC unless immediately preceded by another ccc > 0 char).
+#   0x20: unassigned in Python 3.12's unicodedata (must delegate NFC to Rust tokenizers normalizer).
 C_OTHER = 0
 C_SPACE = 1
 C_NUM = 2
@@ -14,47 +17,55 @@ C_LL = 5
 C_LT = 6
 C_LM = 7
 C_LO = 8
+FLAG_UNASSIGNED_PY = 0x20
+FLAG_CCC_NONZERO = 0x40
 FLAG_NFC_UNSAFE = 0x80
 
 _TABLE_B85 = (
-    "c-rmVi*}=`0sv5^CPzPe&T`JW`Rp6t_(qeaZD#LIo0ky;1Vl$dX#J{$ndw^}z4ndEs^;_Ss`Wq?!!P<6gzBpwMHQE|;Jf!%!|tA3"
-    "PX6q_vGdb@t9?@atJZP33@@&iez8jzLi17m<XTkA6nB?@uI<15IJJviF4yxvZOS#VxU`WTefF4Q<FkCGDihP!gZQmH<g@ZsK3BH4"
-    "K$S-S3zvHd&hK0EyWL4Hzw0s^n*3cZ%9oVHZOYI_xo#E;ZQdPsG%xo{Q<DW*cCs`+wih1$32Dg`x}uhxP^SuHxc@Z&`dV^b_i@+~"
-    "uY6~HwS0KG7{hUUabKwTe4*&Kpn1&mI+e<M;6r@sl$a&PUIe!?BYfHxWrJd^J>FeOAJMkX3}H3O^-{y~{i}I-*$Qp)`R4K=TIQ~="
-    "N0XB%U*AVIE9@#sPv%J(=S$_jwxV6>tyL{I>NVx_tPMj7HNP7PRMbVbS-21Xo?i8DIiz3p=XMLT@T>22`(sfRfFb-Qd-lV>)&HvS"
-    "LmPS@eiw2b_^k-HSt+ekJBtcXy!~|`yWzJ_qwUW^^IOh$=vn&rA4K0gmj3hb<L&RZsY(B07Je~_N64bG--XlUL>*QL{U_t7wE@*Z"
-    "wHq>Qf3{XjjDqggkdXZI_v7s!!fzXq(ABPM>E9>EDE-sI4}0NfS(o|q@W-VujQ0Pn@Rw@1S@?Y&mkpKjIQ%#wb&#X-A7^f{n-F0r"
-    "tRXaAfG$3v-!o=MZCRF9fv;72O=~pnALLnE?S++MwyrJbTPYvnkB0E;wy;?s4@=?ic6P!-2Vf||^F60qbKUQ1lKURSt&jX|;ZNt*"
-    "My5MXXj80fqM~NL?21(LZ1N{+Yle(0!&&D#A$9cYU1yr#!=mkD{o8#v`e<pjWxwClEk(6~iQVnyIO=kszkTm<S4UvCzuXf$-9^-R"
-    "hRN%r-+wfm@TBc{C`CftV_vLCLRdOTi(NiNx1WShJZ6De;hw$qYkRyRJT>$X9VV}~e^r~j)jST}%(d^Ywy&Y-@IBJ~nl{99Wft1e"
-    "r=pzqyf^x1b+2Q&Jx?71I+h##`cn?U%V(B{<n#}5$_^dur~`ax6sGI1p3DF3<!8;zBmKX!>s~%MToua2B07xEC6>>8d3ZFNkHH<3"
-    "ofrU`Zc{m~Vb+p=F_OEXM~PM~dSJY7CC20MPu4f(;`zWLJ$~J}n&?Eq(f&@o@IoSo#Uj$wA#GJs+}|yZjn6Nhdpcyit|tZe=n1RK"
-    "^*jDNdUp0iNTc&xT{#@e$MpQy-tytn{LGgBFa8;p|EHDoI@Ig?^H2D%DZ$n2Kh^8{RlU~g^R|5d*M|S+5`O<4Eq{OY@4vq~oAqS-"
-    "@vno`>umXtd>DVO>h)=TnXjM9O)?wYFQfKmv4yyFBM03X_-p-EbP2;H{HcEb++Q~*yQ@m%+N5%`Kz9P~x_Fqk<8nPRUdGp`b{!7;"
-    "c)%-SB8T{Hdxi9YCp6iTVAl(-|GNyA<z2c9S=$5L$F4(7KE`V|_5QRz;vK5t)Z_oqeCK+8{Bb&t)g7+v4N%UnJ~{Tddj;V!xjp8+"
-    ")CcH!@v+}kY0FD{V19oiFP?mYW^(Sd8Vo2t@%&`9DThxgeDe9yHo?=!XCJ-ZBfY1Zwp=*amp$C;)mMHhC#3-Z00000z8B|z00000"
-    "00000000000000000000exO_u05A5!`3&=R9#e@PrO8724Kr;nXV0;jn2R#YvS?1?kZ&!W=VkevE&GUOu}z!jxHH|t>w|Mq=h4L2"
-    "*J$?ZHlSi7jAr)i%fg)5?OWB%)|YCo>hAruO}mGa=hrrEvion@Jz0`f>dC76=~o}Se{>w1EIa=FY@*E8=aZe!c-_aLn#(tf%lA%*"
-    "^=#P*Q7V(`qk8)fr$D(H*gbQn+uy`4U)-OIBhwj=lRVzOY*=KT{wrO}>XYnD-j_w4g>5$8AIf6ADHzx9ZN%?IKTfqSKGVmQ`PZ-M"
-    ">Pn=4)y|xLeX;{N7pl$P%O3y$0000000000;4ul;lb^bjHvj+t000000K9=4k)pU2)t}*w_H_}zdEP72J1zgad-YA<Y6?er8!na^"
-    "ue|*mZtcH50bhDG&>|O1eaV$s&q@5VYe=o{rr(*~OLe;Z^zNyT*0)W--!}VZ_s0yERig@I>HeQfsebI%`gy*;1><rvdOTVlHo{qc"
-    "FYJ`w@SQ8G<!n!I`ipBTY1j1f&QJOE{japreSV)Vcd}q_b)&3WT%dn)pga#%=`&h`cs*gcaILx|dgA?v4`t?bhe?U+cC|dNppO=-"
-    "M=P2*n$u_xk8$*;n-Ye{C&Wh|?y<IGFNOD7!giK{JXt(7!PDyB=4SW@Hov`re%Re__ZCP@=k;duc>5CC)oz5J(muSP{o6^HD)#d>"
-    "?N~RYsBaA4bo;Y1E4$9#Uc=nBU*%rL>@==>pMRvLU)XML`}}@R`iI^9f1~`53UqS0I$8c-*8e^k{^hu(@tY$?37XnlTRT1+&!>?W"
-    "t5I%_uJheP#W%Be6m+0~)tN9aXy?mbR_@F%6lL!A{t^w4?Chl5rR(JWx=}am?X9OKVJW85!Ia54URGZnf-jGTKLpu@nWfcdEBkMm"
-    "HpSFvW6Q}};w?(4PU@c1`Sc&Bd_Ry^)(v@FWQ(=z*i5gGlJ;$)-{YP=rTuC9pJ6>N=h~}mT3)7!P}j=w;r42iJ{|SC7oDOXG;Mx|"
-    "oXv*FRv!(6r_({yIDqtCco;UU3My+hqkdgv<LWTWp5OjYX5WfR;Us;_-OBl~dZ)?Qq6o$6`0Y1$Zu9$b`_-nSD|yfE|1C|uR&0%*"
-    "KQH`op6~X@(qgjNqg`m^R>lv1Z2#>1ZvUFW<44COcZx$)^N)@t!*&{U_5HmCD8^IpJ-hxnd|q%;LzGopv9<moN0W;|*)}xM>B4eh"
-    "ec59*%cNrYCdaEkZvWjmznOCKZy}TV_NO><yq9#wBU==<Pg6hM|4i+A_2Ji*K-~mZ)xdW8rmViNSVrmk)A}<%VE-7EpSr`GcoKY8"
-    "#fEu1IOJFMIop%6zkS8{AMm*sC%t}r_SxRD{?W<;0Pv#oK@WFU9cKY&k9D)flQ-%Y0002^PKWZ6foGK^00000008)E+o!eW_aSjV"
-    "4glW2{e$f*e)g7Hz2DrEVsUK!Tle2hGo1!)IuS<{pUqpGuLZ6~`dRWkc}BOopuF4h!zbLI^`(jP<Qg$6vUA$#R8Pm#{XASgLmuCW"
-    "aC+Nb4H*Cc0002I599y9d)ICUPXD@;0RR9100000fFGc~r$Bdaf%`w#3LU+eX!}Z`dii4Zp6e}t@>OC00B_{g-L2_6)6UrF!>p7+"
-    "0002MVdn25cJwa&+qdtB*zZO+Wz2Z)n6jTsW;&_NqS+G7y1#rIcO(9y`h2-&|I*1tR>J>I&Ci*cTXw$_PJCx6oO|r<F$~SaU5LLE"
-    "`e4GN;WR5A5~F((_P^6EKcr-MAl-at#YQ<@Pw%i3;=6tGx>4JF_iBhA(f=LwcTZ1p6(-%~Y$IwxM;rJgLo-?|cRYrL-g5i9L(g(5"
-    "{wSI?HGjx{bY8vvN3URN6Q$ptaZk!6<)51$<wN;bWt^VxUt50izajs(_kb)b>;Qk`{t((f)AAAC<Uextg*s^{J!$+ibq4F}wd)g%"
-    "$9t7MnE5y_w7(x;7N78Tqo;d~K;33k2R4&7BNW}iPSN}+nq`LN`}gYCQ7~b&l8vUQi(uIL9G<oNOAY`4-nPFhE#PnGE^q(<00000"
-    "00000000000000000000000000000000000000000002rQ`jMe0001hb$`S7f$<Rl00000K8x%1000000001L?svj>DSQ9`e7PH}"
-    "vVQ=)D`Qju0001x#CRG2008h5u2=#90000000000000000000000000000000000000000000000000000000000000000000000"
+    "c-rmVi*lQ~q5x1D+uQsXKh`tunUl}Z+;mU-nU{xnzp<Sr=~`)G8!!S%NJ3DQB+<7*GBTX>(ufnzv#R-*S@VHRhMzWDkQ85iNsDcn"
+    "3%;H{8+QHXeDG&|!pcwlR(w<ZE7oy7w;wL&X0dY}LN%*=b4iP3(%ku<OZ>OKO>wdF`EvXx#$2@(=eW_mdG|>d=3PgMJTd&->Q1^Q"
+    "*HQku6|!3;%WlO_{#uAHSv{|Kw=lDG%2pI{^uOeM3E`UW&G&Q2<p<ICJPt$tQ^jUaXx?pzx+)JX<m+moB&OYdd((0~HzifXoet*4"
+    "`;NlhKVe%m<;lBN{EbS(A|oUrTX!q7UGbXS@(i3uV3LI>ombB;LTU_;hfXk6sk`FZzRlW0qFqV9zQ`9!pD#(9J*Zx<*CL8?Y1(d2"
+    "853!L??bY-feXp982R@(wbIbj+n<e_9?Q%Svbppvmui=9K8^BASPCs)It=n(m`}56nV31>>aaIQ(RD6alEq`GjM9T?a_go`Azxb>"
+    "SNa+i%k^4K*KyK@HioL-$)mS<jj<TQExlFYhEV-xP3E{2e_mfh8Gb*P)LT<z{;c>`9e$NO>*2qa|BCQK47~}zco(;z*!S={%B5v&"
+    "pE@N_cmK;kR>O~P^X%Kif2e+oL$H5%gyH@-g<snF=DzrE!XL+fy-&9~{?k$Tu>|TwK-$KC9Zr=JWmq9JbNZWBCUcDcxFhZU-{wk*"
+    "w&9-C(cc~b3(-HG-iiNC_@(StZEre`|GL^~q9gxWvNQaC`rpRk-)?o{kHgO=bYrG>{4a$+Rl+stUx%M2v5dR5g>paqPDZGL?B)M%"
+    ";-;$+5!%dJC;2UIPlzdV8>WA;$4UPH*;(vWwNY8T=jj*=-%~91l8Ga2S<L54F(10K+VIP|uv*|6V)(s1Z7Q9m;AhS|WAi6@nM%5>"
+    "{K=Jh=e61R*NH#1*SIm&8AG0Ht1T|uN=dBeVw%-is(Ls0Q@y#BADY@YtD7&qx_Mjl?`eeG+L|s_ox@_KZLh@F^0zK1I<uzQHu(YF"
+    "ttpC{b7OP6JdY~=?l?6`uJQc&sa~f%Xf;Py_6(t}K)Z+Rj{LQC`EB8Z2kpmQF%s&NsJVh<;`kdLzUQZ?kCUbVhj%zJALq7jOG}4`"
+    "o>Er_Vef2oYW+pqVySw}=XdJXsrj?@Yp5E0_cXr-HRgouRCaY1b#XRsc@IB#+6zT}dm7H)a^`)obZpnZ<rF+i569PR;OpxP-I#68"
+    "m%0t$G7h))!qn~6W9h%V{OC+?qIYj>_S~l2-{e^J(225aGK)4nX4%I4d9CZjLGR7D4{oQ^fexVTHrSm`5{yr?$6c%4Hu`Glok%Md"
+    "-O=CI-Qr&4cl&-1mN!|QG{eTs*6pjW)ikZ~pa1S{@01G<Pj*Hfey2`HVpbO=X+E_&VD?<gxZbC~t_KB|-RXS!h(GsUojnjz@A_7q"
+    "58M1Py#BSed^lG>qvikG{b`r~C))Hml<WKPPx9aD3RCg<NAbD*RIas{AL8d2{*QC={d*Z=z5Mqi{O3R4YK!$moc%4?=i9Jf;^kVG"
+    "kyW`qC@(`Vb8o4^2Icvvb3g0UHxo5Pl9WYA{-?PDe<>$*ZechlKZ@TU`RD3lcTtF3inxtSoa@^eE|aHuE6$fre_6uE^!@way!W&1"
+    "r?q8X?(o=Mc#kmPcwUqz;el25hpkLkmw2~rd58P|&h2e^=lVw0c!GQ1eW;ty@#3!LZ_6{@rs49k_5Qq2edlt#|1ma)u7g%mw$?#8"
+    "zWZd~>)QGM&g^o1P_uFN{=@e;2DXL&C7bJExKw$9eobH2n<_EC#D2Sc!ZlsI0r1Wa`rECzc{_dL^~qvac3)I@-aVf6{g3??;D(D@"
+    "yK=+M?}x3e(q^fhZQ0$eUTx)va#0!p00000;A3(92LJ#700000000000000000000;1jxv0^pq;ACGl*e9PG)E{<a=(mQc7@jT#m"
+    "q|MHt#2x!aVotNu>6COvAHFUveZ6McWA^N&Gm33L!_19yT&sqS?u;dU=UCL&&cN80&gj=MpmZUOYV_>$#F*LDq@O?kEz%?8Kjp`N"
+    "e@>17obOZ~&h>hUadXOlv--`HQ=y2IEdO>p>T1|KbZ(;?|EJUb@1F*;Q=6J?O2+}VN1AOY#uh$x^Y==K<!IR(HYw{4x4c%~6<^r7"
+    "`&loreld9M?|<Ch({=KAPWKFF+>i2Zd3$OX385SQ)bqu!ZS<dxq<xl_Nf?tcf63Chp{~mUZJdwutlv$dIwgj$Gvlvcwkr#f=F_#x"
+    "^OpzPk#b3~+r#5Stp@-A0000000000kJZ1ad3KSz)(ZgqJrV!_0001hFXokwG<{8rKkbD0Iqgn7E`;~nmu=U-;$!qilgf9m*=uvN"
+    "Oh2cD_&2=9e@z5F-6#u>pL@tV8J8#b-|KbPJz~jPejjfA@L8(EY&Cp(>V_gU%uQ>;4<F{ny3xkA&&P}t&a<ld3(x<Y$`$(_t$)3)"
+    "Cwo8N^j_QR`(ad8#E-p|Erc^YEv)3;_44;m-&Psp<YkZUZ4)m?jSi7=QW%!($usZg$o~BOC);xO@taz+<#b$KfBU4|nT4C@M!)RH"
+    "&t*}%Vfm13-Q}iCf9Y-Us`Ew<d>-+x#2h}ac+0kKea`Zp^5>rNs(W~LH*>hz?Q3`Qhr1Hm*L;P)571bA+%5TQDZW+{R-+7r>t^ku"
+    "4=jK4*IhXwRAux0e@94Go~qweoEzhLPzu~tzl6Bjh49;Yey#cN)cS8FVv4OF*J=BjA;r_-Lwuh9DLZ9#V{ffuj`deIOqk(W=}P6A"
+    "tW~~S<1bmRZkzNTwu2AH{^I#wn+kIoXMTPsBD*_!F#o?>`}<({=l!PoZ}#X#=+@TSs33|d@qdk?X8ra1=cIhWw?g>!@1(DLfBD*}"
+    ")Q$|6W##$mFoZ#aW{0<IWqhGdF}ZxabUH|yLT2mnR`;shal9^+4Qog1p+Q*E;czfnr&wK1@T~Z18+^7m{5Hs24D-}!T`!bpGskbX"
+    "ZHTE`cW1NEKaKD1(U#&Q|HeJ>-;epGBQGmPc<GL3loZp$+==h(_J$2{pT&N{eA`bCsefYoGt6(xvGJyQsWz4V<zPnL?yK1*{jk?7"
+    "&pLIs2%-AT$~JM~)^2PuE0zs)e`>$<s?W;uV(j<E^SSW*trp($f-F?;3cug_#bG}E;r0Ju^sP=V?De09BwKA5><zj-5O3wbB4LZx"
+    "-(3Ct(H-0UD&LknKhw2W=e$R^|3*WvCEe0&9RG_~s`iE7D}w9tV7@)pI=KH$BzMPk8+PG-_Ww$M{IJiG_t?IB`z4oazi!Fj`LIw4"
+    "RtI2R-e>74EgL`KS>?~}>w>3#36UQti&b<dQ8#CUY5>Btd$};1Sl{WslBGDf#-+xi&sP@<r%zy4XK$~39K>hXl}JtfGfblO3ukM|"
+    "a+(xo#-Du9@f9{-ly1T=3xTo<EQ*1-<A3|=n}Vf^*H7A>`2_V_Rc<xsUxRUP!;T_0j9XxBdc8eof420mEZ?5dyIky24t(fKjDNC!"
+    "_R+$y2$E6&0O+rHqG$D|0$<*+H}N!i@n*;M2><{9;F<LQ;T8x0000000KSyvOQdfj+ny=~03VxMSGebnpS7j>&o4_J{k*A}=dI0e"
+    "bTx?C@%%p=2CW!~WBU1bVet{?bAc<7K9^s=er>(q^4G60e*WTT_k`!O)=#keZ1rEUx>I^OCT>pgwm;m@o$}J@+I?DPmZ|>%00000"
+    ";H%RA4}9&?ZT<G&{a*n900000004kLr+lVB{cM5!pL>P&-b}Q7r%<_kI-2Hw%g=n57y!T*^4`s@;gn%xtUEI~RnJ+JN&o-=z#hi$"
+    "qHFI{`j;QyUyN|_{_ffT<gc`Q{|`pg_sT5}8I#=#^~|gpOJ+Ez%%ss0)w=J@Cill>e>|P{HZ^$2p83ztU@vn%NcneU<d)U%gahB1"
+    "3Mb#Xd<#SMk_+AMgeI79Z#dP8+sLTjg!S*l<=dDHcf_0T%vi{$$?TVsl@Pz$H!lmN&8&pK+QH$fj(xQWbg&K64V0>3J=f3%xKmq="
+    "rqd0NcA+o1|MAqber<JUg*YXIaJ|d==Dhd*@4bU5MoP0k{S&%0aYQ{cJ+iyfuSmGT3Apt7d-Bh9BK^Od<spdQ-hR6P@;4q2A^sU2"
+    "AK{DqN3Q0mZdxyQ_kV63!TNHk+XVgo-l}(54uq8pGF$s9<L}EK+n(fOUc|Yxepspm$~vR?AI*b0Bc%2Ja!#v1X|+tdd^4^5+zBT1"
+    "R<ckP)f*U==I^9L9>&MMi<<9!Kf~H}__fb#A$+cjAx}x=$K;2Z<LmxAR6b7r2R_doUQ-hnKmXy)dq!O`3Us0TyJw@u>)ThpZYz%;"
+    "-+ptXyl4Au;rKh09$_)}gr)U=-1H9*i1rPqyUu;U^#K3?0000000000000000000000000000000000000000000000000!qOd{?"
+    "0RR91^ZthZ1N|ca00000Jd6AF000000000=gXf+6hIbPH0Qg{DVV2_q;H%O>3IG5A0GsGf0{{R39>N_<00000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -62,17 +73,18 @@ _TABLE_B85 = (
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000001hpD+8%$Z-Gw"
     "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "0000000000000000000000000000000001B&;J3Ibf#h"
+    "00000000000000000000000000000000000000000DK9_%Iqim)4PBA%gFEm0000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000Kl9C000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000001z5X1oh000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "002o6!v6yz_Un%"
 )
 
 _cached_table: bytes | None = None
 
 
 def get_unicode_class_table() -> bytes:
-    """The 0x110000-byte lookup table mapping every Unicode scalar value to its class and NFC-unsafe bit."""
+    """The 0x110000-byte lookup table mapping every Unicode scalar value to its class and NFC quick-check bits."""
     global _cached_table
     if _cached_table is None:
         _cached_table = zlib.decompress(base64.b85decode(_TABLE_B85))

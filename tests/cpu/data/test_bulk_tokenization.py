@@ -2,6 +2,7 @@
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 from tokenizers import AddedToken, Regex, Tokenizer, normalizers, pre_tokenizers
@@ -15,7 +16,10 @@ from halo.data.pipeline.bulk_tokenization import (
     _PAT_O200K,
     _PAT_TEKKEN,
     bulk_tokenize_text_dataset,
+    get_native_bpe_lib,
     pack_bfd_arrow_table,
+    prefetch_native_bpe_lib,
+    read_parquet_table_fast,
     resolve_native_bpe_spec,
 )
 from halo.data.pipeline.unicode_tables import (
@@ -28,7 +32,9 @@ from halo.data.pipeline.unicode_tables import (
     C_NUM,
     C_OTHER,
     C_SPACE,
+    FLAG_CCC_NONZERO,
     FLAG_NFC_UNSAFE,
+    FLAG_UNASSIGNED_PY,
     get_unicode_class_table,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -372,6 +378,164 @@ def test_local_parquet_direct_load_and_corrupt_error(tmp_path):
     corrupt.write_bytes(b"not a parquet file")
     with pytest.raises(FileNotFoundError, match="save_to_disk"):
         load_dataset_from_source(str(corrupt))
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "NONE"])
+@pytest.mark.parametrize("use_dictionary", [True, False])
+def test_read_parquet_table_fast_parity_and_fallbacks(tmp_path, compression, use_dictionary):
+    rng = np.random.default_rng(7)
+    n_rows = 520
+    # Mix repeated dictionary-friendly strings, unique high-cardinality strings, empties, UTF-8, and nulls.
+    dict_col = [None if i % 19 == 0 else ("repeat_" + str(i % 7) if i % 3 else "") for i in range(n_rows)]
+    plain_col = [None if i % 23 == 0 else f"doc-{i}-café-🚀-{'x' * int(rng.integers(0, 64))}" for i in range(n_rows)]
+    nonnull_col = [f"nn_{i}" for i in range(n_rows)]
+    large_col = [None if i % 31 == 0 else f"large-{i}" for i in range(n_rows)]
+
+    schema = pa.schema(
+        [
+            pa.field("dict_s", pa.string(), nullable=True),
+            pa.field("plain_s", pa.string(), nullable=True),
+            pa.field("nonnull_s", pa.string(), nullable=False),
+            pa.field("large_s", pa.large_string(), nullable=True),
+        ]
+    )
+    ref = pa.table(
+        [
+            pa.array(dict_col, type=pa.string()),
+            pa.array(plain_col, type=pa.string()),
+            pa.array(nonnull_col, type=pa.string()),
+            pa.array(large_col, type=pa.large_string()),
+        ],
+        schema=schema,
+    )
+    pq_path = tmp_path / f"strings_{compression}_{use_dictionary}.parquet"
+    pq.write_table(
+        ref,
+        str(pq_path),
+        compression=compression,
+        use_dictionary=use_dictionary,
+        row_group_size=128,
+        data_page_size=2048,
+        data_page_version="1.0",
+    )
+    for nw in (1, 4):
+        got = read_parquet_table_fast(str(pq_path), num_proc=nw)
+        assert got is not None
+        assert got.schema.equals(ref.schema)
+        assert got.equals(ref)
+
+    # Unsupported column types and unsupported compressions return None cleanly so pq.read_table handles them.
+    int_path = tmp_path / "has_int.parquet"
+    pq.write_table(pa.table({"a": [1, 2, 3], "text": ["x", "y", "z"]}), str(int_path), compression="SNAPPY")
+    assert read_parquet_table_fast(str(int_path), num_proc=2) is None
+
+    gzip_path = tmp_path / "gzip.parquet"
+    pq.write_table(pa.table({"text": ["hello", "world"]}), str(gzip_path), compression="GZIP")
+    assert read_parquet_table_fast(str(gzip_path), num_proc=2) is None
+
+
+def test_local_tokenizer_json_direct_and_mutation_fallback(tmp_path):
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    base_tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K, nfc=True, added_tokens=[AddedToken("<|special|>", special=True)]
+    )
+    base_tok.save_pretrained(str(tok_dir))
+
+    loaded = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
+    ds = Dataset.from_dict({"text": ["hello world <|special|> test", "café naïve 12345"]})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        loaded,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    expected = [[*loaded(t, add_special_tokens=False)["input_ids"], loaded.eos_token_id] for t in ds["text"]]
+    assert got["input_ids"] == expected
+
+    # Mutate in memory after loading from disk with a plain (normalized=False) added token: must detect divergence from
+    # disk tokenizer.json, fall back to backend.to_str(), and still match HF bit-for-bit.
+    loaded.add_tokens([AddedToken("<|added_in_mem|>", special=True, normalized=False)])
+    ds_mut = Dataset.from_dict({"text": ["hello <|added_in_mem|> world", "plain text"]})
+    got_mut = bulk_tokenize_text_dataset(
+        ds_mut,
+        loaded,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got_mut is not None
+    expected_mut = [[*loaded(t, add_special_tokens=False)["input_ids"], loaded.eos_token_id] for t in ds_mut["text"]]
+    assert got_mut["input_ids"] == expected_mut
+
+    # Adding a normalized=True token must safely decline the native path (returning None -> HF fallback).
+    loaded.add_tokens([AddedToken("<|norm_added|>", normalized=True)])
+    assert (
+        bulk_tokenize_text_dataset(
+            ds_mut,
+            loaded,
+            text_field="text",
+            max_length=64,
+            append_eos=True,
+            truncate=False,
+            include_attention_mask=False,
+            num_proc=2,
+        )
+        is None
+    )
+
+
+def test_uax15_nfc_quick_check_and_fallback_parity():
+    table = get_unicode_class_table()
+    # Arabic Fatha (U+064E), Arabic Kasra (U+0650), Devanagari Virama (U+094D): ccc > 0 and NFC_QC == Yes.
+    for cp in (0x064E, 0x0650, 0x094D):
+        assert table[cp] & FLAG_CCC_NONZERO
+        assert not (table[cp] & FLAG_NFC_UNSAFE)
+        assert not (table[cp] & FLAG_UNASSIGNED_PY)
+    # Combining acute accent (U+0301) and Hebrew Dagesh (U+05BC) appear in canonical decompositions -> FLAG_NFC_UNSAFE.
+    for cp in (0x0301, 0x05BC):
+        assert table[cp] & FLAG_NFC_UNSAFE
+
+    tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K, nfc=True, added_tokens=[AddedToken("<|sep|>", special=True)]
+    )
+    texts = [
+        "single Arabic mark: \u0628\u064e world",
+        "single Devanagari virama: \u0915\u094d\u0937 test",
+        "already-NFC Hebrew multi-mark: \u05e9\u05bc\u05b8\u05dc\u05d5\u05b9\u05dd",
+        "decomposed NFD acute: cafe\u0301 re\u0301sume\u0301",
+        "needs canonical reorder: a\u0302\u0323 and a\u0323\u0302",
+        "Hangul Jamo composition: \u1100\u1161\u11a8",
+        "mixed added literal + NFD: cafe\u0301 <|sep|> \u05e9\u05bc\u05b8",
+    ]
+    ds = Dataset.from_dict({"text": texts})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        tok,
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=True,
+        num_proc=2,
+    )
+    assert got is not None
+    expected = [[*tok(t, add_special_tokens=False)["input_ids"], tok.eos_token_id] for t in texts]
+    assert got["input_ids"] == expected
+
+
+def test_prefetch_native_bpe_lib_idempotent():
+    prefetch_native_bpe_lib()
+    prefetch_native_bpe_lib()
+    assert get_native_bpe_lib() is not None
 
 
 if __name__ == "__main__":

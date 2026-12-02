@@ -19,6 +19,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.pipeline.bulk_tokenization import get_native_bpe_lib, prefetch_native_bpe_lib
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -82,15 +83,21 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-    apply_tokenizer_overrides(tokenizer, config)
+    prefetch_native_bpe_lib()
+    try:
+        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
+        apply_tokenizer_overrides(tokenizer, config)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
-    logger.info(f"Pad token: {tokenizer.pad_token}")
-    logger.info(f"EOS token: {tokenizer.eos_token}")
+        logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+        logger.info(f"Pad token: {tokenizer.pad_token}")
+        logger.info(f"EOS token: {tokenizer.eos_token}")
 
-    return tokenizer
+        return tokenizer
+    finally:
+        get_native_bpe_lib()
 
 
 def load_vlm_processor(config: PreprocessingConfig):

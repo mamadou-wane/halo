@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, DatasetInfo, Features, concatenate_datasets, load_dataset, load_from_disk
 from datasets.table import InMemoryTable
 
+from halo.data.pipeline.bulk_tokenization import read_parquet_table_fast
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
@@ -68,8 +69,11 @@ _DIRECT_PARQUET_MULTI_RANK_MAX_BYTES = 128 * 1024 * 1024
 
 def _load_local_parquet_direct(path: str) -> DatasetDict:
     """Read a local Parquet file straight into an Arrow-backed ``DatasetDict({'train': ...})``."""
-    pa.set_cpu_count(max(1, min(available_cpu_count(), 16)))
-    table = pq.read_table(path, use_threads=True)
+    num_cpus = max(1, min(available_cpu_count(), 32))
+    table = read_parquet_table_fast(path, num_proc=num_cpus)
+    if table is None:
+        pa.set_cpu_count(min(num_cpus, 16))
+        table = pq.read_table(path, use_threads=True, memory_map=True)
     stat = os.stat(path)
     fp = hashlib.sha256(f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
     info = DatasetInfo(features=Features.from_arrow_schema(table.schema))
