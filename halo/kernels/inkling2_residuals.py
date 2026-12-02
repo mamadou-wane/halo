@@ -769,3 +769,28 @@ def fused_message_mix(
 ) -> torch.Tensor:
     """Fused ``(1 - tanh(forget_logit)) * hidden_states + tanh(message_logit) * message`` in fp32."""
     return _FusedMessageMix.apply(hidden_states, message, forget_logit, message_logit)
+
+
+def warm_attention_residual_kernels(
+    device: torch.device, blk_dtype: torch.dtype, part_dtype: torch.dtype, q_count: int, hidden: int
+) -> None:
+    """Compile the four attention-residual kernels for ``hidden`` and ``q_count``, forward and backward."""
+    blk = torch.zeros(1, 4, 2, hidden, device=device, dtype=blk_dtype, requires_grad=True)
+    part = torch.zeros(1, 4, hidden, device=device, dtype=part_dtype, requires_grad=True)
+    q = torch.zeros(q_count, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    out = fused_attention_residual(blk, part, q, 1e-6)
+    torch.autograd.grad(out, (blk, part, q), torch.ones_like(out))
+
+
+def warm_message_gate_kernels(
+    device: torch.device, down_dtype: torch.dtype, fg_dtype: torch.dtype, mg_dtype: torch.dtype, hidden: int
+) -> None:
+    """Compile the dual-RMSNorm concat and tanh-mix kernels for ``hidden``, forward and backward."""
+    h = torch.zeros(1, 4, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    m = torch.zeros(1, 4, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    cat = fused_dual_rmsnorm_cat(h, m, 1e-6, down_dtype)
+    torch.autograd.grad(cat, (h, m), torch.ones_like(cat))
+    fl = torch.zeros(1, 4, hidden, device=device, dtype=fg_dtype, requires_grad=True)
+    ml = torch.zeros(1, 4, hidden, device=device, dtype=mg_dtype, requires_grad=True)
+    mix = fused_message_mix(h, m, fl, ml)
+    torch.autograd.grad(mix, (h, m, fl, ml), torch.ones_like(mix))

@@ -12,9 +12,19 @@ from torch.autograd.function import once_differentiable
 _BT = 16
 _BC = 128
 _DW_CHUNK_TOKENS = 4096
+# One-element int64 placeholders per device so pos_ptr keeps a fixed pointer dtype when doc_pos is None.
+_pos_dummies: dict[torch.device, torch.Tensor] = {}
 
 
-@triton.jit(do_not_specialize=["seq_len", "channels"])
+def _dummy_pos(device: torch.device) -> torch.Tensor:
+    tensor = _pos_dummies.get(device)
+    if tensor is None:
+        tensor = torch.zeros(1, device=device, dtype=torch.int64)
+        _pos_dummies[device] = tensor
+    return tensor
+
+
+@triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
 def _short_conv_fwd_kernel(
     x_ptr,
     w_ptr,
@@ -25,10 +35,10 @@ def _short_conv_fwd_kernel(
     seq_len,
     channels,
     inv_scale,
+    has_mask,
+    has_pos,
     K: tl.constexpr,
     HAS_BIAS: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    HAS_POS: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
@@ -54,14 +64,15 @@ def _short_conv_fwd_kernel(
         bias = tl.load(b_ptr + cs, mask=c_in, other=0.0).to(tl.float32)
         acc += bias[None, :]
 
-    if HAS_POS:
-        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0)
+    cur_pos = tl.zeros((BT,), dtype=tl.int64)
+    if has_pos != 0:
+        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0).to(tl.int64)
 
     for lag in tl.static_range(K):
         w_lag = tl.load(w_ptr + cs * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
         src_t = ts - lag
         valid = t_in & (src_t >= 0)
-        if HAS_POS:
+        if has_pos != 0:
             valid = valid & (cur_pos >= lag)
         if lag == 0:
             x_src = x_curr
@@ -71,7 +82,7 @@ def _short_conv_fwd_kernel(
                 mask=valid[:, None] & c_in[None, :],
                 other=0.0,
             ).to(tl.float32)
-        if HAS_MASK:
+        if has_mask != 0:
             m = tl.load(mask_ptr + b * seq_len + src_t, mask=valid, other=0.0).to(tl.float32)
             x_src = x_src * m[:, None]
         acc += tl.where(valid[:, None], x_src * w_lag[None, :], 0.0)
@@ -84,7 +95,7 @@ def _short_conv_fwd_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["seq_len", "channels"])
+@triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
 def _short_conv_bwd_dx_kernel(
     dy_ptr,
     w_ptr,
@@ -94,9 +105,9 @@ def _short_conv_bwd_dx_kernel(
     seq_len,
     channels,
     inv_scale,
+    has_mask,
+    has_pos,
     K: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    HAS_POS: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
@@ -122,8 +133,8 @@ def _short_conv_bwd_dx_kernel(
         w_lag = tl.load(w_ptr + cs * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
         dst_t = ts + lag
         valid = t_in & (dst_t < seq_len)
-        if HAS_POS:
-            dst_pos = tl.load(pos_ptr + dst_t, mask=valid, other=0)
+        if has_pos != 0:
+            dst_pos = tl.load(pos_ptr + dst_t, mask=valid, other=0).to(tl.int64)
             valid = valid & (dst_pos >= lag)
         if lag == 0:
             dy_dst = dy_curr
@@ -135,7 +146,7 @@ def _short_conv_bwd_dx_kernel(
             ).to(tl.float32)
         conv_acc += tl.where(valid[:, None], dy_dst * w_lag[None, :], 0.0)
 
-    if HAS_MASK:
+    if has_mask != 0:
         m = tl.load(mask_ptr + b * seq_len + ts, mask=t_in, other=0.0).to(tl.float32)
         conv_acc = conv_acc * m[:, None]
 
@@ -199,8 +210,8 @@ class _FusedShortConv(torch.autograd.Function):
         x_c = x.contiguous()
         w_c = weight.float().contiguous()
         b_c = bias.float().contiguous() if bias is not None else None
-        m_c = conv_mask.contiguous() if conv_mask is not None else None
-        p_c = doc_pos.contiguous() if doc_pos is not None else None
+        m_c = conv_mask.float().contiguous() if conv_mask is not None else None
+        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
         batch, seq_len, channels = x_c.shape
         kernel_size = w_c.shape[1]
@@ -213,16 +224,16 @@ class _FusedShortConv(torch.autograd.Function):
                 x_c,
                 w_c,
                 b_c if b_c is not None else w_c,
-                m_c if m_c is not None else x_c,
-                p_c if p_c is not None else x_c,
+                m_c if m_c is not None else w_c,
+                p_c if p_c is not None else _dummy_pos(x_c.device),
                 out,
                 seq_len,
                 channels,
                 inv_scale,
+                1 if m_c is not None else 0,
+                1 if p_c is not None else 0,
                 K=kernel_size,
                 HAS_BIAS=b_c is not None,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
                 BT=_BT,
                 BC=bc,
                 num_warps=4,
@@ -249,15 +260,15 @@ class _FusedShortConv(torch.autograd.Function):
             _short_conv_bwd_dx_kernel[grid](
                 dy,
                 w_c,
-                m_c if m_c is not None else dy,
-                p_c if p_c is not None else dy,
+                m_c if m_c is not None else w_c,
+                p_c if p_c is not None else _dummy_pos(dy.device),
                 dx,
                 seq_len,
                 channels,
                 ctx.inv_scale,
+                1 if m_c is not None else 0,
+                1 if p_c is not None else 0,
                 K=kernel_size,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
                 BT=_BT,
                 BC=bc,
                 num_warps=4,
@@ -285,7 +296,7 @@ def fused_short_conv(
     return _FusedShortConv.apply(hidden_states, weight, bias, conv_mask, doc_pos, float(inv_scale))
 
 
-@triton.jit(do_not_specialize=["seq_len"])
+@triton.jit(do_not_specialize=["seq_len", "num_heads", "has_mask", "has_pos"])
 def _dyn_short_conv_fwd_kernel(
     x_ptr,
     sw_ptr,
@@ -297,9 +308,9 @@ def _dyn_short_conv_fwd_kernel(
     num_heads,
     head_dim,
     inv_scale,
+    has_mask,
+    has_pos,
     K: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    HAS_POS: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
@@ -323,8 +334,9 @@ def _dyn_short_conv_fwd_kernel(
     ).to(tl.float32)
 
     acc = x_curr
-    if HAS_POS:
-        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0)
+    cur_pos = tl.zeros((BT,), dtype=tl.int64)
+    if has_pos != 0:
+        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0).to(tl.int64)
 
     dw_batch_base = b * seq_len * num_heads * K
     for lag in tl.static_range(K):
@@ -336,7 +348,7 @@ def _dyn_short_conv_fwd_kernel(
         ).to(tl.float32)
         src_t = ts - lag
         valid = t_in & (src_t >= 0)
-        if HAS_POS:
+        if has_pos != 0:
             valid = valid & (cur_pos >= lag)
         if lag == 0:
             x_src = x_curr
@@ -346,7 +358,7 @@ def _dyn_short_conv_fwd_kernel(
                 mask=valid[:, None] & d_in[None, :],
                 other=0.0,
             ).to(tl.float32)
-        if HAS_MASK:
+        if has_mask != 0:
             m = tl.load(mask_ptr + b * seq_len + src_t, mask=valid, other=0.0).to(tl.float32)
             x_src = x_src * m[:, None]
         w_eff = w_stat[None, :] + w_dyn[:, None]
@@ -360,7 +372,7 @@ def _dyn_short_conv_fwd_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["seq_len"])
+@triton.jit(do_not_specialize=["seq_len", "num_heads", "has_mask", "has_pos"])
 def _dyn_short_conv_bwd_kernel(
     x_ptr,
     sw_ptr,
@@ -374,9 +386,9 @@ def _dyn_short_conv_bwd_kernel(
     num_heads,
     head_dim,
     inv_scale,
+    has_mask,
+    has_pos,
     K: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    HAS_POS: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
@@ -401,8 +413,9 @@ def _dyn_short_conv_bwd_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    if HAS_POS:
-        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0)
+    cur_pos = tl.zeros((BT,), dtype=tl.int64)
+    if has_pos != 0:
+        cur_pos = tl.load(pos_ptr + ts, mask=t_in, other=0).to(tl.int64)
 
     conv_acc = tl.zeros((BT, BD), dtype=tl.float32)
     for lag in tl.static_range(K):
@@ -411,14 +424,14 @@ def _dyn_short_conv_bwd_kernel(
         # 1. d_dynamic_weights[b, t, h, lag] = inv_scale * sum_d dy[b, t, h, d] * x_masked[b, t - lag, h, d]
         src_t = ts - lag
         src_valid = t_in & (src_t >= 0)
-        if HAS_POS:
+        if has_pos != 0:
             src_valid = src_valid & (cur_pos >= lag)
         x_src = tl.load(
             x_ptr + batch_base + src_t[:, None] * channels + cs[None, :],
             mask=src_valid[:, None] & d_in[None, :],
             other=0.0,
         ).to(tl.float32)
-        if HAS_MASK:
+        if has_mask != 0:
             m_src = tl.load(mask_ptr + b * seq_len + src_t, mask=src_valid, other=0.0).to(tl.float32)
             x_src = x_src * m_src[:, None]
         ddw = tl.sum(tl.where(src_valid[:, None], dy_curr * x_src, 0.0), axis=1) * inv_scale
@@ -431,8 +444,8 @@ def _dyn_short_conv_bwd_kernel(
         # 2. dx conv contribution from future token dst_t = t + lag
         dst_t = ts + lag
         dst_valid = t_in & (dst_t < seq_len)
-        if HAS_POS:
-            dst_pos = tl.load(pos_ptr + dst_t, mask=dst_valid, other=0)
+        if has_pos != 0:
+            dst_pos = tl.load(pos_ptr + dst_t, mask=dst_valid, other=0).to(tl.int64)
             dst_valid = dst_valid & (dst_pos >= lag)
         if lag == 0:
             dy_dst = dy_curr
@@ -450,7 +463,7 @@ def _dyn_short_conv_bwd_kernel(
         w_eff_dst = w_stat[None, :] + w_dyn_dst[:, None]
         conv_acc += tl.where(dst_valid[:, None], dy_dst * w_eff_dst, 0.0)
 
-    if HAS_MASK:
+    if has_mask != 0:
         m_cur = tl.load(mask_ptr + b * seq_len + ts, mask=t_in, other=0.0).to(tl.float32)
         conv_acc = conv_acc * m_cur[:, None]
 
@@ -476,8 +489,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         x_c = x.contiguous()
         sw_c = static_weight.float().contiguous()
         dw_c = dynamic_weights.contiguous()
-        m_c = conv_mask.contiguous() if conv_mask is not None else None
-        p_c = doc_pos.contiguous() if doc_pos is not None else None
+        m_c = conv_mask.float().contiguous() if conv_mask is not None else None
+        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
         batch, seq_len, channels = x_c.shape
         kernel_size = sw_c.shape[0]
@@ -492,16 +505,16 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 x_c,
                 sw_c,
                 dw_c,
-                m_c if m_c is not None else x_c,
-                p_c if p_c is not None else x_c,
+                m_c if m_c is not None else sw_c,
+                p_c if p_c is not None else _dummy_pos(x_c.device),
                 out,
                 seq_len,
                 num_heads,
                 head_dim,
                 inv_scale,
+                1 if m_c is not None else 0,
+                1 if p_c is not None else 0,
                 K=kernel_size,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
                 BT=_BT,
                 BD=bd,
                 num_warps=4,
@@ -531,8 +544,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 x_c,
                 sw_c,
                 dw_c,
-                m_c if m_c is not None else dy,
-                p_c if p_c is not None else dy,
+                m_c if m_c is not None else sw_c,
+                p_c if p_c is not None else _dummy_pos(dy.device),
                 dy,
                 dx,
                 ddw,
@@ -540,9 +553,9 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 num_heads,
                 head_dim,
                 ctx.inv_scale,
+                1 if m_c is not None else 0,
+                1 if p_c is not None else 0,
                 K=kernel_size,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
                 BT=_BT,
                 BD=bd,
                 num_warps=4,
@@ -569,3 +582,27 @@ def fused_dynamic_short_conv(
     return _FusedDynamicShortConv.apply(
         hidden_states, static_weight, dynamic_weights, conv_mask, doc_pos, float(inv_scale)
     )
+
+
+def warm_short_conv_kernels(
+    device: torch.device, dtype: torch.dtype, channels: int, kernel_size: int, has_bias: bool
+) -> None:
+    """Compile the short-conv forward and input-gradient kernels at ``channels``, forward and backward."""
+    x = torch.zeros(1, 8, channels, device=device, dtype=dtype, requires_grad=True)
+    w = torch.zeros(channels, kernel_size, device=device, dtype=dtype)
+    b = torch.zeros(channels, device=device, dtype=dtype) if has_bias else None
+    out = fused_short_conv(x, w, b, None, None, 1.0)
+    torch.autograd.grad(out, (x,), torch.ones_like(out))
+
+
+def warm_dynamic_short_conv_kernels(
+    device: torch.device, dtype: torch.dtype, dw_dtype: torch.dtype, head_dim: int, kernel_size: int
+) -> None:
+    """Compile the dynamic short-conv kernels at ``head_dim`` (no-op above 256), forward and backward."""
+    if head_dim > 256:
+        return
+    x = torch.zeros(1, 8, head_dim, device=device, dtype=dtype, requires_grad=True)
+    sw = torch.zeros(kernel_size, head_dim, device=device, dtype=dtype)
+    dw = torch.zeros(1, 8, 1, kernel_size, device=device, dtype=dw_dtype, requires_grad=True)
+    out = fused_dynamic_short_conv(x, sw, dw, None, None, 1.0)
+    torch.autograd.grad(out, (x, dw), torch.ones_like(out))

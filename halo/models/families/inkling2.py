@@ -1,10 +1,11 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, and fused Triton kernels on CUDA
+for short convolutions, L2-clipping norms, output gates, and attention residuals (with eager CPU fallbacks)."""
 
 from __future__ import annotations
 
 import functools
+import logging
 import math
 
 import torch
@@ -13,18 +14,36 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_short_conv
-from halo.kernels.inkling2_norms import fused_head_l2_clip, fused_sigmoid_mul, fused_unweighted_rmsnorm
+from halo.kernels.inkling2_conv import (
+    fused_dynamic_short_conv,
+    fused_short_conv,
+    warm_dynamic_short_conv_kernels,
+    warm_short_conv_kernels,
+)
+from halo.kernels.inkling2_norms import (
+    fused_head_l2_clip,
+    fused_sigmoid_mul,
+    fused_unweighted_rmsnorm,
+    warm_head_l2_clip_kernels,
+    warm_sigmoid_mul_kernels,
+    warm_unweighted_rmsnorm_kernels,
+)
 from halo.kernels.inkling2_residuals import (
     fused_attention_residual,
     fused_dual_rmsnorm_cat,
     fused_message_mix,
+    warm_attention_residual_kernels,
+    warm_message_gate_kernels,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+logger = logging.getLogger(__name__)
+_WARMUP_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -38,6 +57,22 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+
+def _both(name: str) -> tuple[type[nn.Module], type[nn.Module]]:
+    return (getattr(inkling2_modeling, f"Inkling2{name}"), getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"))
+
+
+_BLOCK_RESIDUAL_CLASSES = _both("BlockAttentionResidual")
+_MESSAGE_RESIDUAL_CLASSES = (inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,)
+_MESSAGE_GATE_CLASSES = (inkling2_loop_modeling.Inkling2LoopMessageGate,)
+_SHORT_CONV_CLASSES = _both("ShortConvolution")
+_DYN_SHORT_CONV_CLASSES = _both("DynamicShortConvolution")
+_L2_CLIP_CLASSES = _both("L2Clip")
+_SCALED_L2_CLIP_CLASSES = _both("ScaledL2Clip")
+_LOG_SCALED_L2_CLIP_CLASSES = _both("LogScaledL2Clip")
+_UNWEIGHTED_RMSNORM_CLASSES = _both("UnweightedRMSNorm")
+_GATED_OUT_PROJ_CLASSES = _both("GatedOutputProjection")
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -470,6 +505,151 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def _run_compute_dtypes(model: nn.Module) -> tuple[torch.dtype, ...]:
+    """Compute dtypes to warm: the load dtype (``config.dtype`` / ``text_config.dtype``) plus the embedding's stored
+    dtype, so fp32-master loads still warm the bf16 compute binaries at load."""
+    dtypes: list[torch.dtype] = []
+    cfg = getattr(model, "config", None)
+    for candidate in (
+        getattr(cfg, "dtype", None),
+        getattr(getattr(cfg, "text_config", None), "dtype", None),
+        next(
+            (
+                m.weight.dtype
+                for m in model.modules()
+                if isinstance(m, nn.Embedding) and m.weight.device.type != "meta"
+            ),
+            None,
+        ),
+    ):
+        if isinstance(candidate, torch.dtype) and candidate in _WARMUP_DTYPES and candidate not in dtypes:
+            dtypes.append(candidate)
+    return tuple(dtypes)
+
+
+def _parent_head_dim(parent: nn.Module) -> int | None:
+    if hasattr(parent, "head_dim") and isinstance(parent.head_dim, int):
+        return parent.head_dim
+    linear = getattr(parent, "linear", None)
+    num_heads = getattr(parent, "num_heads", None)
+    if linear is not None and hasattr(linear, "out_features") and isinstance(num_heads, int) and num_heads > 0:
+        return linear.out_features // num_heads
+    if hasattr(parent, "hidden_size") and isinstance(parent.hidden_size, int):
+        return parent.hidden_size
+    return None
+
+
+def warm_inkling2_kernels(model: nn.Module) -> None:
+    """Compile Inkling 2's residual, message-gate, short-conv, L2-clip, norm, and output-gate Triton kernels at the
+    model's actual dimensions and compute dtypes so no rank compiles a binary mid-step. Rank-local."""
+    if not torch.cuda.is_available():
+        return
+    default_device = torch.device("cuda", torch.cuda.current_device())
+    compute_dtypes = _run_compute_dtypes(model)
+    calls: set[tuple] = set()
+
+    bypassed_norms = {
+        module.norm
+        for module in model.modules()
+        if isinstance(module, (*_BLOCK_RESIDUAL_CLASSES, *_MESSAGE_RESIDUAL_CLASSES, *_MESSAGE_GATE_CLASSES))
+    }
+    log_l2_children = {module.l2_clip for module in model.modules() if isinstance(module, _LOG_SCALED_L2_CLIP_CLASSES)}
+
+    def dtypes_for(fallback: torch.dtype) -> tuple[torch.dtype, ...]:
+        return compute_dtypes or ((fallback,) if fallback in _WARMUP_DTYPES else ())
+
+    def cuda_device_for(tensor: torch.Tensor) -> torch.device | None:
+        if tensor.device.type == "meta":
+            return None
+        return tensor.device if tensor.device.type == "cuda" else default_device
+
+    for module in model.modules():
+        if isinstance(module, (*_BLOCK_RESIDUAL_CLASSES, *_MESSAGE_RESIDUAL_CLASSES)):
+            device = cuda_device_for(module.query)
+            if device is not None:
+                hidden = module.query.shape[-1]
+                q_count = (
+                    module.query.shape[-2]
+                    if isinstance(module, _MESSAGE_RESIDUAL_CLASSES)
+                    else module.query.numel() // hidden
+                )
+                dts = dtypes_for(module.query.dtype)
+                for blk_dt in dts:
+                    for part_dt in dict.fromkeys((*dts, torch.float32)):
+                        calls.add(("res", device, blk_dt, part_dt, q_count, hidden))
+        elif isinstance(module, _MESSAGE_GATE_CLASSES):
+            down_w, fg_w, mg_w = (
+                module.down_proj.weight,
+                module.forget_gate_proj.weight,
+                module.message_gate_proj.weight,
+            )
+            device = cuda_device_for(down_w)
+            if device is not None:
+                hidden = module.down_proj.in_features // 2
+                if down_w.dtype in _WARMUP_DTYPES and fg_w.dtype in _WARMUP_DTYPES and mg_w.dtype in _WARMUP_DTYPES:
+                    calls.add(("gate", device, down_w.dtype, fg_w.dtype, mg_w.dtype, hidden))
+                for dt in compute_dtypes:
+                    calls.add(("gate", device, dt, dt, dt, hidden))
+        elif isinstance(module, _SHORT_CONV_CLASSES):
+            w = module.conv1d.weight
+            device = cuda_device_for(w)
+            if device is not None:
+                for dt in dtypes_for(w.dtype):
+                    calls.add(("sconv", device, dt, w.shape[0], w.shape[-1], module.conv1d.bias is not None))
+        elif isinstance(module, _DYN_SHORT_CONV_CLASSES):
+            sw, wp = module.static_weight, next(module.weight_proj.parameters(), None)
+            device = cuda_device_for(sw)
+            if device is not None and wp is not None:
+                head_dim = sw.shape[1] // module.num_heads
+                for dt in dtypes_for(sw.dtype):
+                    dw_dts = {dt} | ({wp.dtype} if wp.dtype in _WARMUP_DTYPES else set())
+                    for dw_dt in dw_dts:
+                        calls.add(("dconv", device, dt, dw_dt, head_dim, module.conv_kernel_size))
+        elif isinstance(module, (*_SCALED_L2_CLIP_CLASSES, *_LOG_SCALED_L2_CLIP_CLASSES)):
+            sc = module.scale
+            device = cuda_device_for(sc)
+            if device is not None:
+                has_log = isinstance(module, _LOG_SCALED_L2_CLIP_CLASSES)
+                for dt in dtypes_for(sc.dtype):
+                    calls.add(("clip", device, dt, sc.shape[-1], True, has_log))
+        elif isinstance(module, _GATED_OUT_PROJ_CLASSES):
+            gp = next(module.gate_proj.parameters(), None)
+            device = cuda_device_for(gp) if gp is not None else None
+            if gp is not None and device is not None:
+                width = module.linear.in_features
+                for dt in dtypes_for(gp.dtype):
+                    g_dts = {dt} | ({gp.dtype} if gp.dtype in _WARMUP_DTYPES else set())
+                    for g_dt in g_dts:
+                        calls.add(("out_gate", device, dt, g_dt, width))
+
+        norm = getattr(module, "norm", None)
+        if norm is not None and isinstance(norm, (*_L2_CLIP_CLASSES, *_UNWEIGHTED_RMSNORM_CLASSES)):
+            dim, param = _parent_head_dim(module), next(module.parameters(), None)
+            device = cuda_device_for(param) if param is not None else None
+            if dim is not None and param is not None and device is not None:
+                for dt in dtypes_for(param.dtype):
+                    if isinstance(norm, _L2_CLIP_CLASSES) and norm not in log_l2_children:
+                        calls.add(("clip", device, dt, dim, False, False))
+                    elif isinstance(norm, _UNWEIGHTED_RMSNORM_CLASSES) and norm not in bypassed_norms:
+                        calls.add(("rms", device, dt, dim))
+
+    if not calls:
+        return
+    dispatch = {
+        "res": warm_attention_residual_kernels,
+        "gate": warm_message_gate_kernels,
+        "sconv": warm_short_conv_kernels,
+        "dconv": warm_dynamic_short_conv_kernels,
+        "clip": warm_head_l2_clip_kernels,
+        "rms": warm_unweighted_rmsnorm_kernels,
+        "out_gate": warm_sigmoid_mul_kernels,
+    }
+    with torch.inference_mode(False), torch.enable_grad():
+        for kind, *args in sorted(calls, key=str):
+            dispatch[kind](*args)
+    logger.info(f"Compiled Inkling 2 Triton kernels across {len(calls)} signature(s) (forward and backward)")
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
@@ -490,6 +670,7 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    register_kernel_warmup(warm_inkling2_kernels)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):

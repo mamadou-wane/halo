@@ -8,10 +8,12 @@ import pytest
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.models import kernel_warmups
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
     apply_inkling2_patches,
+    warm_inkling2_kernels,
 )
 
 HIDDEN = 64
@@ -46,6 +48,7 @@ def test_the_patch_is_the_upstream_residual(num_queries, blocks):
 def test_apply_installs_the_residual_patch():
     apply_inkling2_patches()
     assert Inkling2BlockAttentionResidual.forward is _block_attention_residual_forward
+    assert warm_inkling2_kernels in kernel_warmups._warmups
 
 
 if __name__ == "__main__":

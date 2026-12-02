@@ -61,7 +61,7 @@ def _head_l2_clip_fwd_kernel(
     tl.store(out_ptr + row * head_dim + ds, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b", "store_gu"])
 def _head_l2_clip_bwd_kernel(
     x_ptr,
     scale_ptr,
@@ -77,9 +77,9 @@ def _head_l2_clip_bwd_kernel(
     threshold,
     log_alpha,
     log_n_floor,
+    store_gu,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
-    STORE_GU: tl.constexpr,
     BD: tl.constexpr,
 ):
     """Exact single-pass backward for (optional scale) -> L2 clip -> (optional log scale)."""
@@ -111,7 +111,7 @@ def _head_l2_clip_bwd_kernel(
     proj = (clip * clip / (threshold * tl.maximum(norm, 1e-12))) * dot
     gu = tl.where(clipped, clip * dy - proj * u, dy)
 
-    if STORE_GU:
+    if store_gu != 0:
         tl.store(gu_ptr + row * head_dim + ds, gu, mask=mask)
     if HAS_SCALE:  # noqa: SIM108
         dx = gu * sc
@@ -134,7 +134,7 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         orig_shape = x.shape
         x_c = x.contiguous()
         sc_c = scale.float().contiguous() if scale is not None else None
-        pos_c = position_ids.contiguous() if position_ids is not None else None
+        pos_c = position_ids.to(torch.int64).contiguous() if position_ids is not None else None
 
         head_dim = orig_shape[-1]
         if sc_c is None and pos_c is None:
@@ -204,10 +204,11 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         dy = grad_out.contiguous()
         need_dsc = sc_c is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(x_c)
+        # Keep gu_ptr's dtype invariant (fp32 whenever HAS_SCALE=True) so trained vs frozen scale share one binary.
         gu = (
             torch.empty((batch * seq_len, num_heads, head_dim), device=x_c.device, dtype=torch.float32)
             if need_dsc
-            else dx
+            else (sc_c if sc_c is not None else dx)
         )
 
         if n_rows > 0:
@@ -228,9 +229,9 @@ class _FusedHeadL2Clip(torch.autograd.Function):
                 threshold,
                 log_alpha,
                 log_n_floor,
+                1 if need_dsc else 0,
                 HAS_SCALE=sc_c is not None,
                 HAS_LOG_SCALE=pos_c is not None,
-                STORE_GU=need_dsc,
                 BD=bd,
                 num_warps=warps,
             )
@@ -389,3 +390,34 @@ class _FusedSigmoidMul(torch.autograd.Function):
 def fused_sigmoid_mul(x: torch.Tensor, gate_logit: torch.Tensor) -> torch.Tensor:
     """Fused ``(x.float() * sigmoid(gate_logit.float())).to(x.dtype)``."""
     return _FusedSigmoidMul.apply(x, gate_logit)
+
+
+def warm_head_l2_clip_kernels(
+    device: torch.device, dtype: torch.dtype, head_dim: int, has_scale: bool, has_log: bool
+) -> None:
+    """Compile the L2-clip kernels at ``head_dim`` (no-op above 256), forward and backward."""
+    if head_dim > 256:
+        return
+    x = torch.zeros(1, 4, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
+    sc = torch.ones(2, head_dim, device=device, dtype=dtype, requires_grad=True) if has_scale else None
+    pos = torch.arange(4, device=device, dtype=torch.int64).unsqueeze(0) if has_log else None
+    out = fused_head_l2_clip(x, 1.0, scale=sc, position_ids=pos, log_alpha=0.1, log_n_floor=1.0)
+    inputs = (x, sc) if sc is not None else (x,)
+    torch.autograd.grad(out, inputs, torch.ones_like(out))
+
+
+def warm_unweighted_rmsnorm_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the unweighted RMSNorm kernels at ``width`` (no-op above 256), forward and backward."""
+    if width > 256:
+        return
+    x = torch.zeros(1, 4, 2, width, device=device, dtype=dtype, requires_grad=True)
+    out = fused_unweighted_rmsnorm(x, 1e-6)
+    torch.autograd.grad(out, (x,), torch.ones_like(out))
+
+
+def warm_sigmoid_mul_kernels(device: torch.device, dtype: torch.dtype, gate_dtype: torch.dtype, width: int) -> None:
+    """Compile the sigmoid-mul output-gate kernels at ``width``, forward and backward."""
+    x = torch.zeros(1, 8, width, device=device, dtype=dtype, requires_grad=True)
+    g = torch.zeros(1, 8, width, device=device, dtype=gate_dtype, requires_grad=True)
+    out = fused_sigmoid_mul(x, g)
+    torch.autograd.grad(out, (x, g), torch.ones_like(out))

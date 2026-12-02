@@ -386,5 +386,43 @@ def test_deepseek_v4_rejects_experts_missing_an_activation_attribute(missing):
         EPDeepseekV4MoELayer(_DeepseekV4Block(missing), _ep_config())
 
 
+@pytest.mark.parametrize("missing", ("gate_softcap", "up_softcap", "softcap"))
+def test_inkling2_rejects_experts_missing_softcap_attributes(missing):
+    """A missing softcap must fail at construction instead of falling back silently to an eager combine."""
+
+    class _Inkling2Gate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(E, H))
+            self.register_buffer("e_score_correction_bias", torch.zeros(E))
+            self.routed_scaling_factor = 2.5
+            self.score_fn = torch.sigmoid
+
+    class _Inkling2Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = E
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * M, H))
+            self.down_proj = nn.Parameter(torch.randn(E, H, M))
+            gate_sc = SimpleNamespace() if missing == "softcap" else SimpleNamespace(softcap=4.0)
+            up_sc = SimpleNamespace(softcap=25.0)
+            attrs = {}
+            if missing != "gate_softcap":
+                attrs["gate_softcap"] = gate_sc
+            if missing != "up_softcap":
+                attrs["up_softcap"] = up_sc
+            self.act_fn = SimpleNamespace(**attrs)
+
+    class _Inkling2Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = _Inkling2Gate()
+            self.experts = _Inkling2Experts()
+            self.top_k = K
+
+    with pytest.raises(AttributeError, match=missing):
+        EPInkling2MoELayer(_Inkling2Block(), _ep_config())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
