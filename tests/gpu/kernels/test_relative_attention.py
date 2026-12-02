@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """The relative-bias and sink attention kernels against the dense form in fp64: output and every gradient over head
-geometries, lengths off and on the tile grid, padding, packed documents and sink extremes; every bias-gradient entry
-written once; bit-for-bit repeats across runs, grad modes and reentrant checkpointing; batch offsets past 2**31; and
-from empty caches, four binaries and no compile after the first calls."""
+geometries, lengths off and on the tile grid, padding, packed documents and sink extremes; a backward that is the
+autograd thread's first CUDA call; every bias-gradient entry written once; bit-for-bit repeats across runs, grad modes
+and reentrant checkpointing; batch offsets past 2**31; and from empty caches, four binaries and no compile after."""
 
 from typing import NamedTuple
 
@@ -151,6 +151,16 @@ def _mini_call(batch: int, length: int, *, seed: int = 0):
     return inputs, mask, cotangent, MINI_FULL.head_dim**-0.5
 
 
+def test_a_backward_that_is_the_autograd_threads_first_cuda_call() -> None:
+    """The autograd engine's device thread makes its CUDA context current only at its first runtime call, and Triton
+    encodes the backward's TMA descriptors through the driver API before that. Runs before any other backward of the
+    process, or the thread already holds its context."""
+    inputs, mask, cotangent, scale = _mini_call(1, 300)
+    leaves = [t.detach().requires_grad_() for t in inputs.values()]
+    grads = torch.autograd.grad(relative_sink_attention(*leaves, mask, scale), leaves, cotangent.to(torch.bfloat16))
+    assert all(torch.isfinite(grad).all() for grad in grads)
+
+
 def test_every_bias_gradient_entry_is_written() -> None:
     """Under deterministic algorithms every ``torch.empty`` comes back NaN-filled, so an entry no store reaches stays
     NaN. Slot ``u`` of row ``i`` is key ``i - 1023 + u``, out of reach below key 0."""
@@ -237,6 +247,7 @@ def test_four_binaries_and_no_compile_after_the_first_calls() -> None:
 @gpu_test_main(exact_world_size=1, prefix="relative_attention", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
+    record_check(checks, "first_cuda_call_backward", test_a_backward_that_is_the_autograd_threads_first_cuda_call)
     record_check(checks, "matches_dense_fp64", test_matches_the_dense_form_in_fp64)
     record_check(checks, "every_bias_gradient_written", test_every_bias_gradient_entry_is_written)
     record_check(checks, "repeats_bit_for_bit", test_repeats_bit_for_bit)
