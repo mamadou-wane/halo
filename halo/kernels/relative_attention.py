@@ -541,6 +541,9 @@ class _RelativeSinkAttention(torch.autograd.Function):
     def backward(ctx, grad_output):
         query, key, value, bias, sinks, first, valid, pad_free, exact, lse = ctx.saved_tensors
         batch, seq_len, heads, _ = query.shape
+        # Triton encodes host TMA descriptors through the driver API, which needs a current CUDA context. The autograd
+        # engine's device thread makes it current only at its first runtime call, which this backward may be.
+        torch.cuda.current_stream(query.device).query()
         grad_output = grad_output.contiguous()
         grad_query, grad_key, grad_value, grad_bias, grad_sinks = (
             torch.empty_like(t) for t in (query, key, value, bias, sinks)
