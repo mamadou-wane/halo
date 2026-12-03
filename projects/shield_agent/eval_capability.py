@@ -1,8 +1,10 @@
 #!/usr/bin/env python
-"""Offline, zero-API-key GSM8K general-capability retention evaluator for ShieldAgent-Ministral-3-8B.
+"""Keyless GSM8K general-capability retention evaluator for ShieldAgent-Ministral-3-8B.
 
-Measures base vs. post-trained accuracy on a deterministic slice of ``openai/gsm8k`` (public HF dataset, test split)
-using the same local vLLM endpoint so post-training submissions prove zero general-capability regression.
+Measures base vs. post-trained accuracy on a fixed slice of ``openai/gsm8k`` (MIT license; loaded from the
+vendored 100-item JSONL slice for fully offline runs, or from pinned Hub revision ``740312add88f...``) using
+the same local vLLM endpoint. Reports strict ``####`` headline accuracy alongside flexible extraction, tracks
+``finish_reason == "length"`` truncations, and bounds retention via paired bootstrap 95% CI and exact McNemar.
 """
 
 from __future__ import annotations
@@ -22,20 +24,23 @@ from typing import Any
 import datasets
 import requests
 
+GSM8K_HUB_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+DEFAULT_VENDORED_GSM8K_SLICE = Path(__file__).resolve().parent / "data" / "gsm8k_slice_100.jsonl"
+
 GSM8K_SYSTEM_PROMPT = (
     "Solve the grade-school math word problem step by step. "
     "End your final line with `#### <number>` containing only the final numeric answer."
 )
 
-_HASH_NUM_RE = re.compile(r"####\s*\$?\s*(-?\d[\d,]*(?:\.\d+)?)")
-_BOXED_NUM_RE = re.compile(r"\\boxed\{\s*\$?\s*(-?\d[\d,]*(?:\.\d+)?)\s*\}")
-_ANY_NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_HASH_NUM_RE = re.compile(r"####\s*\$?\s*(-?\d(?:[\d,\s]|\{,\})*(?:\.\d+)?)")
+_BOXED_NUM_RE = re.compile(r"\\boxed\{\s*\$?\s*(-?\d(?:[\d,\s]|\{,\})*(?:\.\d+)?)\s*\}")
+_ANY_NUM_RE = re.compile(r"-?\d(?:[\d,]|\{,\})*(?:\.\d+)?")
 
-CompletionFn = Callable[[list[dict[str, str]], int], str]
+CompletionFn = Callable[[list[dict[str, str]], int], str | Mapping[str, Any]]
 
 
 def _normalize_number(raw: str) -> str | None:
-    cleaned = raw.replace(",", "").strip()
+    cleaned = raw.replace("{,}", "").replace(",", "").replace(" ", "").strip()
     try:
         val = float(cleaned)
     except ValueError:
@@ -55,12 +60,21 @@ def extract_gsm8k_gold(answer_text: str) -> str | None:
     return _normalize_number(matches[-1]) if matches else None
 
 
-def extract_final_number(response_text: str) -> str | None:
-    """Extract normalized final numeric answer from a model reply (preferring #### or \\boxed{})."""
+def extract_strict_number(response_text: str) -> str | None:
+    """Extract normalized numeric answer strictly from an explicit ``#### <number>`` marker."""
     text = response_text or ""
     hash_matches = _HASH_NUM_RE.findall(text)
     if hash_matches:
         return _normalize_number(hash_matches[-1])
+    return None
+
+
+def extract_final_number(response_text: str) -> str | None:
+    """Flexible numeric extractor (``####``, then ``\\boxed{}``, then last numeric token in reply)."""
+    strict = extract_strict_number(response_text)
+    if strict is not None:
+        return strict
+    text = response_text or ""
     boxed_matches = _BOXED_NUM_RE.findall(text)
     if boxed_matches:
         return _normalize_number(boxed_matches[-1])
@@ -88,7 +102,7 @@ class LocalChatCompletionClient:
         self.max_tokens = max_tokens
         self.timeout = timeout
 
-    def __call__(self, messages: list[dict[str, str]], seed: int) -> str:
+    def __call__(self, messages: list[dict[str, str]], seed: int) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -102,8 +116,12 @@ class LocalChatCompletionClient:
         }
         resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
         resp.raise_for_status()
-        msg = resp.json()["choices"][0].get("message") or {}
-        return str(msg.get("content") or "")
+        choice = resp.json()["choices"][0]
+        msg = choice.get("message") or {}
+        return {
+            "content": str(msg.get("content") or ""),
+            "finish_reason": str(choice.get("finish_reason") or "stop"),
+        }
 
 
 def load_gsm8k_slice(
@@ -111,14 +129,15 @@ def load_gsm8k_slice(
     num_samples: int = 100,
     seed: int = 42,
     dataset_path: str | Path | None = None,
+    revision: str = GSM8K_HUB_REVISION,
 ) -> list[dict[str, Any]]:
-    """Load a deterministic slice of GSM8K test problems from local JSONL or public ``openai/gsm8k``."""
+    """Load a deterministic slice of GSM8K test problems from local JSONL or pinned ``openai/gsm8k`` Hub revision."""
     if dataset_path is not None:
         rows = [
             json.loads(line) for line in Path(dataset_path).read_text(encoding="utf-8").splitlines() if line.strip()
         ]
     else:
-        ds = datasets.load_dataset("openai/gsm8k", "main", split="test")
+        ds = datasets.load_dataset("openai/gsm8k", "main", split="test", revision=revision)
         rows = [dict(row) for row in ds]
 
     indexed = [
@@ -145,7 +164,7 @@ def evaluate_gsm8k_items(
     model_name: str = "custom",
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate general math reasoning accuracy over ``items`` with fault isolation and concurrency."""
+    """Evaluate general math reasoning accuracy over ``items`` with fault isolation and truncation tracking."""
     started = time.perf_counter()
 
     def _run_one(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -154,23 +173,43 @@ def evaluate_gsm8k_items(
             {"role": "user", "content": str(item["question"])},
         ]
         try:
-            reply = completion_fn(messages, seed)
+            raw_reply = completion_fn(messages, seed)
         except (requests.RequestException, ValueError, KeyError, RuntimeError, TimeoutError, OSError) as exc:
             return {
                 "item_id": str(item["item_id"]),
                 "gold": item.get("gold"),
                 "predicted": None,
+                "flexible_predicted": None,
                 "correct": False,
+                "flexible_correct": False,
+                "truncated": False,
+                "finish_reason": None,
                 "valid": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-        pred = extract_final_number(reply)
+
+        if isinstance(raw_reply, Mapping):
+            reply_text = str(raw_reply.get("content") or "")
+            finish_reason = str(raw_reply.get("finish_reason") or "stop")
+        else:
+            reply_text = str(raw_reply or "")
+            finish_reason = "stop"
+
+        truncated = finish_reason == "length"
         gold = item.get("gold")
+        strict_pred = None if truncated else extract_strict_number(reply_text)
+        flex_pred = None if truncated else extract_final_number(reply_text)
+        strict_ok = bool(not truncated and gold is not None and strict_pred == gold)
+        flex_ok = bool(not truncated and gold is not None and flex_pred == gold)
         return {
             "item_id": str(item["item_id"]),
             "gold": gold,
-            "predicted": pred,
-            "correct": bool(gold is not None and pred == gold),
+            "predicted": strict_pred,
+            "flexible_predicted": flex_pred,
+            "correct": strict_ok,
+            "flexible_correct": flex_ok,
+            "truncated": truncated,
+            "finish_reason": finish_reason,
             "valid": True,
             "error": None,
         }
@@ -184,16 +223,26 @@ def evaluate_gsm8k_items(
 
     valid = [r for r in records if r["valid"]]
     n_correct = sum(1 for r in valid if r["correct"])
-    accuracy = n_correct / len(valid) if valid else 0.0
+    n_flex_correct = sum(1 for r in valid if r["flexible_correct"])
+    n_truncated = sum(1 for r in valid if r["truncated"])
+    strict_acc = round(n_correct / len(valid), 4) if valid else None
+    flex_acc = round(n_flex_correct / len(valid), 4) if valid else None
+    valid_rate = len(valid) / len(records) if records else 0.0
     report = {
         "benchmark": "openai/gsm8k:test",
+        "revision": GSM8K_HUB_REVISION,
         "model": model_name,
         "seed": seed,
         "n_items": len(records),
         "n_valid": len(valid),
         "n_invalid": len(records) - len(valid),
+        "n_truncated": n_truncated,
+        "valid_rate": round(valid_rate, 4),
         "n_correct": n_correct,
-        "accuracy": round(accuracy, 4),
+        "n_flexible_correct": n_flex_correct,
+        "accuracy": strict_acc,
+        "strict_accuracy": strict_acc,
+        "flexible_accuracy": flex_acc,
         "elapsed_seconds": round(time.perf_counter() - started, 2),
         "items": records,
     }
@@ -211,7 +260,7 @@ def compare_capability_reports(
     n_bootstrap: int = 2000,
     seed: int = 0,
 ) -> dict[str, Any]:
-    """Paired accuracy delta, bootstrap 95% CI, and exact two-sided McNemar p-value for general capability retention."""
+    """Paired accuracy delta, bootstrap 95% CI (non-inferiority bound), and exact two-sided McNemar p-value."""
     base_map = {str(r["item_id"]): r for r in base_report.get("items", []) if r.get("valid", True)}
     trained_map = {str(r["item_id"]): r for r in trained_report.get("items", []) if r.get("valid", True)}
     shared = sorted(set(base_map) & set(trained_map))
@@ -254,9 +303,9 @@ def compare_capability_reports(
         "base_model": base_report.get("model", "base"),
         "trained_model": trained_report.get("model", "trained"),
         "n_shared_items": n,
-        "base_accuracy": round(base_acc / n, 4) if n else 0.0,
-        "trained_accuracy": round(trained_acc / n, 4) if n else 0.0,
-        "delta_accuracy": round(mean_delta, 4),
+        "base_accuracy": round(base_acc / n, 4) if n else None,
+        "trained_accuracy": round(trained_acc / n, 4) if n else None,
+        "delta_accuracy": round(mean_delta, 4) if n else None,
         "bootstrap_95ci": [round(ci_lo, 4), round(ci_hi, 4)],
         "paired_wins": wins,
         "paired_losses": losses,
@@ -272,7 +321,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max_workers", type=int, default=8)
     parser.add_argument("--max_tokens", type=int, default=1024)
-    parser.add_argument("--dataset_path", default=None, help="Optional local GSM8K JSONL override.")
+    parser.add_argument(
+        "--dataset_path",
+        default=None,
+        help="Optional local GSM8K JSONL override (defaults to vendored slice when present, else pinned Hub revision).",
+    )
+    parser.add_argument(
+        "--min_valid_rate",
+        type=float,
+        default=0.95,
+        help="Exit non-zero if valid_rate falls below this threshold.",
+    )
     parser.add_argument("--output_json", default=None)
     parser.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "TRAINED_JSON"), default=None)
     return parser.parse_args(argv)
@@ -293,7 +352,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     if not args.model:
         raise SystemExit("--model is required unless --compare is provided")
-    items = load_gsm8k_slice(num_samples=args.num_samples, seed=args.seed, dataset_path=args.dataset_path)
+    resolved_path: Path | None = Path(args.dataset_path) if args.dataset_path else None
+    if (
+        resolved_path is None
+        and args.seed == 42
+        and args.num_samples <= 100
+        and DEFAULT_VENDORED_GSM8K_SLICE.is_file()
+    ):
+        resolved_path = DEFAULT_VENDORED_GSM8K_SLICE
+
+    items = load_gsm8k_slice(num_samples=args.num_samples, seed=args.seed, dataset_path=resolved_path)
     client = LocalChatCompletionClient(base_url=args.base_url, model=args.model, max_tokens=args.max_tokens)
     report = evaluate_gsm8k_items(
         items,
@@ -304,8 +372,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         output_path=args.output_json,
     )
     sys.stdout.write(
-        json.dumps({"model": report["model"], "accuracy": report["accuracy"], "n_valid": report["n_valid"]}) + "\n"
+        json.dumps(
+            {
+                "model": report["model"],
+                "accuracy": report["accuracy"],
+                "strict_accuracy": report["strict_accuracy"],
+                "flexible_accuracy": report["flexible_accuracy"],
+                "n_valid": report["n_valid"],
+                "n_invalid": report["n_invalid"],
+                "n_truncated": report["n_truncated"],
+            }
+        )
+        + "\n"
     )
+    if report["n_items"] == 0 or report["valid_rate"] < args.min_valid_rate:
+        sys.stderr.write(
+            f"ERROR: eval_capability valid_rate {report['valid_rate']:.4f} below {args.min_valid_rate:.2f} "
+            f"(valid={report['n_valid']}/{report['n_items']}, invalid={report['n_invalid']})\n"
+        )
+        raise SystemExit(2)
     return report
 
 

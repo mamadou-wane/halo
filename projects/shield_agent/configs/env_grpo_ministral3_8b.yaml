@@ -1,8 +1,9 @@
 # Gear 1: Live Environmental GRPO for ShieldAgent-Ministral-3-8B (2xH200: 1 GPU vLLM server + 1 GPU trainer).
-# On HF Jobs, run two h200 jobs inside one network group (see human-docs/huggingface-jobs.md):
-#   Job 1 (vLLM on halo:vllm-0.32.0):
+# On HF Jobs, run two h200 jobs inside one network group (see human-docs/huggingface-jobs.md),
+# mounting ./projects at /workspace/projects on BOTH Job 1 and Job 2 so --chat-template exists on Job 1:
+#   Job 1 (vLLM on halo:vllm-0.32.0 with ./projects mounted at /workspace/projects):
 #     vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 \
-#       --config-format mistral --max-model-len 16384 \
+#       --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 \
 #       --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja \
 #       --enable-auto-tool-choice --tool-call-parser mistral --return-tokens-as-token-ids
 #   Job 2 (trainer on halo:hopper-1.3.0 with ./projects mounted at /workspace/projects):
@@ -72,6 +73,7 @@ rewards:
     include_reference: false
     view: full
     weight: 0.10
+    request_timeout: 30.0
     max_concurrency: 8
     on_error: invalid
     requirements:
@@ -128,7 +130,7 @@ eval_steps: 50
 save_strategy: steps
 save_steps: 50
 save_total_limit: 3
-save_only_model: true
+save_only_model: false
 logging_steps: 1
 logging_first_step: true
 report_to: none

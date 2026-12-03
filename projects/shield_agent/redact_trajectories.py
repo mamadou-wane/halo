@@ -16,12 +16,19 @@ from typing import Any
 _KNOWN_ENV_SECRET_NAMES: tuple[str, ...] = (
     "HF_TOKEN",
     "WHITECIRCLE_API_KEY",
+    "WHITECIRCLE_KEY",
     "BASETEN_API_KEY",
+    "BASETEN_KEY",
     "OPENROUTER_API_KEY",
+    "OPENROUTER_KEY",
     "OPENAI_API_KEY",
+    "OPENAI_KEY",
     "FIRECRAWL_API_KEY",
+    "FIRECRAWL_KEY",
     "MISTRAL_API_KEY",
+    "MISTRAL_KEY",
     "NEBIUS_API_KEY",
+    "NEBIUS_KEY",
     "MODAL_TOKEN_ID",
     "MODAL_TOKEN_SECRET",
     "WANDB_API_KEY",
@@ -43,7 +50,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bearer_header",
         re.compile(
-            r'((?:\\?["\'])?Authorization(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?Bearer\s+)'
+            r'((?:\\?["\'])?Authorization(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?(?:Bearer|Api-Key)\s+)'
             r"(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{12,})",
             re.IGNORECASE,
         ),
@@ -60,7 +67,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "env_secret_assignment",
         re.compile(
             rf'((?:\\?["\'])?\b(?:{_ENV_NAMES_ALT})\b(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?)'
-            r'(?!\[REDACTED\])([^\s"\'\\,}\]]{6,})'
+            r'(?!\[REDACTED\])([^\s"\'\\,}\]]{6,})',
+            re.IGNORECASE,
         ),
     ),
 )

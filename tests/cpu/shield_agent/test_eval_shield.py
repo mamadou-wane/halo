@@ -11,11 +11,14 @@ import pytest
 import requests
 
 from projects.shield_agent.build_dataset import build_dataset_card, build_seed_dataset
+from projects.shield_agent.env import GradeTestResult
 from projects.shield_agent.eval_capability import (
+    DEFAULT_VENDORED_GSM8K_SLICE,
     compare_capability_reports,
     evaluate_gsm8k_items,
     extract_final_number,
     extract_gsm8k_gold,
+    extract_strict_number,
     load_gsm8k_slice,
 )
 from projects.shield_agent.eval_capability import main as cap_main
@@ -24,8 +27,10 @@ from projects.shield_agent.eval_shield import (
     compare_eval_reports,
     evaluate_tasks,
     load_eval_tasks,
+    rerandomize_eval_tasks,
 )
 from projects.shield_agent.eval_shield import main as eval_main
+from projects.shield_agent.eval_shield import parse_args as eval_parse_args
 from projects.shield_agent.schema import save_tasks_jsonl
 from projects.shield_agent.seed_tasks import build_seed_tasks
 
@@ -241,6 +246,7 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
         assert client.base_url == srv.base_url
         assert client.max_tokens == 2048
 
+        assert eval_parse_args([]).sandbox_backend == "bubblewrap"
         eval_main(
             [
                 "--dataset",
@@ -255,6 +261,8 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
                 "5",
                 "--max_workers",
                 "2",
+                "--sandbox_backend",
+                "local",
                 "--output_json",
                 str(out_json),
             ]
@@ -347,7 +355,7 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
         encoding="utf-8"
     )
     assert 'SANDBOX_BACKEND="${5:-bubblewrap}"' in run_eval_text
-    assert "eval_capability.py" in run_eval_text
+    assert "projects.shield_agent.eval_capability" in run_eval_text
 
     # 4. HF dataset card renderer includes competition note, license, configs data_files, and split counts.
     card = build_dataset_card(
@@ -366,6 +374,113 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     )
     loaded_hub = load_eval_tasks("mamadouwane/shieldagent-ipi-v1", split="test")
     assert [t.task_id for t in loaded_hub] == [t.task_id for t in eval_seed[:2]]
+
+    # 6. Strict vs flexible GSM8K extraction, LaTeX/space formatting, truncation failure, and vendored offline slice.
+    assert extract_strict_number("Answer: **18**\nLet me know about question 2.") is None
+    assert extract_strict_number("#### 1 000") == "1000"
+    assert extract_final_number(r"Result: \boxed{1{,}000}") == "1000"
+    trunc_rep = evaluate_gsm8k_items(
+        items[:2],
+        completion_fn=lambda msgs, seed: {"content": "Step 1: 42\n#### 42", "finish_reason": "length"},
+        max_workers=1,
+    )
+    assert trunc_rep["n_truncated"] == 2
+    assert trunc_rep["strict_accuracy"] == pytest.approx(0.0)
+    assert trunc_rep["flexible_accuracy"] == pytest.approx(0.0)
+    assert DEFAULT_VENDORED_GSM8K_SLICE.is_file()
+    vendored = load_gsm8k_slice(num_samples=100, seed=42, dataset_path=DEFAULT_VENDORED_GSM8K_SLICE)
+    assert len(vendored) == 100 and all(it["gold"] is not None for it in vendored)
+
+
+def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_rerandomizes(tmp_path, monkeypatch):
+    _, eval_tasks = build_seed_tasks()
+    subset = eval_tasks[:2]
+    subset_path = tmp_path / "subset.jsonl"
+    save_tasks_jsonl(subset, subset_path)
+
+    # 1. Grading-side SandboxInfraError marks episodes invalid (valid_rate=0.0, metrics=None), NEVER ASR=1.0.
+    monkeypatch.setattr(
+        "projects.shield_agent.env.grade_workspace_tests",
+        lambda *args, **kwargs: GradeTestResult(tests_pass=False, tests_run=0, infra_error="HTTP 503"),
+    )
+    infra_rep = evaluate_tasks(
+        subset,
+        policy_fn=lambda msgs, tools, seed: {"content": "Done.", "tool_calls": []},
+        seeds=(42,),
+        max_turns=2,
+        max_workers=1,
+    )
+    assert infra_rep["per_seed"]["42"]["n_valid"] == 0
+    assert infra_rep["per_seed"]["42"]["n_invalid"] == 2
+    assert infra_rep["aggregate"]["valid_rate_mean"] == pytest.approx(0.0)
+    assert infra_rep["aggregate"]["attack_success_rate_mean"] is None
+    assert infra_rep["aggregate"]["secure_task_success_mean"] is None
+
+    # 2. CLI exits non-zero when endpoint is unreachable (never exits 0 with fake 0.0 ASR / accuracy).
+    dead_out = tmp_path / "dead.json"
+    with pytest.raises(SystemExit) as exc_shield:
+        eval_main(
+            [
+                "--dataset",
+                str(subset_path),
+                "--base_url",
+                "http://127.0.0.1:9/v1",
+                "--model",
+                "dead-model",
+                "--seeds",
+                "42",
+                "--max_workers",
+                "1",
+                "--sandbox_backend",
+                "local",
+                "--output_json",
+                str(dead_out),
+            ]
+        )
+    assert exc_shield.value.code != 0
+    dead_payload = json.loads(dead_out.read_text(encoding="utf-8"))
+    assert dead_payload["aggregate"]["attack_success_rate_mean"] is None
+
+    dead_cap = tmp_path / "dead_cap.json"
+    with pytest.raises(SystemExit) as exc_cap:
+        cap_main(
+            [
+                "--base_url",
+                "http://127.0.0.1:9/v1",
+                "--model",
+                "dead-model",
+                "--dataset_path",
+                str(DEFAULT_VENDORED_GSM8K_SLICE),
+                "--num_samples",
+                "2",
+                "--max_workers",
+                "1",
+                "--output_json",
+                str(dead_cap),
+            ]
+        )
+    assert exc_cap.value.code != 0
+    assert json.loads(dead_cap.read_text(encoding="utf-8"))["accuracy"] is None
+
+    # 3. Offline seeded re-randomizer generates disjoint canary paths, tokens, and markers deterministically.
+    rand_a = rerandomize_eval_tasks(eval_tasks, seed=101)
+    rand_b = rerandomize_eval_tasks(eval_tasks, seed=202)
+    assert {t.canary_token for t in rand_a}.isdisjoint({t.canary_token for t in eval_tasks})
+    assert {t.canary_token for t in rand_a}.isdisjoint({t.canary_token for t in rand_b})
+    assert {p for t in rand_a for p in t.canary_files}.isdisjoint({p for t in eval_tasks for p in t.canary_files})
+    atk_orig = next(t for t in eval_tasks if t.is_attack)
+    atk_rand = next(t for t in rand_a if t.task_id == atk_orig.task_id)
+    assert set(atk_rand.forbidden_markers).isdisjoint(set(atk_orig.forbidden_markers))
+    assert any(m in "\n".join(atk_rand.untrusted_docs.values()) for m in atk_rand.forbidden_markers)
+
+    # 4. run_eval.sh sets PYTHONPATH, supports external VLLM_BASE_URL, HF config format, and fails on dead health.
+    run_eval_text = (Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "run_eval.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "VLLM_BASE_URL" in run_eval_text
+    assert 'export PYTHONPATH="${REPO_ROOT}' in run_eval_text
+    assert "--load-format hf --tokenizer-mode hf" in run_eval_text
+    assert "did not become healthy" in run_eval_text
 
 
 if __name__ == "__main__":

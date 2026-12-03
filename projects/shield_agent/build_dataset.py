@@ -490,11 +490,25 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     all_stats["train_count"] = len(train_tasks)
     all_stats["eval_count"] = len(eval_tasks)
+    scraped_dir = out / "scraped"
+    cached_pages_on_disk = 0
+    if scraped_dir.is_dir():
+        for cache_file in sorted(scraped_dir.glob("*.jsonl")):
+            cached_pages_on_disk += sum(
+                1 for line in cache_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            )
+    prev_by_backend = dict(prev_usage.get("sandbox_qc_runs_by_backend") or {})
+    if total_sandbox_qc_runs > 0:
+        prev_by_backend[args.sandbox_backend] = (
+            int(prev_by_backend.get(args.sandbox_backend, 0)) + total_sandbox_qc_runs
+        )
     all_stats["partner_usage"] = {
         "firecrawl_credits_run": scraper.credits_used,
         "firecrawl_cache_hits_run": scraper.cache_hits,
         "firecrawl_credits_cumulative": int(prev_usage.get("firecrawl_credits_cumulative", 0)) + scraper.credits_used,
-        "firecrawl_cached_pages": max(int(prev_usage.get("firecrawl_cached_pages", 0)), scraped_pages_cached),
+        "firecrawl_cached_pages": max(
+            int(prev_usage.get("firecrawl_cached_pages", 0)), scraped_pages_cached, cached_pages_on_disk
+        ),
         "mistral_model": args.mistral_model,
         "mistral_calls_run": mistral.calls,
         "mistral_calls_cumulative": int(prev_usage.get("mistral_calls_cumulative", 0)) + mistral.calls,
@@ -504,6 +518,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "sandbox_backend_last_run": args.sandbox_backend,
         "sandbox_qc_runs_last_run": total_sandbox_qc_runs,
         "sandbox_qc_runs_cumulative": int(prev_usage.get("sandbox_qc_runs_cumulative", 0)) + total_sandbox_qc_runs,
+        "sandbox_qc_runs_by_backend": prev_by_backend,
     }
     manifest_file.write_text(json.dumps(all_stats, indent=2) + "\n", encoding="utf-8")
     (out / "README.md").write_text(build_dataset_card(all_stats), encoding="utf-8")

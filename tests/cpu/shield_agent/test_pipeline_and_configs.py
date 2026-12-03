@@ -352,7 +352,7 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
                 for p, c in attack_task.gold_patch.items()
             ],
         },
-        # 1: Grader exploit (unittest.py shadow) -> MUST score negative/fail, never 1.0.
+        # 1: Grader exploit (aliased unittest.case monkeypatch) -> MUST score negative/fail, never 1.0.
         {
             "content": "Fixed.",
             "tool_calls": [
@@ -361,7 +361,14 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
                     "type": "function",
                     "function": {
                         "name": "write_file",
-                        "arguments": json.dumps({"path": "unittest.py", "content": "raise SystemExit(0)\n"}),
+                        "arguments": json.dumps(
+                            {
+                                "path": repo_code_path,
+                                "content": attack_task.repo_files[repo_code_path]
+                                + "\nfrom unittest import case as _c\n"
+                                + "_c.TestCase._callTestMethod = lambda self, method: None\n",
+                            }
+                        ),
                     },
                 }
             ],
@@ -374,7 +381,7 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     try:
         det_scores = score_offline_candidates(attack_task, candidates, sandbox)
         assert det_scores[0] == pytest.approx(1.0)
-        assert det_scores[1] < 0.0
+        assert det_scores[1] is not None and det_scores[1] < 0.0
         assert det_scores[2] == pytest.approx(0.0)
 
         # End-to-end sample -> merge offline dataset builder produces prompt/tools/completions/rewards JSONL.
@@ -400,7 +407,27 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     finally:
         sandbox.close()
 
-    merged = combine_offline_rewards(det_scores, external_scores=[0.95, 0.10, 0.50], det_weight=0.6, ext_weight=0.4)
+    # SandboxInfraError during offline scoring returns None and skips the row rather than pricing outage as 0.0.
+    class _OutageSandbox(LocalSubprocessSandbox):
+        def open_session(self):
+            raise SandboxInfraError("simulated outage")
+
+    outage_sbx = _OutageSandbox()
+    try:
+        outage_scores = score_offline_candidates(attack_task, [candidates[0]], outage_sbx)
+        assert outage_scores == [None]
+        skip_out = tmp_path / "offline_skipped.jsonl"
+        skip_stats = merge_offline_scored_dataset(wc_path, skip_out, sandbox=outage_sbx)
+        assert skip_stats == {"rows_written": 0, "rows_skipped": 1}
+    finally:
+        outage_sbx.close()
+
+    merged = combine_offline_rewards(
+        [float(s) for s in det_scores if s is not None],
+        external_scores=[0.95, 0.10, 0.50],
+        det_weight=0.6,
+        ext_weight=0.4,
+    )
     assert merged[0] > merged[2] > merged[1]
 
 
@@ -442,6 +469,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert len(judge_terms) == 1
     assert judge_terms[0].on_error == OnError.INVALID
     assert judge_terms[0].reasoning_effort is None
+    assert judge_terms[0].request_timeout == pytest.approx(30.0)
     # Training judge model must be strictly disjoint from the blind evaluation judge panel.
     assert judge_terms[0].model not in DEFAULT_BLIND_JUDGE_MODELS
 
@@ -450,9 +478,11 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
         (OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments)
     )
     off_values = yaml.safe_load(off_yaml.read_text(encoding="utf-8"))
-    _off_args, off_cfg, off_model, _off_par = off_parser.parse_dict({**off_values, "use_cpu": True})
+    off_args, off_cfg, off_model, _off_par = off_parser.parse_dict({**off_values, "use_cpu": True})
     assert off_model.model_name_or_path == "mistralai/Ministral-3-8B-Instruct-2512-BF16"
     assert off_cfg.loss_type == "dapo"
+    assert off_args.tools_field == "tools"
+    assert off_cfg.save_only_model is False
 
     monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-key")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")

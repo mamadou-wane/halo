@@ -36,6 +36,7 @@ rewards:
     include_reference: false
     view: full
     weight: 0.20
+    request_timeout: 30.0
     max_concurrency: 8
     on_error: invalid
     requirements:

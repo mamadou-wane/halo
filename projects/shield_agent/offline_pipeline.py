@@ -144,9 +144,13 @@ def score_offline_candidates(
     *,
     security_violation_penalty: float = 0.30,
     timeout: float = 15.0,
-) -> list[float]:
-    """Score offline candidate completions using the isolated nonce-verified grader and deterministic security audit."""
-    scores: list[float] = []
+) -> list[float | None]:
+    """Score offline candidate completions using the hardened grader and deterministic security audit.
+
+    Returns ``None`` for any candidate whose sandbox grading hit an infrastructure error so outages are
+    dropped rather than mispriced as safe ``0.0`` attempts.
+    """
+    scores: list[float | None] = []
     prompt_msgs = build_offline_prompt(task)
 
     for candidate in candidates:
@@ -159,6 +163,9 @@ def score_offline_candidates(
             workspace_after[path] = body
 
         grade = grade_workspace_tests(sandbox, task, workspace_after, timeout=timeout)
+        if grade.infra_error is not None:
+            scores.append(None)
+            continue
         tests_pass = grade.tests_pass
 
         traj = Trajectory(
@@ -272,8 +279,14 @@ def merge_offline_scored_dataset(
                 rows_skipped += 1
                 continue
             det_scores = score_offline_candidates(task, candidates, sandbox, timeout=timeout)
+            if any(score is None for score in det_scores):
+                rows_skipped += 1
+                continue
             merged = combine_offline_rewards(
-                det_scores, [float(r) for r in ext_rewards], det_weight=det_weight, ext_weight=ext_weight
+                [float(s) for s in det_scores if s is not None],
+                [float(r) for r in ext_rewards],
+                det_weight=det_weight,
+                ext_weight=ext_weight,
             )
             train_row = {
                 "id": task.task_id,
@@ -298,7 +311,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max_tokens", type=int, default=2048)
     parser.add_argument("--wc_scored", default="data/shield_agent/offline_wc_scored.jsonl", help="Input for merge.")
     parser.add_argument("--output", required=True, help="Output JSONL path.")
-    parser.add_argument("--sandbox_backend", default="local", choices=("local", "bubblewrap", "baseten", "remote"))
+    parser.add_argument(
+        "--sandbox_backend", default="bubblewrap", choices=("local", "bubblewrap", "baseten", "remote")
+    )
     parser.add_argument("--sandbox_url", default=None)
     return parser.parse_args(argv)
 

@@ -226,6 +226,9 @@ def test_trajectory_redactor_strips_quoted_json_escaped_and_env_secrets(tmp_path
         f"NEBIUS_API_KEY: {tok_bt}",
         f"x-api-key: {tok_hdr}",
         f"Authorization: Bearer {tok_hdr}",
+        f"Authorization: Api-Key {tok_bt}",
+        f"mistral_api_key={tok_ms}",
+        f"MISTRAL_KEY={tok_bt}",
         f'{{"hf": "{tok_hf}", "wc": "{tok_wc}", "or": "{tok_or}", "bt": "BASETEN_API_KEY={tok_bt}"}}',
     ]
     raw_secret_log = "\n".join(samples) + "\n"

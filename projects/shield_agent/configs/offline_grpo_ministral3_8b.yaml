@@ -11,6 +11,7 @@ force_chat_template: true
 dataset:
   - data/shield_agent/offline_scored.jsonl
 test_size: 0.05
+tools_field: tools
 
 loss_type: dapo
 initial_min_log_prob: -0.5
@@ -40,7 +41,7 @@ save_steps: 50
 eval_strategy: steps
 eval_steps: 50
 save_total_limit: 3
-save_only_model: true
+save_only_model: false
 
 logging_steps: 1
 logging_first_step: true
