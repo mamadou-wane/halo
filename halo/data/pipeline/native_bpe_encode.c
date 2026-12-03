@@ -55,7 +55,6 @@ static void hs_free(HeapScratch *hs) {
     i32_free(&hs->next);
     u8_free(&hs->alive);
     free(hs->heap);
-    i32_free(&hs->touched);
 }
 
 static inline void hs_push(HeapScratch *hs, HeapItem it) {
@@ -98,28 +97,22 @@ static inline void bpe_short(const BpeModel *m, int32_t *syms, size_t *n_ptr) {
     size_t n = *n_ptr;
     while (n >= 2) {
         uint32_t best_rank = UINT32_MAX;
-        int32_t best_a = -1, best_b = -1, best_merged = -1;
+        size_t best_i = 0;
+        int32_t best_merged = -1;
         for (size_t i = 0; i + 1 < n; ++i) {
             uint32_t rank;
             int32_t merged;
             if (merges_find(&m->merges, syms[i], syms[i + 1], &rank, &merged) && rank < best_rank) {
                 best_rank = rank;
-                best_a = syms[i];
-                best_b = syms[i + 1];
+                best_i = i;
                 best_merged = merged;
             }
         }
         if (best_rank == UINT32_MAX) break;
-        size_t w = 0;
-        for (size_t i = 0; i < n;) {
-            if (i + 1 < n && syms[i] == best_a && syms[i + 1] == best_b) {
-                syms[w++] = best_merged;
-                i += 2;
-            } else {
-                syms[w++] = syms[i++];
-            }
-        }
-        n = w;
+        /* One merge at the lowest (rank, pos), as HF's Word::merge_all (see bpe_short_hot). */
+        syms[best_i] = best_merged;
+        --n;
+        for (size_t i = best_i + 1; i < n; ++i) syms[i] = syms[i + 1];
     }
     *n_ptr = n;
 }
@@ -149,44 +142,29 @@ void bpe_heap_run(const BpeModel *m, HeapScratch *hs) {
             hs_push(hs, it);
         }
     }
+    /* One merge per pop, new neighbour pairs pushed at once, as HF's Word::merge_all: a pair made by this merge may
+       rank below pairs still queued (see bpe_short_hot). */
     while (hs->heap_len > 0) {
-        uint32_t cur_rank = (uint32_t)(hs->heap[0].rank_pos >> 32);
-        hs->touched.len = 0;
-        while (hs->heap_len > 0 && (uint32_t)(hs->heap[0].rank_pos >> 32) == cur_rank) {
-            HeapItem it = hs_pop(hs);
-            int32_t i = (int32_t)(it.rank_pos & 0xFFFFFFFFu);
-            if (!alive[i]) continue;
-            int32_t j = next[i];
-            if (j < 0 || !alive[j] || syms[i] != it.a || syms[j] != it.b) continue;
-            syms[i] = it.merged;
-            alive[j] = 0;
-            int32_t k = next[j];
-            next[i] = k;
-            if (k >= 0) prev[k] = i;
-            i32_push(&hs->touched, i);
+        HeapItem it = hs_pop(hs);
+        int32_t i = (int32_t)(it.rank_pos & 0xFFFFFFFFu);
+        if (!alive[i]) continue;
+        int32_t j = next[i];
+        if (j < 0 || !alive[j] || syms[i] != it.a || syms[j] != it.b) continue;
+        syms[i] = it.merged;
+        alive[j] = 0;
+        int32_t k = next[j];
+        next[i] = k;
+        if (k >= 0) prev[k] = i;
+        uint32_t rank;
+        int32_t merged;
+        int32_t p = prev[i];
+        if (p >= 0 && merges_find(&m->merges, syms[p], syms[i], &rank, &merged)) {
+            HeapItem np = {(((uint64_t)rank) << 32) | (uint32_t)p, merged, syms[p], syms[i]};
+            hs_push(hs, np);
         }
-        for (size_t t = 0; t < hs->touched.len; ++t) {
-            int32_t i = hs->touched.data[t];
-            if (!alive[i]) continue;
-            if (prev[i] >= 0) {
-                int32_t p = prev[i];
-                int32_t q = next[p];
-                uint32_t rank;
-                int32_t merged;
-                if (q >= 0 && merges_find(&m->merges, syms[p], syms[q], &rank, &merged)) {
-                    HeapItem it = {(((uint64_t)rank) << 32) | (uint32_t)p, merged, syms[p], syms[q]};
-                    hs_push(hs, it);
-                }
-            }
-            if (next[i] >= 0) {
-                int32_t q = next[i];
-                uint32_t rank;
-                int32_t merged;
-                if (merges_find(&m->merges, syms[i], syms[q], &rank, &merged)) {
-                    HeapItem it = {(((uint64_t)rank) << 32) | (uint32_t)i, merged, syms[i], syms[q]};
-                    hs_push(hs, it);
-                }
-            }
+        if (k >= 0 && merges_find(&m->merges, syms[i], syms[k], &rank, &merged)) {
+            HeapItem nn = {(((uint64_t)rank) << 32) | (uint32_t)i, merged, syms[i], syms[k]};
+            hs_push(hs, nn);
         }
     }
     size_t w = 0;

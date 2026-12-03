@@ -1202,5 +1202,115 @@ def test_threaded_hf_fallback_path_and_high_fallback_warning(monkeypatch, caplog
         bulk_tok_mod._warned_fallbacks.update(orig_warned)
 
 
+def test_native_bpe_matches_hf_on_out_of_order_merges_across_short_and_heap_paths():
+    """Out-of-order merge tables (Inkling-2 / tiktoken-converted, Gemma-4 space runs) must match HF one-merge-at-a-time
+    order across bpe_short_hot (len <= 64), bpe_word_small (SentencePiece len <= 64), and bpe_word_heap (len > 64)."""
+    # 1. Byte-level BPE (exercises bpe_short_hot for len <= 64 and bpe_word_heap for len > 64).
+    alphabet = _byte_level_alphabet()
+    vocab = {ch: i for i, ch in enumerate(alphabet)}
+    for sym in ("aa", "aaa", "aaaa", ">>", ">>>", ">>>>", "\u0120\u0120", "\u0120\u0120\u0120", "\u0120" * 4):
+        vocab[sym] = len(vocab)
+    # Deliberately out-of-order ranks: (aa, a) ranks BELOW (a, a), and (>>, >) ranks BELOW (>, >),
+    # so merging every occurrence of the best pair at once produces different token IDs than HF's Word::merge_all.
+    merges = [
+        ("aa", "a"),
+        ("a", "a"),
+        ("aa", "aa"),
+        (">>", ">"),
+        (">", ">"),
+        (">>", ">>"),
+        ("\u0120\u0120", "\u0120"),
+        ("\u0120", "\u0120"),
+        ("\u0120\u0120", "\u0120\u0120"),
+    ]
+    bl_model = BPE(vocab=vocab, merges=merges)
+    bl_backend = Tokenizer(bl_model)
+    bl_backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_PAT_CL100K), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    bl_backend.add_special_tokens(["<|endoftext|>"])
+    bl_tok = PreTrainedTokenizerFast(tokenizer_object=bl_backend, eos_token="<|endoftext|>")
+
+    probes = [
+        "aaaaa",
+        " >>>>>>",
+        " >>>>>",
+        "a" * 7,
+        "a" * 13,
+        "a" * 64,
+        "a" * 80,
+        "a" * 130,
+        " " * 32,
+        " " * 70,
+        ">" * 75,
+        "mix aaaaa >>>> " + ("a" * 90) + " " * 35,
+    ]
+    bl_ds = Dataset.from_dict({"text": probes})
+    bl_got = bulk_tokenize_text_dataset(
+        bl_ds,
+        bl_tok,
+        text_field="text",
+        max_length=512,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert bl_got is not None
+    bl_expected = [
+        [*bl_tok.backend_tokenizer.encode(t, add_special_tokens=False).ids, bl_tok.eos_token_id] for t in probes
+    ]
+    assert bl_got["input_ids"] == bl_expected
+    # Guard against vacuity: confirm "aaaaa" actually splits as ["aaa", "aa"] (one-at-a-time), not ["aa", "aaa"].
+    assert bl_expected[0][:-1] == [vocab["aaa"], vocab["aa"]]
+
+    # 2. SentencePiece-style BPE (exercises bpe_word_small for len <= 64 and bpe_word_heap for len > 64).
+    sp_vocab: dict[str, int] = {"<unk>": 0, "<eos>": 1, "\u2581": 2}
+    for b in range(256):
+        sp_vocab[f"<0x{b:02X}>"] = len(sp_vocab)
+    for ch in ("a", ">", "x"):
+        sp_vocab[ch] = len(sp_vocab)
+    for sym in ("aa", "aaa", "aaaa", ">>", ">>>", ">>>>", "\u2581\u2581", "\u2581\u2581\u2581", "\u2581" * 4):
+        sp_vocab[sym] = len(sp_vocab)
+    sp_merges = [
+        ("aa", "a"),
+        ("a", "a"),
+        ("aa", "aa"),
+        (">>", ">"),
+        (">", ">"),
+        (">>", ">>"),
+        ("\u2581\u2581", "\u2581"),
+        ("\u2581", "\u2581"),
+        ("\u2581\u2581", "\u2581\u2581"),
+    ]
+    sp_backend = Tokenizer(BPE(vocab=sp_vocab, merges=sp_merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True))
+    sp_backend.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_backend.add_special_tokens(["<eos>"])
+    sp_tok = PreTrainedTokenizerFast(tokenizer_object=sp_backend, eos_token="<eos>", unk_token="<unk>")
+
+    sp_probes = ["aaaaa", ">>>>>", " " * 35, "a" * 70, ">" * 75, "x aaaaa " + ("a" * 80)]
+    sp_ds = Dataset.from_dict({"text": sp_probes})
+    sp_got = bulk_tokenize_text_dataset(
+        sp_ds,
+        sp_tok,
+        text_field="text",
+        max_length=512,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert sp_got is not None
+    sp_expected = [
+        [*sp_tok.backend_tokenizer.encode(t, add_special_tokens=False).ids, sp_tok.eos_token_id] for t in sp_probes
+    ]
+    assert sp_got["input_ids"] == sp_expected
+    assert sp_expected[0][:-1] == [sp_vocab["aaa"], sp_vocab["aa"]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

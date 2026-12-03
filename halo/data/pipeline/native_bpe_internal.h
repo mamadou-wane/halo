@@ -362,7 +362,6 @@ typedef struct {
     HeapItem *heap;
     size_t heap_len;
     size_t heap_cap;
-    I32Buf touched;
 } HeapScratch;
 
 /* Thread-local L2-resident 1-way direct-mapped caches (1+2-token branchless emit; 320 KB/core). */

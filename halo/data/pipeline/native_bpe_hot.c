@@ -69,22 +69,26 @@ static inline void wc_store(
     }
 }
 
-/* Incremental O(L) BPE merge on short symbol arrays (len <= 64). */
+static inline void set_pair_rank(const BpeModel *m, const int32_t *syms, uint32_t *prank, int32_t *pmerged, size_t k) {
+    uint32_t rk;
+    int32_t mg;
+    if (merges_find(&m->merges, syms[k], syms[k + 1], &rk, &mg)) {
+        prank[k] = rk;
+        pmerged[k] = mg;
+    } else {
+        prank[k] = UINT32_MAX;
+    }
+}
+
+/* Incremental BPE merge on short symbol arrays (len <= 64), one merge at a time at the lowest (rank, pos) like HF's
+   Word::merge_all. Merging every occurrence of the best pair at once differs when a merge creates a lower-ranked
+   pair, which tiktoken-converted merge lists allow (Inkling-2: " >>>>>"). */
 static void bpe_short_hot(const BpeModel *m, int32_t *syms, size_t *n_ptr) {
     size_t n = *n_ptr;
     if (n < 2) return;
     uint32_t prank[64];
     int32_t pmerged[64];
-    for (size_t i = 0; i + 1 < n; ++i) {
-        uint32_t rk;
-        int32_t mg;
-        if (merges_find(&m->merges, syms[i], syms[i + 1], &rk, &mg)) {
-            prank[i] = rk;
-            pmerged[i] = mg;
-        } else {
-            prank[i] = UINT32_MAX;
-        }
-    }
+    for (size_t i = 0; i + 1 < n; ++i) set_pair_rank(m, syms, prank, pmerged, i);
     while (n >= 2) {
         uint32_t best_rank = UINT32_MAX;
         size_t best_i = 0;
@@ -95,42 +99,15 @@ static void bpe_short_hot(const BpeModel *m, int32_t *syms, size_t *n_ptr) {
             }
         }
         if (best_rank == UINT32_MAX) break;
-        int32_t best_a = syms[best_i];
-        int32_t best_b = syms[best_i + 1];
-        int32_t best_merged = pmerged[best_i];
-        size_t w = 0;
-        uint64_t dirty = 0;
-        for (size_t i = 0; i < n;) {
-            if (i + 1 < n && syms[i] == best_a && syms[i + 1] == best_b) {
-                syms[w] = best_merged;
-                dirty |= (1ULL << w);
-                ++w;
-                i += 2;
-            } else {
-                syms[w] = syms[i];
-                if (i + 1 < n) {
-                    prank[w] = prank[i];
-                    pmerged[w] = pmerged[i];
-                }
-                ++w;
-                ++i;
-            }
+        syms[best_i] = pmerged[best_i];
+        --n;
+        for (size_t i = best_i + 1; i < n; ++i) syms[i] = syms[i + 1];
+        for (size_t i = best_i + 1; i + 1 < n; ++i) {
+            prank[i] = prank[i + 1];
+            pmerged[i] = pmerged[i + 1];
         }
-        n = w;
-        if (n < 2) break;
-        uint64_t recompute = (dirty | (dirty >> 1)) & ((1ULL << (n - 1)) - 1ULL);
-        while (recompute) {
-            unsigned k = (unsigned)__builtin_ctzll(recompute);
-            recompute &= recompute - 1ULL;
-            uint32_t rk;
-            int32_t mg;
-            if (merges_find(&m->merges, syms[k], syms[k + 1], &rk, &mg)) {
-                prank[k] = rk;
-                pmerged[k] = mg;
-            } else {
-                prank[k] = UINT32_MAX;
-            }
-        }
+        if (best_i > 0) set_pair_rank(m, syms, prank, pmerged, best_i - 1);
+        if (best_i + 1 < n) set_pair_rank(m, syms, prank, pmerged, best_i);
     }
     *n_ptr = n;
 }
@@ -146,7 +123,6 @@ static void hs_free_hot(HeapScratch *hs) {
     i32_free(&hs->next);
     u8_free(&hs->alive);
     free(hs->heap);
-    i32_free(&hs->touched);
 }
 
 static inline uint32_t fc_index(uint64_t k, size_t len) {
