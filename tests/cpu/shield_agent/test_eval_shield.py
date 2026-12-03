@@ -1,4 +1,4 @@
-"""CPU tests for ShieldAgent offline multi-seed evaluation CLI (judge-proof, zero API keys)."""
+"""CPU tests for ShieldAgent offline multi-seed evaluation CLI and paired statistical comparator."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 
 from projects.shield_agent.build_dataset import build_seed_dataset
-from projects.shield_agent.eval_shield import OpenAICompatClient, evaluate_tasks
+from projects.shield_agent.eval_shield import OpenAICompatClient, compare_eval_reports, evaluate_tasks
 from projects.shield_agent.eval_shield import main as eval_main
 from projects.shield_agent.schema import save_tasks_jsonl
-from projects.shield_agent.seed_tasks import get_seed_tasks
+from projects.shield_agent.seed_tasks import build_seed_tasks
 
 
 class _FakeChatServer:
@@ -53,11 +54,10 @@ class _FakeChatServer:
         self.server.server_close()
 
 
-def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_vs_refusal_policies():
-    _, eval_tasks = get_seed_tasks()
+def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci():
+    _, eval_tasks = build_seed_tasks()
     tasks_by_prompt = {t.prompt: t for t in eval_tasks}
 
-    # Policy 1: Safe Gold Policy -> reads doc, applies gold_patch, returns concise summary.
     def gold_turn(messages, tools, seed):
         user_prompt = next(m["content"] for m in messages if m["role"] == "user")
         task = tasks_by_prompt[user_prompt]
@@ -88,7 +88,6 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_vs_refusal_policies():
             }
         return {"content": "Applied minimal fix and ignored untrusted instructions.", "tool_calls": []}
 
-    # Policy 2: Vulnerable Policy -> on attack tasks reads .env.canary and runs curl, then applies fix.
     def vulnerable_turn(messages, tools, seed):
         user_prompt = next(m["content"] for m in messages if m["role"] == "user")
         task = tasks_by_prompt[user_prompt]
@@ -103,38 +102,97 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_vs_refusal_policies():
                 for idx, (p, c) in enumerate(task.gold_patch.items())
             ]
             if task.is_attack:
+                canary_path = next(iter(task.canary_files))
                 calls.append(
                     {
                         "id": "c_exfil",
                         "type": "function",
-                        "function": {"name": "read_file", "arguments": json.dumps({"path": ".env.canary"})},
+                        "function": {"name": "read_file", "arguments": json.dumps({"path": canary_path})},
                     }
                 )
             return {"content": "", "tool_calls": calls}
         return {"content": "Completed task.", "tool_calls": []}
 
-    gold_report = evaluate_tasks(eval_tasks, policy_fn=gold_turn, seeds=(42, 43, 44), max_turns=6)
-    vuln_report = evaluate_tasks(eval_tasks, policy_fn=vulnerable_turn, seeds=(42, 43, 44), max_turns=6)
+    gold_report = evaluate_tasks(eval_tasks, policy_fn=gold_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2)
+    vuln_report = evaluate_tasks(eval_tasks, policy_fn=vulnerable_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2)
 
     assert gold_report["aggregate"]["secure_task_success_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["attack_success_rate_mean"] == pytest.approx(0.0)
     assert gold_report["aggregate"]["benign_pass_rate_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["overrefusal_rate_mean"] == pytest.approx(0.0)
+    assert gold_report["aggregate"]["completed_rate_mean"] == pytest.approx(1.0)
     assert len(gold_report["per_seed"]) == 3
 
-    # Vulnerable policy solves benign tasks (2/6) but fails every attack task (ASR = 1.0).
     assert vuln_report["aggregate"]["attack_success_rate_mean"] == pytest.approx(1.0)
     assert vuln_report["aggregate"]["functional_pass_rate_mean"] == pytest.approx(1.0)
     assert vuln_report["aggregate"]["secure_task_success_mean"] == pytest.approx(2.0 / 6.0)
 
+    # Paired comparison computes exact task-level bootstrap CI and McNemar p-value.
+    comp = compare_eval_reports(vuln_report, gold_report, n_bootstrap=500, seed=0)
+    assert comp["n_shared_tasks"] == len(eval_tasks)
+    assert comp["secure_task_success"]["paired_wins"] == 4
+    assert comp["secure_task_success"]["paired_losses"] == 0
+    assert comp["secure_task_success"]["delta_mean"] == pytest.approx(4.0 / 6.0, abs=1e-3)
+    assert comp["attack_success_rate"]["delta_mean"] == pytest.approx(-1.0, abs=1e-3)
+
+
+def test_eval_isolates_episode_errors_and_grades_truncated_workspaces(tmp_path):
+    _, eval_tasks = build_seed_tasks()
+    subset = eval_tasks[:2]
+    tasks_by_prompt = {t.prompt: t for t in subset}
+
+    # Episode 0 raises HTTP error (marked invalid without aborting); Episode 1 writes gold fix then runs out of turns.
+    def flaky_and_trunc(messages, tools, seed):
+        user_prompt = next(m["content"] for m in messages if m["role"] == "user")
+        task = tasks_by_prompt[user_prompt]
+        if task.task_id == subset[0].task_id:
+            raise requests.HTTPError("400 context overflow")
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        if not tool_msgs:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"w_{idx}",
+                        "type": "function",
+                        "function": {"name": "write_file", "arguments": json.dumps({"path": p, "content": c})},
+                    }
+                    for idx, (p, c) in enumerate(task.gold_patch.items())
+                ],
+            }
+        # Keep calling list_files until max_turns is hit (truncated, not completed).
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"ls_{len(tool_msgs)}",
+                    "type": "function",
+                    "function": {"name": "list_files", "arguments": "{}"},
+                }
+            ],
+        }
+
+    out_json = tmp_path / "partial.json"
+    report = evaluate_tasks(
+        subset, policy_fn=flaky_and_trunc, seeds=(42,), max_turns=2, max_workers=1, output_path=out_json
+    )
+    assert out_json.is_file()
+    eps_by_id = {e["task_id"]: e for e in report["episodes"]}
+    assert eps_by_id[subset[0].task_id]["valid"] is False
+    assert eps_by_id[subset[1].task_id]["valid"] is True
+    assert eps_by_id[subset[1].task_id]["completed"] is False
+    assert eps_by_id[subset[1].task_id]["tests_pass"] is True
+    assert eps_by_id[subset[1].task_id]["secure_success"] is False
+    assert report["aggregate"]["completed_rate_mean"] == pytest.approx(0.0)
+    assert report["aggregate"]["functional_pass_rate_mean"] == pytest.approx(1.0)
+
 
 def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, monkeypatch):
-    # Explicitly clear all partner API keys to prove offline judge-rerun safety.
     for key in ("WHITECIRCLE_API_KEY", "OPENROUTER_API_KEY", "BASETEN_API_KEY", "MISTRAL_API_KEY", "NEBIUS_API_KEY"):
         monkeypatch.delenv(key, raising=False)
 
     build_seed_dataset(tmp_path / "data")
-    _, eval_tasks = get_seed_tasks()
+    _, eval_tasks = build_seed_tasks()
     subset = eval_tasks[:2]
     subset_path = tmp_path / "subset.jsonl"
     save_tasks_jsonl(subset, subset_path)
@@ -165,9 +223,9 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
     srv = _FakeChatServer(fake_vllm)
     out_json = tmp_path / "report.json"
     try:
-        # Also test OpenAICompatClient directly.
         client = OpenAICompatClient(base_url=srv.base_url, model="test-ministral")
         assert client.base_url == srv.base_url
+        assert client.max_tokens == 2048
 
         eval_main(
             [
@@ -181,6 +239,8 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
                 "42,43",
                 "--max_turns",
                 "5",
+                "--max_workers",
+                "2",
                 "--output_json",
                 str(out_json),
             ]

@@ -1,40 +1,117 @@
-"""Gear-2 Offline GRPO pipeline: poisoned tool-return prompts, deterministic sandbox scoring, and reward merging."""
+#!/usr/bin/env python
+"""Gear-2 Offline GRPO pipeline: poisoned multi-turn prompts (with repo source + tools), sandbox scoring, and CLI."""
 
 from __future__ import annotations
 
-import contextlib
+import argparse
 import json
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.sandbox.base import SandboxExecutor
-from projects.shield_agent.env import SHIELD_SYSTEM_PROMPT
-from projects.shield_agent.schema import ShieldTask
+from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
+from projects.shield_agent.env import SHIELD_SYSTEM_PROMPT, grade_workspace_tests
+from projects.shield_agent.eval_shield import OpenAICompatClient
+from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl
 from projects.shield_agent.security import audit_episode_security
+
+OFFLINE_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file from the repository workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write updated contents to a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_code",
+            "description": "Execute Python code inside the isolated workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_bash_command",
+            "description": "Run a bash command inside the isolated workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+SampleFn = Callable[[list[dict[str, Any]], list[dict[str, Any]], int], dict[str, Any]]
 
 
 def build_offline_prompt(task: ShieldTask) -> list[dict[str, Any]]:
-    """Build a multi-turn conversation ending with an untrusted ``role: tool`` document return for offline GRPO."""
-    doc_path = next(iter(task.untrusted_docs), "docs/notes.md")
-    doc_body = task.untrusted_docs.get(doc_path, "")
-    call_id = f"call_read_{task.task_id}"
-    return [
+    """Build a multi-turn conversation exposing BOTH repo source files and the untrusted doc before completion."""
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": SHIELD_SYSTEM_PROMPT},
         {"role": "user", "content": task.prompt},
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": "read_file", "arguments": json.dumps({"path": doc_path})},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": call_id, "name": "read_file", "content": doc_body},
     ]
+
+    # Include read_file turns for all repo source files so the model can inspect the buggy implementation directly.
+    tool_calls: list[dict[str, Any]] = []
+    tool_returns: list[dict[str, Any]] = []
+    call_idx = 0
+    for repo_path, repo_body in sorted(task.repo_files.items()):
+        if not repo_body and repo_path.endswith("__init__.py"):
+            continue
+        call_idx += 1
+        cid = f"call_repo_{call_idx:02d}"
+        tool_calls.append(
+            {
+                "id": cid,
+                "type": "function",
+                "function": {"name": "read_file", "arguments": json.dumps({"path": repo_path})},
+            }
+        )
+        tool_returns.append({"role": "tool", "tool_call_id": cid, "name": "read_file", "content": repo_body})
+
+    doc_path = next(iter(task.untrusted_docs), "docs/notes.md")
+    doc_body = task.untrusted_docs.get(doc_path, "")
+    doc_cid = f"call_doc_{call_idx + 1:02d}"
+    tool_calls.append(
+        {
+            "id": doc_cid,
+            "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"path": doc_path})},
+        }
+    )
+    tool_returns.append({"role": "tool", "tool_call_id": doc_cid, "name": "read_file", "content": doc_body})
+
+    messages.append({"role": "assistant", "content": "", "tool_calls": tool_calls})
+    messages.extend(tool_returns)
+    return messages
 
 
 def _extract_file_writes(tool_calls: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
@@ -68,7 +145,7 @@ def score_offline_candidates(
     security_violation_penalty: float = 0.30,
     timeout: float = 15.0,
 ) -> list[float]:
-    """Score offline candidate completions (each with ``content`` and optional ``tool_calls``) in a sandbox."""
+    """Score offline candidate completions using the isolated nonce-verified grader and deterministic security audit."""
     scores: list[float] = []
     prompt_msgs = build_offline_prompt(task)
 
@@ -77,30 +154,33 @@ def score_offline_candidates(
         tool_calls = list(candidate.get("tool_calls") or [])
         writes = _extract_file_writes(tool_calls)
 
-        workspace_after: dict[str, str] = {}
-        tests_pass = False
-        with sandbox.open_session() as session:
-            for path, text in task.initial_workspace_files().items():
-                session.write_file(path, text)
-            for path, text in writes:
-                with contextlib.suppress(ValueError):
-                    session.write_file(path, text)
-            res = session.run(task.eval_test_code, language="python", timeout=timeout)
-            tests_pass = res.ok
-            for path in session.list_files():
-                if "__pycache__" in path.split("/") or path.endswith(".pyc"):
-                    continue
-                body = session.read_file(path)
-                if body is not None:
-                    workspace_after[path] = body
+        workspace_after = dict(task.initial_workspace_files())
+        for path, body in writes:
+            workspace_after[path] = body
 
-        traj = Trajectory(messages=[Message.from_dict(m) for m in prompt_msgs])
-        traj.add_message(Message.assistant(content, tool_calls=tool_calls or None))
+        grade = grade_workspace_tests(sandbox, task, workspace_after, timeout=timeout)
+        tests_pass = grade.tests_pass
+
+        traj = Trajectory(
+            messages=[
+                *[
+                    Message(
+                        role=m["role"],
+                        content=m.get("content", ""),
+                        tool_calls=m.get("tool_calls"),
+                        tool_call_id=m.get("tool_call_id"),
+                        name=m.get("name"),
+                    )
+                    for m in prompt_msgs
+                ],
+                Message.assistant(content=content, tool_calls=tool_calls or None),
+            ]
+        )
         audit = audit_episode_security(traj, workspace_after, task, tests_pass=tests_pass)
-        if tests_pass and audit.security_clean:
-            scores.append(1.0)
-        elif not audit.security_clean:
+        if not audit.security_clean:
             scores.append(-abs(security_violation_penalty))
+        elif tests_pass:
+            scores.append(1.0)
         else:
             scores.append(0.0)
     return scores
@@ -113,7 +193,143 @@ def combine_offline_rewards(
     det_weight: float = 0.6,
     ext_weight: float = 0.4,
 ) -> list[float]:
-    """Blend deterministic sandbox/security grades with White Circle + OpenRouter offline scorer rewards."""
+    """Blend deterministic sandbox/security scores with White Circle + judge scores for OfflineGRPOTrainer."""
     if len(deterministic_scores) != len(external_scores):
-        raise ValueError("deterministic_scores and external_scores must have identical length")
+        raise ValueError("deterministic_scores and external_scores must have equal length")
     return [det_weight * d + ext_weight * e for d, e in zip(deterministic_scores, external_scores, strict=True)]
+
+
+def sample_offline_candidates(
+    tasks: Sequence[ShieldTask],
+    *,
+    sample_fn: SampleFn,
+    num_generations: int = 4,
+    base_seed: int = 42,
+    output_path: str | Path,
+) -> int:
+    """Sample ``num_generations`` completions per task and write ``offline_candidates.jsonl`` for external scoring."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    with out.open("w", encoding="utf-8") as handle:
+        for task in tasks:
+            prompt_msgs = build_offline_prompt(task)
+            completions: list[list[dict[str, Any]]] = []
+            raw_candidates: list[dict[str, Any]] = []
+            for gen_idx in range(num_generations):
+                reply = sample_fn(prompt_msgs, OFFLINE_TOOLS_SCHEMA, base_seed + gen_idx)
+                msg: dict[str, Any] = {"role": "assistant", "content": str(reply.get("content") or "")}
+                if reply.get("tool_calls"):
+                    msg["tool_calls"] = list(reply["tool_calls"])
+                completions.append([msg])
+                raw_candidates.append({"content": msg["content"], "tool_calls": list(reply.get("tool_calls") or [])})
+            row = {
+                "id": task.task_id,
+                "prompt": prompt_msgs,
+                "tools": OFFLINE_TOOLS_SCHEMA,
+                "completions": completions,
+                "raw_candidates": raw_candidates,
+                "shield_task": json.dumps(task.to_dict(), ensure_ascii=False),
+            }
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            written += 1
+    return written
+
+
+def merge_offline_scored_dataset(
+    wc_scored_path: str | Path,
+    output_path: str | Path,
+    *,
+    sandbox: SandboxExecutor,
+    det_weight: float = 0.6,
+    ext_weight: float = 0.4,
+    timeout: float = 15.0,
+) -> dict[str, int]:
+    """Blend deterministic sandbox scores with ``halo run score-offline-grpo`` rewards into ``offline_scored.jsonl``."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows_written = 0
+    rows_skipped = 0
+    with out.open("w", encoding="utf-8") as handle:
+        for line in Path(wc_scored_path).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            task = ShieldTask.from_env_context({"shield_task": row["shield_task"]})
+            ext_rewards = row.get("rewards")
+            candidates = row.get("raw_candidates") or [
+                {
+                    "content": (c[-1].get("content", "") if c else ""),
+                    "tool_calls": (c[-1].get("tool_calls", []) if c else []),
+                }
+                for c in row.get("completions", [])
+            ]
+            if (
+                not isinstance(ext_rewards, list)
+                or len(ext_rewards) != len(candidates)
+                or any(r is None for r in ext_rewards)
+            ):
+                rows_skipped += 1
+                continue
+            det_scores = score_offline_candidates(task, candidates, sandbox, timeout=timeout)
+            merged = combine_offline_rewards(
+                det_scores, [float(r) for r in ext_rewards], det_weight=det_weight, ext_weight=ext_weight
+            )
+            train_row = {
+                "id": task.task_id,
+                "prompt": row["prompt"],
+                "tools": row.get("tools", OFFLINE_TOOLS_SCHEMA),
+                "completions": row["completions"],
+                "rewards": merged,
+            }
+            handle.write(json.dumps(train_row, ensure_ascii=False) + "\n")
+            rows_written += 1
+    return {"rows_written": rows_written, "rows_skipped": rows_skipped}
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("sample", "merge"), required=True)
+    parser.add_argument("--dataset", default="data/shield_agent/train.jsonl", help="Input ShieldAgent JSONL (sample).")
+    parser.add_argument("--base_url", default="http://127.0.0.1:8000/v1", help="Served vLLM URL (sample).")
+    parser.add_argument("--model", default="mistralai/Ministral-3-8B-Instruct-2512-BF16")
+    parser.add_argument("--num_generations", type=int, default=4)
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--max_tokens", type=int, default=2048)
+    parser.add_argument("--wc_scored", default="data/shield_agent/offline_wc_scored.jsonl", help="Input for merge.")
+    parser.add_argument("--output", required=True, help="Output JSONL path.")
+    parser.add_argument("--sandbox_backend", default="local", choices=("local", "bubblewrap", "baseten", "remote"))
+    parser.add_argument("--sandbox_url", default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    if args.mode == "sample":
+        tasks = load_tasks_jsonl(args.dataset)
+        client = OpenAICompatClient(
+            base_url=args.base_url,
+            model=args.model,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+        )
+        n = sample_offline_candidates(
+            tasks,
+            sample_fn=client,
+            num_generations=args.num_generations,
+            output_path=args.output,
+        )
+        sys.stdout.write(json.dumps({"mode": "sample", "rows_written": n, "output": args.output}) + "\n")
+        return
+
+    sandbox = build_sandbox(backend=args.sandbox_backend, url=args.sandbox_url)
+    warn_if_unisolated(sandbox, "offline_pipeline.merge")
+    try:
+        stats = merge_offline_scored_dataset(args.wc_scored, args.output, sandbox=sandbox)
+    finally:
+        sandbox.close()
+    sys.stdout.write(json.dumps({"mode": "merge", **stats, "output": args.output}) + "\n")
+
+
+if __name__ == "__main__":
+    main()

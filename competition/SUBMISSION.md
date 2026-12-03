@@ -5,13 +5,13 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `ft-mistral`
+- Model: `mistralai/Ministral-3-8B-Instruct-2512-BF16`
+- Category (optimization tracks): n/a
+- Reference row (optimization tracks): n/a
+- Best-use tracks: `white-circle`, `baseten`, `firecrawl`, `nebius`, `openrouter`
+- Team lead: `@mamadou-wane`
+- Branch of the public fork that holds the final code: `sub/ft-mistral-shield`
 
 ## What changed and why
 
@@ -42,4 +42,4 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @mamadou-wane, 2026-12-01

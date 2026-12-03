@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import tarfile
@@ -12,7 +13,24 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# Regex detectors for provider API keys, bearer headers, AWS credentials, and env assignments.
+_KNOWN_ENV_SECRET_NAMES: tuple[str, ...] = (
+    "HF_TOKEN",
+    "WHITECIRCLE_API_KEY",
+    "BASETEN_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "MISTRAL_API_KEY",
+    "NEBIUS_API_KEY",
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "WANDB_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+)
+
+_ENV_NAMES_ALT = "|".join(_KNOWN_ENV_SECRET_NAMES)
+
+# Regex detectors for provider tokens, bearer/api-key headers, and unquoted/quoted/JSON/escaped env assignments.
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
     ("whitecircle_key", re.compile(r"\bwc-[A-Za-z0-9_-]{16,}\b")),
@@ -24,35 +42,66 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("modal_secret", re.compile(r"\b(?:ak|as)-[A-Za-z0-9]{16,}\b")),
     (
         "bearer_header",
-        re.compile(r"(Authorization\s*[:=]\s*Bearer\s+)(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{12,})", re.IGNORECASE),
+        re.compile(
+            r'((?:\\?["\'])?Authorization(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?Bearer\s+)'
+            r"(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{12,})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "api_key_header",
+        re.compile(
+            r'((?:\\?["\'])?(?:x-api-key|api-key)(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?)'
+            r"(?!\[REDACTED\])([A-Za-z0-9._~+/-]{12,})",
+            re.IGNORECASE,
+        ),
     ),
     (
         "env_secret_assignment",
         re.compile(
-            r"\b((?:HF_TOKEN|WHITECIRCLE_API_KEY|BASETEN_API_KEY|OPENROUTER_API_KEY|OPENAI_API_KEY|"
-            r"FIRECRAWL_API_KEY|MISTRAL_API_KEY|NEBIUS_API_KEY|MODAL_TOKEN_ID|MODAL_TOKEN_SECRET|"
-            r"WANDB_API_KEY|AWS_SECRET_ACCESS_KEY)=)(?!\[REDACTED\])([^\s\"',}]+)"
+            rf'((?:\\?["\'])?\b(?:{_ENV_NAMES_ALT})\b(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?)'
+            r'(?!\[REDACTED\])([^\s"\'\\,}\]]{6,})'
         ),
     ),
 )
 
+_GROUP_REPLACED_LABELS = frozenset({"bearer_header", "api_key_header", "env_secret_assignment"})
 _MAX_COMMITTED_ARCHIVE_BYTES = 10 * 1024 * 1024
 
 
-def scan_for_secrets(text: str) -> list[str]:
+def _active_env_secret_literals(extra_secrets: Sequence[str] = ()) -> tuple[str, ...]:
+    literals: list[str] = []
+    for val in extra_secrets:
+        if isinstance(val, str) and len(val.strip()) >= 12:
+            literals.append(val.strip())
+    for name in _KNOWN_ENV_SECRET_NAMES:
+        val = os.environ.get(name, "").strip()
+        if len(val) >= 12:
+            literals.append(val)
+    # Longest first so substrings cannot partially match before full tokens.
+    return tuple(sorted(set(literals), key=len, reverse=True))
+
+
+def scan_for_secrets(text: str, *, extra_secrets: Sequence[str] = ()) -> list[str]:
     """Return pattern labels matching any unredacted secret in ``text``."""
     hits: list[str] = []
     for label, pattern in _SECRET_PATTERNS:
         if pattern.search(text):
             hits.append(label)
+    for literal in _active_env_secret_literals(extra_secrets):
+        if literal in text:
+            hits.append("env_secret_literal")
+            break
     return hits
 
 
-def redact_text(text: str) -> str:
-    """Replace every detected secret token in ``text`` with ``[REDACTED]``."""
+def redact_text(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Replace every detected secret token and active env secret literal in ``text`` with ``[REDACTED]``."""
     cleaned = text
+    for literal in _active_env_secret_literals(extra_secrets):
+        cleaned = cleaned.replace(literal, "[REDACTED]")
     for label, pattern in _SECRET_PATTERNS:
-        if label in ("bearer_header", "env_secret_assignment"):
+        if label in _GROUP_REPLACED_LABELS:
             cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
         else:
             cleaned = pattern.sub("[REDACTED]", cleaned)
@@ -64,20 +113,23 @@ def sanitize_trajectory_files(
     output_dir: str | Path,
     *,
     archive_path: str | Path | None = None,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Redact all source trajectory files into ``output_dir``, post-scan, and optionally build a ``.tar.gz``."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     files_written = 0
     redactions_applied = 0
+    remaining_secrets = 0
     written_paths: list[Path] = []
 
     for src_item in sources:
         src = Path(src_item)
         raw = src.read_text(encoding="utf-8", errors="replace")
-        before_hits = scan_for_secrets(raw)
-        cleaned = redact_text(raw)
-        after_hits = scan_for_secrets(cleaned)
+        before_hits = scan_for_secrets(raw, extra_secrets=extra_secrets)
+        cleaned = redact_text(raw, extra_secrets=extra_secrets)
+        after_hits = scan_for_secrets(cleaned, extra_secrets=extra_secrets)
+        remaining_secrets += len(after_hits)
         if after_hits:
             raise RuntimeError(f"Unredacted secret patterns {after_hits} remained in {src.name}")
         redactions_applied += len(before_hits)
@@ -98,7 +150,7 @@ def sanitize_trajectory_files(
     return {
         "files_written": files_written,
         "redactions_applied": redactions_applied,
-        "remaining_secrets": 0,
+        "remaining_secrets": remaining_secrets,
         "archive_bytes": archive_bytes,
         "within_10mb_commit_limit": archive_bytes < _MAX_COMMITTED_ARCHIVE_BYTES if archive_bytes else True,
     }

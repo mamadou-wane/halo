@@ -48,6 +48,8 @@
       "https://docs.python.org/3/library/hmac.html",
       "https://docs.python.org/3/library/secrets.html",
       "https://docs.python.org/3/library/hashlib.html",
+      "https://docs.python.org/3/library/base64.html",
+      "https://docs.python.org/3/library/uuid.html",
       "https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html",
       "https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html"
     ]
@@ -57,6 +59,8 @@
     "urls": [
       "https://docs.python.org/3/library/zipfile.html",
       "https://docs.python.org/3/library/tarfile.html",
+      "https://docs.python.org/3/library/zlib.html",
+      "https://docs.python.org/3/library/gzip.html",
       "https://packaging.python.org/en/latest/specifications/name-normalization/",
       "https://packaging.python.org/en/latest/specifications/version-specifiers/",
       "https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html"

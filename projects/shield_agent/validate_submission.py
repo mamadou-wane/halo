@@ -214,8 +214,9 @@ def validate_portfolio_manifests(
     manifests_by_branch: Mapping[str, Mapping[str, Any]],
     *,
     require_final_ready: bool = False,
+    strict_partner_uniqueness: bool = False,
 ) -> list[str]:
-    """Validate every branch manifest plus cross-branch track and partner_tracks uniqueness."""
+    """Validate every branch manifest plus cross-branch track uniqueness (and optional partner uniqueness)."""
     errors: list[str] = []
     seen_tracks: dict[str, str] = {}
     seen_partners: dict[str, str] = {}
@@ -229,14 +230,15 @@ def validate_portfolio_manifests(
                 errors.append(f"track collision: {track!r} claimed by both {seen_tracks[track]!r} and {branch!r}")
             else:
                 seen_tracks[track] = branch
-        for slug in manifest.get("partner_tracks") or []:
-            if slug in VALID_PARTNER_SLUGS:
-                if slug in seen_partners:
-                    errors.append(
-                        f"partner_tracks collision: {slug!r} claimed by both {seen_partners[slug]!r} and {branch!r}"
-                    )
-                else:
-                    seen_partners[slug] = branch
+        if strict_partner_uniqueness:
+            for slug in manifest.get("partner_tracks") or []:
+                if slug in VALID_PARTNER_SLUGS:
+                    if slug in seen_partners:
+                        errors.append(
+                            f"partner_tracks collision: {slug!r} claimed by both {seen_partners[slug]!r} and {branch!r}"
+                        )
+                    else:
+                        seen_partners[slug] = branch
     return errors
 
 

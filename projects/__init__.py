@@ -1,1 +1,1 @@
-"""Standalone Apache-2.0 competition project packages built on top of Halo."""
+"""Competition project packages built on top of Halo under the repository's Halo License."""
