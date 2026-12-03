@@ -383,15 +383,26 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     bad_hw = {**valid_opt_inkling, "run": {**valid_opt_inkling["run"], "hardware": "cpu-performance"}}
     assert any("run.hardware" in e for e in validate_manifest_dict(bad_hw))
 
-    # CPU-only opt-* rows (tokenization / data-processing) allow run.hardware="" and run.gpus=0;
-    # GPU rows still reject run.hardware="", and non-finite / overflowing numbers are rejected cleanly.
+    # CPU-only opt-* rows (tokenization / data-processing) require run.gpus=1 per competition README while allowing
+    # either run.hardware="" or a valid hardware tag; GPU rows still reject run.hardware="", and non-finite /
+    # overflowing numbers are rejected cleanly.
     cpu_opt_hf = {
         **valid_opt_inkling,
         "track": "opt-hf",
-        "run": {**valid_opt_inkling["run"], "gpus": 0, "hardware": ""},
+        "run": {**valid_opt_inkling["run"], "gpus": 1, "hardware": ""},
         "optimization": {**valid_opt_inkling["optimization"], "category": "tokenization"},
     }
     assert validate_manifest_dict(cpu_opt_hf, require_final_ready=True) == []
+    cpu_opt_hf_hw = {
+        **cpu_opt_hf,
+        "run": {**cpu_opt_hf["run"], "hardware": "H200"},
+    }
+    assert validate_manifest_dict(cpu_opt_hf_hw, require_final_ready=True) == []
+    cpu_opt_hf_zero_gpus = {
+        **cpu_opt_hf,
+        "run": {**cpu_opt_hf["run"], "gpus": 0},
+    }
+    assert any("run.gpus" in e for e in validate_manifest_dict(cpu_opt_hf_zero_gpus, require_final_ready=True))
     gpu_empty_hw = {**valid_opt_inkling, "run": {**valid_opt_inkling["run"], "hardware": ""}}
     assert any("run.hardware" in e for e in validate_manifest_dict(gpu_empty_hw))
     nan_point = {

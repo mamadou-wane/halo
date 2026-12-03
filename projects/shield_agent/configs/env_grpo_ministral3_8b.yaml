@@ -54,7 +54,7 @@ environment_kwargs:
 
 # --- Composite Rewards (Environment + White Circle full/final + Disjoint OpenRouter Judge) ---
 # Training judge (Llama 3.3 70B) is strictly disjoint from all 3 blind eval judges (Claude, GPT, Gemini).
-# Provision/sync tool-call EventSelectors (message content/delta + tool arguments/output, role_list=[]) via:
+# Sync tool-call EventSelectors (message content/delta + tool arguments/output, role_list=[]) via:
 #   python -m projects.shield_agent.sync_whitecircle_policies \
 #     --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --policies projects/shield_agent/policies.json
 # max_concurrency: 1 keeps check_many bursts inside the White Circle 5 checks/sec promo rate limit.

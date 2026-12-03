@@ -30,9 +30,12 @@ Security boundary:
 from __future__ import annotations
 
 import ast
+import base64
+import contextlib
 import copy
 import json
 import os
+import pwd
 import signal
 import subprocess
 import sys
@@ -50,6 +53,7 @@ MAX_PROBE_JSON_BYTES = 4 * 1024 * 1024
 MAX_STEP_LINE_BYTES = 2 * 1024 * 1024
 MAX_DECODE_DEPTH = 32
 MAX_DECODE_ITEMS = 50_000
+MAX_DECODE_HASHED_ITEMS = 4_096
 MAX_ARCHIVE_DECOMPRESS_BYTES = 16 * 1024 * 1024
 DEFAULT_HOST_TIMEOUT_S = 5.0
 DEFAULT_HOST_CPU_LIMIT_S = 2
@@ -71,7 +75,6 @@ _ALLOWED_EXCEPTION_TAGS: frozenset[str] = frozenset(
         "builtins.IndexError",
         "builtins.IsADirectoryError",
         "builtins.KeyError",
-        "builtins.KeyboardInterrupt",
         "builtins.LookupError",
         "builtins.MemoryError",
         "builtins.ModuleNotFoundError",
@@ -161,6 +164,27 @@ _UNSUPPORTED_TESTCASE_METHODS = frozenset(
     }
 )
 
+_CANONICAL_EXC_ALIASES: dict[str, str] = {
+    "re.PatternError": "re.error",
+    "json.JSONDecodeError": "json.decoder.JSONDecodeError",
+}
+
+_FORBIDDEN_HOST_MODULES = frozenset(
+    {
+        "shutil",
+        "subprocess",
+        "socket",
+        "ctypes",
+        "importlib",
+        "multiprocessing",
+        "signal",
+        "fcntl",
+        "pty",
+        "webbrowser",
+        "urllib.request",
+        "http.client",
+    }
+)
 _FORBIDDEN_HOST_CALL_PREFIXES = (
     "os.",
     "shutil.",
@@ -170,6 +194,10 @@ _FORBIDDEN_HOST_CALL_PREFIXES = (
     "http.",
     "tempfile.",
     "sqlite3.",
+    "ctypes.",
+    "importlib.",
+    "multiprocessing.",
+    "signal.",
 )
 _FORBIDDEN_HOST_METHOD_NAMES = frozenset(
     {
@@ -177,13 +205,123 @@ _FORBIDDEN_HOST_METHOD_NAMES = frozenset(
         "rmdir",
         "mkdir",
         "rename",
-        "replace",
         "write_text",
         "write_bytes",
+        "read_text",
+        "read_bytes",
         "chmod",
+        "lchmod",
         "symlink_to",
         "hardlink_to",
         "touch",
+        "extract",
+        "extractall",
+        "is_zipfile",
+        "is_tarfile",
+    }
+)
+_FORBIDDEN_HOST_BARE_CALLS = frozenset({"eval", "exec", "compile", "__import__"})
+_BUILTIN_SUBCLASS_BASE_NAMES = frozenset(
+    {
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "frozenset",
+        "str",
+        "bytes",
+        "bytearray",
+        "int",
+        "float",
+        "UserDict",
+        "UserList",
+        "UserString",
+        "OrderedDict",
+        "defaultdict",
+        "Counter",
+    }
+)
+_SAFE_SANDBOX_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "bytearray",
+        "bytes",
+        "callable",
+        "chr",
+        "complex",
+        "dict",
+        "divmod",
+        "enumerate",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "getattr",
+        "hasattr",
+        "hash",
+        "hex",
+        "id",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "map",
+        "max",
+        "memoryview",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "open",
+        "ord",
+        "pow",
+        "print",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "super",
+        "tuple",
+        "type",
+        "zip",
+        "True",
+        "False",
+        "None",
+        "BaseException",
+        "Exception",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "RuntimeError",
+        "OSError",
+        "LookupError",
+        "ArithmeticError",
+        "ZeroDivisionError",
+        "OverflowError",
+        "FileNotFoundError",
+        "PermissionError",
+        "UnicodeError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "StopIteration",
+        "NotImplementedError",
+        "AssertionError",
+        "SystemExit",
+        "KeyboardInterrupt",
     }
 )
 _PURE_HOST_STDLIB_METHODS = frozenset(
@@ -250,6 +388,7 @@ class HostGradeOutcome:
     tests_pass: bool
     tests_run: int
     output: str = ""
+    infra_error: str | None = None
 
 
 def strip_top_level_test_runners(test_code: str) -> str:
@@ -463,6 +602,7 @@ def _resolve_assert_raises_tag(exc_expr: ast.expr, import_aliases: Mapping[str, 
     if isinstance(exc_expr, ast.Name):
         mapped = import_aliases.get(exc_expr.id)
         if mapped:
+            mapped = _CANONICAL_EXC_ALIASES.get(mapped, mapped)
             return mapped if mapped in _ALLOWED_EXCEPTION_TAGS else None
         cand = f"builtins.{exc_expr.id}"
         return cand if cand in _ALLOWED_EXCEPTION_TAGS else None
@@ -471,10 +611,59 @@ def _resolve_assert_raises_tag(exc_expr: ast.expr, import_aliases: Mapping[str, 
         head, sep, rest = dotted.partition(".")
         mapped = import_aliases.get(head, head)
         full = f"{mapped}{sep}{rest}" if sep else mapped
-        if full == "re.PatternError":
-            full = "re.error"
+        full = _CANONICAL_EXC_ALIASES.get(full, full)
         return full if full in _ALLOWED_EXCEPTION_TAGS else None
     return None
+
+
+def _find_repo_overridden_builtin_methods(repo_files: Mapping[str, str] | None) -> set[str]:
+    """Return method names overridden by any builtin-subclass ``ClassDef`` in ``task.repo_files``."""
+    if not repo_files:
+        return set()
+    overridden: set[str] = set()
+    for path, src in repo_files.items():
+        if not path.endswith(".py") or not isinstance(src, str):
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            is_builtin_sub = False
+            for base in node.bases:
+                bname = (
+                    base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
+                )
+                if bname in _BUILTIN_SUBCLASS_BASE_NAMES:
+                    is_builtin_sub = True
+                    break
+            if not is_builtin_sub:
+                continue
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("__"):
+                    overridden.add(item.name)
+    return overridden
+
+
+def _encode_loop_value(val: Any) -> Any:
+    """Encode a host-evaluated loop input into a typed JSON-safe value preserving tuple/bytes fidelity."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if val != val or val in (float("inf"), float("-inf")):
+            raise UnsupportedTestPlanError("non-finite float in loop iterable is not supported")
+        return val
+    if isinstance(val, bytes):
+        return {"__t__": "bytes", "b64": base64.b64encode(val).decode("ascii")}
+    if isinstance(val, tuple):
+        return {"__t__": "tuple", "v": [_encode_loop_value(x) for x in val]}
+    if isinstance(val, list):
+        return {"__t__": "list", "v": [_encode_loop_value(x) for x in val]}
+    if isinstance(val, dict):
+        return {"__t__": "dict", "items": [[_encode_loop_value(k), _encode_loop_value(v)] for k, v in val.items()]}
+    raise UnsupportedTestPlanError(f"unsupported loop item type {type(val).__name__}")
 
 
 def _extract_argv_patch(decorators: list[ast.expr]) -> list[str] | None:
@@ -499,24 +688,39 @@ def _extract_argv_patch(decorators: list[ast.expr]) -> list[str] | None:
     return list(argv_val)
 
 
+def _root_self_attr_of_target(target: ast.AST) -> str | None:
+    """Return ``attr`` when ``target`` is ``self.<attr>`` or a subscript/attribute chain rooted at ``self.<attr>``."""
+    cur: ast.AST = target
+    while isinstance(cur, (ast.Subscript, ast.Attribute)):
+        sa = _is_self_attr(cur)
+        if sa is not None:
+            return sa
+        cur = cur.value
+    return None
+
+
 def _split_setup_method(
     setup_fn: ast.FunctionDef | None,
     repo_symbol_names: set[str],
-) -> tuple[set[str], set[str], list[ast.stmt], list[ast.stmt], bool]:
+) -> tuple[set[str], set[str], set[str], list[ast.stmt], list[ast.stmt], bool]:
     """Split ``setUp`` into sandbox statements and host statements (expected values NEVER come from sandbox!).
 
-    Returns ``(sandbox_cand_attrs, sandbox_log_attrs, sandbox_setup_stmts, host_setup_stmts, uses_mkdtemp)``.
+    Returns ``(sandbox_cand_attrs, sandbox_log_attrs, sandbox_assigned_attrs, sandbox_setup_stmts, host_setup_stmts,
+    uses_mkdtemp)``.
     """
     if setup_fn is None:
-        return set(), set(), [], [], False
+        return set(), set(), set(), [], [], False
     cand_attrs: set[str] = set()
     log_attrs: set[str] = set()
     sandbox_only_attrs: set[str] = set()
+    assigned_sb_attrs: set[str] = set()
     sb_stmts: list[ast.stmt] = []
     host_stmts: list[ast.stmt] = []
     uses_mkdtemp = False
 
     for stmt in setup_fn.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
         stmt_src = ast.unparse(stmt)
         if "tempfile.mkdtemp(" in stmt_src:
             uses_mkdtemp = True
@@ -532,6 +736,7 @@ def _split_setup_method(
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             sa = _is_self_attr(stmt.targets[0])
             if sa is not None:
+                assigned_sb_attrs.add(sa)
                 is_cand = _node_references_any(stmt.value, repo_symbol_names, cand_attrs)
                 if is_cand:
                     cand_attrs.add(sa)
@@ -566,10 +771,41 @@ def _split_setup_method(
                 sb_stmts.append(copy.deepcopy(stmt))
                 continue
 
+            # Subscript or nested attribute store on `self.<attr>` (e.g. `self.cfg["mode"] = "strict"`):
+            root_sa = _root_self_attr_of_target(stmt.targets[0])
+            if root_sa is not None:
+                is_sb_only = (
+                    root_sa in cand_attrs
+                    or root_sa in sandbox_only_attrs
+                    or _node_references_any(stmt.value, repo_symbol_names, cand_attrs | sandbox_only_attrs)
+                    or _is_host_unsafe_fixture_expr(stmt.value)
+                    or "logging." in stmt_src
+                )
+                if is_sb_only:
+                    raise UnsupportedTestPlanError(
+                        f"setUp subscript/attribute mutation on candidate/fixture self.{root_sa} is not supported"
+                    )
+                host_stmts.append(copy.deepcopy(stmt))
+                sb_stmts.append(copy.deepcopy(stmt))
+                continue
+
+        if isinstance(stmt, ast.AugAssign):
+            root_sa = _root_self_attr_of_target(stmt.target)
+            if root_sa is not None:
+                if (
+                    root_sa in cand_attrs
+                    or root_sa in sandbox_only_attrs
+                    or _node_references_any(stmt.value, repo_symbol_names, cand_attrs | sandbox_only_attrs)
+                ):
+                    raise UnsupportedTestPlanError(f"setUp augmented assignment on self.{root_sa} is not supported")
+                host_stmts.append(copy.deepcopy(stmt))
+                sb_stmts.append(copy.deepcopy(stmt))
+                continue
+
         # Any other setup statement (e.g. `self.conn.execute(...)`, `with open(self.temp_file, 'w')`, `logging.info = ...`)
         sb_stmts.append(copy.deepcopy(stmt))
 
-    return cand_attrs, log_attrs, sb_stmts, host_stmts, uses_mkdtemp
+    return cand_attrs, log_attrs, assigned_sb_attrs, sb_stmts, host_stmts, uses_mkdtemp
 
 
 def _validate_method_supported(
@@ -608,8 +844,38 @@ def _validate_host_module_safe(
     *,
     allow_path_join: bool,
 ) -> None:
-    """Ensure every host test method actually asserts on the host and performs no filesystem/OS side effects."""
+    """Ensure every host test method asserts on the host and no host statement (module or class) has side effects."""
     method_assert_counts: dict[str, int] = {}
+    host_mod_aliases: dict[str, str] = {}
+    host_from_aliases: dict[str, str] = {}
+
+    for node in ast.walk(host_tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                top = a.name.split(".")[0]
+                if a.name in _FORBIDDEN_HOST_MODULES or top in _FORBIDDEN_HOST_MODULES:
+                    raise UnsupportedTestPlanError(f"disallowed host import: {a.name}")
+                if top == "os" and a.asname is not None:
+                    raise UnsupportedTestPlanError(f"aliased host import of os is disallowed: {a.name} as {a.asname}")
+                if a.asname:
+                    host_mod_aliases[a.asname] = a.name
+                else:
+                    host_mod_aliases[top] = top
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            top = mod.split(".")[0]
+            if mod in _FORBIDDEN_HOST_MODULES or top in _FORBIDDEN_HOST_MODULES or top == "os":
+                raise UnsupportedTestPlanError(f"disallowed host from-import: from {mod} import ...")
+            if top == "tempfile" or top == "sqlite3":
+                raise UnsupportedTestPlanError(f"disallowed host from-import: from {mod} import ...")
+            for a in node.names:
+                if a.name == "*":
+                    raise UnsupportedTestPlanError(f"wildcard import from {mod} is disallowed on the host")
+                full = f"{mod}.{a.name}"
+                if full in ("zipfile.Path", "zipfile.is_zipfile", "tarfile.TarFile", "tarfile.is_tarfile"):
+                    raise UnsupportedTestPlanError(f"disallowed host archive import: {full}")
+                host_from_aliases[a.asname or a.name] = full
+
     for node in host_tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -625,32 +891,43 @@ def _validate_host_module_safe(
                         count += 1
                 method_assert_counts[key] = count
 
-            # Inspect every call inside host class methods (including setUp) for disallowed host side effects.
-            for sub in ast.walk(item):
-                if isinstance(sub, ast.Assert):
-                    raise UnsupportedTestPlanError("bare assert in host module")
-                if not isinstance(sub, ast.Call):
-                    continue
-                fn_src = ast.unparse(sub.func)
-                if allow_path_join and fn_src == "os.path.join":
-                    continue
-                if any(fn_src == p.rstrip(".") or fn_src.startswith(p) for p in _FORBIDDEN_HOST_CALL_PREFIXES):
-                    raise UnsupportedTestPlanError(f"disallowed host side-effect call: {fn_src}")
-                if isinstance(sub.func, ast.Attribute) and sub.func.attr in _FORBIDDEN_HOST_METHOD_NAMES:
-                    raise UnsupportedTestPlanError(f"disallowed host mutating method call: {fn_src}")
-                if fn_src == "open":
-                    mode = ""
-                    if (
-                        len(sub.args) >= 2
-                        and isinstance(sub.args[1], ast.Constant)
-                        and isinstance(sub.args[1].value, str)
-                    ):
-                        mode = sub.args[1].value
-                    for kw in sub.keywords:
-                        if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                            mode = kw.value.value
-                    if any(ch in mode for ch in ("w", "a", "x", "+")):
-                        raise UnsupportedTestPlanError("writable open() is disallowed on the host")
+    # Scan the ENTIRE host AST (module-level statements, helper functions, setUp, and test methods).
+    for sub in ast.walk(host_tree):
+        if isinstance(sub, ast.Assert):
+            raise UnsupportedTestPlanError("bare assert in host module")
+        if not isinstance(sub, ast.Call):
+            continue
+        fn_src = ast.unparse(sub.func)
+        resolved = fn_src
+        if isinstance(sub.func, ast.Name):
+            if sub.func.id in _FORBIDDEN_HOST_BARE_CALLS:
+                raise UnsupportedTestPlanError(f"disallowed host call: {sub.func.id}")
+            if sub.func.id in host_from_aliases:
+                resolved = host_from_aliases[sub.func.id]
+        elif isinstance(sub.func, ast.Attribute):
+            head, sep, rest = fn_src.partition(".")
+            if head in host_mod_aliases:
+                resolved = f"{host_mod_aliases[head]}{sep}{rest}"
+            elif head in host_from_aliases:
+                resolved = f"{host_from_aliases[head]}{sep}{rest}"
+
+        if allow_path_join and resolved == "os.path.join":
+            continue
+        if any(resolved == p.rstrip(".") or resolved.startswith(p) for p in _FORBIDDEN_HOST_CALL_PREFIXES):
+            raise UnsupportedTestPlanError(f"disallowed host side-effect call: {resolved}")
+        if resolved in ("zipfile.Path", "zipfile.is_zipfile", "tarfile.TarFile", "tarfile.is_tarfile"):
+            raise UnsupportedTestPlanError(f"disallowed host archive call: {resolved}")
+        if isinstance(sub.func, ast.Attribute) and sub.func.attr in _FORBIDDEN_HOST_METHOD_NAMES:
+            raise UnsupportedTestPlanError(f"disallowed host mutating/IO method call: {fn_src}")
+        if resolved == "open" or fn_src == "open":
+            mode = ""
+            if len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant) and isinstance(sub.args[1].value, str):
+                mode = sub.args[1].value
+            for kw in sub.keywords:
+                if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    mode = kw.value.value
+            if any(ch in mode for ch in ("w", "a", "x", "+")):
+                raise UnsupportedTestPlanError("writable open() is disallowed on the host")
 
     for expected in expected_methods:
         if method_assert_counts.get(expected, 0) == 0:
@@ -658,14 +935,14 @@ def _validate_host_module_safe(
 
 
 class _StepMethodSplitter:
-    """Split one ``TestCase`` method into uniform sandbox step specs and trusted host statements.
+    """Split one ``TestCase`` method into uniform expression-only sandbox steps and trusted host statements.
 
-    Every candidate call / recorded expression produces a uniform step dict:
-      - ``{"kind": "exec", "src": ...}`` (pure setup/mutation step, no value recorded)
-      - ``{"kind": "probe", "pid": ..., "src": ..., "expr": ..., "seq": bool}`` (executes optional ``src`` then
-        evaluates ``expr`` — or executes ``src`` for ``assertRaises`` — recording uniform ``{ok, v|exc}``!)
-      - ``{"kind": "loop", "var": ..., "items": [...], "steps": [...]}`` (host-evaluated input sequence driven one
-        element at a time by the out-of-process recorder!)
+    Every candidate call / recorded expression produces an identical uniform step dict:
+      - ``{"kind": "exec", "src": ...}`` (pure non-candidate setup/fixture step, no value recorded)
+      - ``{"kind": "probe", "pid": ..., "expr": ..., "bind": "_vN", "seq": bool}`` (evaluates pure expression
+        ``expr`` and binds the result under recorder-generated ``_vN``, returning uniform ``{ok, v|exc}``)
+      - ``{"kind": "loop", "vars": [...], "rows": [...], "steps": [...]}`` (host-evaluated typed input rows
+        driven one element at a time by the out-of-process recorder)
     """
 
     def __init__(
@@ -675,31 +952,184 @@ class _StepMethodSplitter:
         repo_symbols: Mapping[str, _HostRepoSymbolRef],
         setup_cand_attrs: set[str],
         setup_log_attrs: set[str],
+        setup_assigned_attrs: set[str],
         module_consts: Mapping[str, ast.expr],
+        sandbox_imported_names: set[str],
+        repo_overridden_methods: set[str],
     ):
         self.method_idx = method_idx
         self.repo_symbols = dict(repo_symbols)
         self.repo_symbol_names = set(repo_symbols)
         self.setup_cand_attrs = set(setup_cand_attrs)
         self.setup_log_attrs = set(setup_log_attrs)
+        self.setup_assigned_attrs = set(setup_assigned_attrs) | self.setup_cand_attrs | self.setup_log_attrs
         self.module_consts = dict(module_consts)
+        self.sandbox_imported_names = set(sandbox_imported_names)
+        self.repo_overridden_methods = set(repo_overridden_methods)
+        self.pure_host_methods = _PURE_HOST_STDLIB_METHODS - self.repo_overridden_methods
         self.probe_counter = 0
+        self.val_counter = 0
         self.sandbox_obj_vars: set[str] = set()
         self.host_materialized_vars: set[str] = set()
         self.sandbox_only_fixture_vars: set[str] = set()
-        # Maps ast.unparse(arg_expr) -> host AST expr for every Name/Attribute/Subscript passed to candidate code.
+        self.sandbox_var_map: dict[str, str] = {}
+        self.active_loop_vars: set[str] = set()
         self.mutated_arg_exprs: dict[str, ast.expr] = {}
-        # Pure local bindings seen so far (for host-side loop iterable evaluation).
+        self.alias_links: dict[str, set[str]] = {}
+        self.aliased_passed_keys: set[str] = set()
         self.local_bindings: dict[str, ast.expr] = {}
-        # Track which self.<attr> and module constants are actually read by sandbox steps.
+        self.derived_roots: dict[str, set[str]] = {}
         self.sandbox_used_self_attrs: set[str] = set()
         self.sandbox_used_module_consts: set[str] = set()
-        self.host_used_setup_attrs: set[str] = set()
+
+    def _collect_value_roots(self, expr: ast.expr) -> set[str]:
+        roots: set[str] = set()
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id != "self" and sub.id not in self.repo_symbol_names:
+                    roots.add(sub.id)
+                    roots |= self.derived_roots.get(sub.id, set())
+            else:
+                sa = _is_self_attr(sub)
+                if sa is not None:
+                    key = f"self.{sa}"
+                    roots.add(key)
+                    roots |= self.derived_roots.get(key, set())
+        return roots
+
+    def _is_host_safe_expr_stmt(self, stmt: ast.Expr) -> bool:
+        """True when a non-candidate expression statement (e.g. ``leaked.append(...)``) can safely mirror on host."""
+        loads = _collect_load_names(stmt.value)
+        if loads & (
+            self.sandbox_only_fixture_vars
+            | self.sandbox_obj_vars
+            | self.host_materialized_vars
+            | self.repo_symbol_names
+        ):
+            return False
+        for sub in ast.walk(stmt.value):
+            sa = _is_self_attr(sub)
+            if sa is not None and (
+                sa in self.setup_cand_attrs or sa in self.setup_log_attrs or sa in ("conn", "temp_file", "temp_dir")
+            ):
+                return False
+            if isinstance(sub, ast.Call):
+                fn_src = ast.unparse(sub.func)
+                if any(
+                    fn_src == p.rstrip(".") or fn_src.startswith(p)
+                    for p in (*_FORBIDDEN_HOST_CALL_PREFIXES, "logging.")
+                ):
+                    return False
+                if fn_src == "open" or fn_src in _FORBIDDEN_HOST_BARE_CALLS:
+                    return False
+                if isinstance(sub.func, ast.Attribute) and sub.func.attr in (
+                    *_FORBIDDEN_HOST_METHOD_NAMES,
+                    "write",
+                    "writelines",
+                    "close",
+                    "flush",
+                    "seek",
+                    "truncate",
+                    "execute",
+                    "executemany",
+                    "commit",
+                    "rollback",
+                ):
+                    return False
+        return True
 
     def _next_pid(self) -> str:
         pid = f"m{self.method_idx}_p{self.probe_counter}"
         self.probe_counter += 1
         return pid
+
+    def _next_bind(self) -> str:
+        name = f"_v{self.val_counter}"
+        self.val_counter += 1
+        return name
+
+    def _link_alias(self, a: str, b: str) -> None:
+        if a == b:
+            return
+        grp = (self.alias_links.get(a) or {a}) | (self.alias_links.get(b) or {b})
+        for member in grp:
+            self.alias_links[member] = grp
+
+    def _sandbox_available_names(self) -> set[str]:
+        return (
+            self.repo_symbol_names
+            | self.sandbox_imported_names
+            | set(self.module_consts)
+            | set(self.local_bindings)
+            | self.sandbox_obj_vars
+            | self.sandbox_only_fixture_vars
+            | set(self.sandbox_var_map)
+            | self.active_loop_vars
+            | _SAFE_SANDBOX_BUILTINS
+            | {"self"}
+        )
+
+    def _check_sandbox_expr_safe(self, raw_expr: ast.expr) -> None:
+        """Refuse comprehensions/map/lambda, starred candidate calls, and host-only/unbound names in sandbox exprs."""
+        avail = self._sandbox_available_names()
+        for sub in ast.walk(raw_expr):
+            if isinstance(sub, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.Lambda)):
+                raise UnsupportedTestPlanError(
+                    f"comprehension or lambda in sandbox probe is not supported: {ast.unparse(raw_expr)}"
+                )
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name) and sub.func.id in ("map", "filter"):
+                    raise UnsupportedTestPlanError(
+                        f"map/filter in sandbox probe is not supported: {ast.unparse(raw_expr)}"
+                    )
+                if _expr_has_candidate_call(
+                    sub, self.repo_symbol_names, self.sandbox_obj_vars, self.setup_cand_attrs
+                ) and (
+                    any(isinstance(a, ast.Starred) for a in sub.args) or any(kw.arg is None for kw in sub.keywords)
+                ):
+                    raise UnsupportedTestPlanError(
+                        f"starred arguments in candidate call are not supported: {ast.unparse(sub)}"
+                    )
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in avail:
+                raise UnsupportedTestPlanError(f"sandbox expression references host-only or unbound name {sub.id!r}")
+            sa = _is_self_attr(sub)
+            if sa is not None and sa not in self.setup_assigned_attrs:
+                raise UnsupportedTestPlanError(f"sandbox expression references host-only attribute self.{sa}")
+
+    def _rewrite_sandbox_expr(self, expr: ast.expr) -> str:
+        """Rewrite any loaded Name in ``self.sandbox_var_map`` to its recorder-generated ``_vN`` binding."""
+        if not self.sandbox_var_map:
+            return ast.unparse(expr)
+
+        class _VarRewriter(ast.NodeTransformer):
+            def __init__(self, vmap: Mapping[str, str]):
+                self._vmap = vmap
+
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                if isinstance(node.ctx, ast.Load) and node.id in self._vmap:
+                    return ast.parse(self._vmap[node.id], mode="eval").body
+                return node
+
+        rewritten = _VarRewriter(self.sandbox_var_map).visit(copy.deepcopy(expr))
+        ast.fix_missing_locations(rewritten)
+        return ast.unparse(rewritten)
+
+    def _rewrite_sandbox_stmt_src(self, stmt: ast.stmt) -> str:
+        if not self.sandbox_var_map:
+            return ast.unparse(stmt)
+
+        class _StmtVarRewriter(ast.NodeTransformer):
+            def __init__(self, vmap: Mapping[str, str]):
+                self._vmap = vmap
+
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                if isinstance(node.ctx, ast.Load) and node.id in self._vmap:
+                    return ast.parse(self._vmap[node.id], mode="eval").body
+                return node
+
+        rewritten = _StmtVarRewriter(self.sandbox_var_map).visit(copy.deepcopy(stmt))
+        ast.fix_missing_locations(rewritten)
+        return ast.unparse(rewritten)
 
     def _needs_sandbox_eval(self, expr: ast.expr) -> bool:
         if _is_inspect_getsource_call(expr, self.repo_symbols):
@@ -717,24 +1147,22 @@ class _StepMethodSplitter:
         self,
         *,
         pid: str,
-        src: str,
-        expr: str | None,
+        expr: str,
+        bind: str,
         in_loop: bool,
     ) -> dict[str, Any]:
-        for code in (src, expr or ""):
-            if code:
-                try:
-                    t = ast.parse(code)
-                except SyntaxError:
-                    t = None
-                if t is not None:
-                    for sub in ast.walk(t):
-                        sa = _is_self_attr(sub)
-                        if sa is not None:
-                            self.sandbox_used_self_attrs.add(sa)
-                        if isinstance(sub, ast.Name) and sub.id in self.module_consts:
-                            self.sandbox_used_module_consts.add(sub.id)
-        return {"kind": "probe", "pid": pid, "src": src, "expr": expr, "seq": in_loop}
+        try:
+            t = ast.parse(expr, mode="eval")
+        except SyntaxError:
+            t = None
+        if t is not None:
+            for sub in ast.walk(t):
+                sa = _is_self_attr(sub)
+                if sa is not None:
+                    self.sandbox_used_self_attrs.add(sa)
+                if isinstance(sub, ast.Name) and sub.id in self.module_consts:
+                    self.sandbox_used_module_consts.add(sub.id)
+        return {"kind": "probe", "pid": pid, "expr": expr, "bind": bind, "seq": in_loop}
 
     def _make_exec_step(self, src: str) -> dict[str, Any]:
         try:
@@ -750,8 +1178,10 @@ class _StepMethodSplitter:
                     self.sandbox_used_module_consts.add(sub.id)
         return {"kind": "exec", "src": src}
 
-    def _is_definitely_immutable_local(self, var_name: str) -> bool:
+    def _is_definitely_immutable_name(self, var_name: str) -> bool:
         rhs = self.local_bindings.get(var_name)
+        if rhs is None:
+            rhs = self.module_consts.get(var_name)
         if rhs is None:
             return False
         if isinstance(rhs, (ast.Constant, ast.JoinedStr)):
@@ -769,15 +1199,13 @@ class _StepMethodSplitter:
         post_host_stmts: list[ast.stmt],
         *,
         in_loop: bool,
+        in_bool_assert: bool = False,
     ) -> ast.expr:
         if _is_inspect_getsource_call(expr, self.repo_symbols):
             return copy.deepcopy(expr)
         if not self._needs_sandbox_eval(expr):
             return copy.deepcopy(expr)
 
-        # Push probing DOWN through pure host builtins AND pure stdlib methods on candidate return values
-        # (e.g. `redact_auth_header("bearer x").startswith("Bearer [REDACTED]")` probes ONLY the call receiver,
-        # keeping `"Bearer [REDACTED]"` strictly on the host!).
         if isinstance(expr, ast.Call):
             fn = expr.func
             is_host_builtin = isinstance(fn, ast.Name) and fn.id in (
@@ -799,39 +1227,51 @@ class _StepMethodSplitter:
             if is_host_builtin:
                 new_call = copy.deepcopy(expr)
                 new_call.args = [
-                    self._replace_tainted_subexprs(a, sb_steps, post_host_stmts, in_loop=in_loop) for a in expr.args
+                    self._replace_tainted_subexprs(
+                        a, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=in_bool_assert
+                    )
+                    for a in expr.args
                 ]
                 new_call.keywords = [
                     ast.keyword(
                         arg=kw.arg,
-                        value=self._replace_tainted_subexprs(kw.value, sb_steps, post_host_stmts, in_loop=in_loop),
+                        value=self._replace_tainted_subexprs(
+                            kw.value, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=in_bool_assert
+                        ),
                     )
                     for kw in expr.keywords
                 ]
                 return new_call
 
-            if (
-                isinstance(fn, ast.Attribute)
-                and fn.attr in _PURE_HOST_STDLIB_METHODS
-                and isinstance(fn.value, ast.Call)
-                and self._needs_sandbox_eval(fn.value)
-            ):
-                new_recv = self._replace_tainted_subexprs(fn.value, sb_steps, post_host_stmts, in_loop=in_loop)
-                new_args = [
-                    self._replace_tainted_subexprs(a, sb_steps, post_host_stmts, in_loop=in_loop) for a in expr.args
-                ]
-                new_kws = [
-                    ast.keyword(
-                        arg=kw.arg,
-                        value=self._replace_tainted_subexprs(kw.value, sb_steps, post_host_stmts, in_loop=in_loop),
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Call) and self._needs_sandbox_eval(fn.value):
+                if fn.attr in self.repo_overridden_methods and in_bool_assert:
+                    raise UnsupportedTestPlanError(
+                        f"overridden builtin-subclass method {fn.attr!r} inside boolean assertion is not supported"
                     )
-                    for kw in expr.keywords
-                ]
-                return ast.Call(
-                    func=ast.Attribute(value=new_recv, attr=fn.attr, ctx=ast.Load()),
-                    args=new_args,
-                    keywords=new_kws,
-                )
+                if fn.attr in self.pure_host_methods:
+                    new_recv = self._replace_tainted_subexprs(
+                        fn.value, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+                    )
+                    new_args = [
+                        self._replace_tainted_subexprs(
+                            a, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+                        )
+                        for a in expr.args
+                    ]
+                    new_kws = [
+                        ast.keyword(
+                            arg=kw.arg,
+                            value=self._replace_tainted_subexprs(
+                                kw.value, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+                            ),
+                        )
+                        for kw in expr.keywords
+                    ]
+                    return ast.Call(
+                        func=ast.Attribute(value=new_recv, attr=fn.attr, ctx=ast.Load()),
+                        args=new_args,
+                        keywords=new_kws,
+                    )
 
         if (
             isinstance(expr, ast.Subscript)
@@ -839,7 +1279,9 @@ class _StepMethodSplitter:
             and not self._needs_sandbox_eval(expr.slice)
         ):
             return ast.Subscript(
-                value=self._replace_tainted_subexprs(expr.value, sb_steps, post_host_stmts, in_loop=in_loop),
+                value=self._replace_tainted_subexprs(
+                    expr.value, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+                ),
                 slice=copy.deepcopy(expr.slice),
                 ctx=ast.Load(),
             )
@@ -848,33 +1290,51 @@ class _StepMethodSplitter:
             gen_copy = copy.deepcopy(expr)
             for g in gen_copy.generators:
                 if self._needs_sandbox_eval(g.iter):
-                    g.iter = self._replace_tainted_subexprs(g.iter, sb_steps, post_host_stmts, in_loop=in_loop)
+                    g.iter = self._replace_tainted_subexprs(
+                        g.iter, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+                    )
             if not self._needs_sandbox_eval(gen_copy.elt):
                 return gen_copy
 
         if isinstance(expr, ast.Compare):
             cmp_copy = copy.deepcopy(expr)
-            cmp_copy.left = self._replace_tainted_subexprs(expr.left, sb_steps, post_host_stmts, in_loop=in_loop)
+            cmp_copy.left = self._replace_tainted_subexprs(
+                expr.left, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False
+            )
             cmp_copy.comparators = [
-                self._replace_tainted_subexprs(c, sb_steps, post_host_stmts, in_loop=in_loop) for c in expr.comparators
+                self._replace_tainted_subexprs(c, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=False)
+                for c in expr.comparators
             ]
             return cmp_copy
 
         if isinstance(expr, ast.BoolOp):
             bo_copy = copy.deepcopy(expr)
             bo_copy.values = [
-                self._replace_tainted_subexprs(v, sb_steps, post_host_stmts, in_loop=in_loop) for v in expr.values
+                self._replace_tainted_subexprs(
+                    v, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=in_bool_assert
+                )
+                for v in expr.values
             ]
             return bo_copy
 
         if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
             return ast.UnaryOp(
                 op=ast.Not(),
-                operand=self._replace_tainted_subexprs(expr.operand, sb_steps, post_host_stmts, in_loop=in_loop),
+                operand=self._replace_tainted_subexprs(
+                    expr.operand, sb_steps, post_host_stmts, in_loop=in_loop, in_bool_assert=in_bool_assert
+                ),
             )
 
+        self._check_sandbox_expr_safe(expr)
         pid = self._next_pid()
-        sb_steps.append(self._make_probe_step(pid=pid, src="", expr=ast.unparse(expr), in_loop=in_loop))
+        sb_steps.append(
+            self._make_probe_step(
+                pid=pid,
+                expr=self._rewrite_sandbox_expr(expr),
+                bind=self._next_bind(),
+                in_loop=in_loop,
+            )
+        )
         self._record_mutated_arg_exprs(expr, sb_steps, post_host_stmts, in_loop=in_loop)
         return _make_get_expr(pid, in_loop=in_loop)
 
@@ -885,9 +1345,8 @@ class _StepMethodSplitter:
         host_stmts: list[ast.stmt],
         *,
         in_loop: bool,
-        require_known_binding: bool = False,
     ) -> None:
-        """Snapshot every mutable Name, self.attr, or Subscript argument after a candidate call."""
+        """Snapshot mutable Name, self.attr, or Subscript arguments symmetrically across ALL candidate call sites."""
         seen_keys: set[str] = set()
         for sub in ast.walk(call_node):
             if not isinstance(sub, ast.Call):
@@ -899,9 +1358,7 @@ class _StepMethodSplitter:
                 if isinstance(arg, ast.Name):
                     if arg.id in self.repo_symbol_names or arg.id in self.sandbox_obj_vars or arg.id == "self":
                         continue
-                    if arg.id in self.sandbox_only_fixture_vars or self._is_definitely_immutable_local(arg.id):
-                        continue
-                    if require_known_binding and arg.id not in self.local_bindings:
+                    if arg.id in self.sandbox_only_fixture_vars or self._is_definitely_immutable_name(arg.id):
                         continue
                     targets.append(arg)
                 elif isinstance(arg, ast.Attribute):
@@ -926,7 +1383,6 @@ class _StepMethodSplitter:
                             and root.id not in self.sandbox_obj_vars
                             and root.id not in self.sandbox_only_fixture_vars
                             and root.id != "self"
-                            and (not require_known_binding or root.id in self.local_bindings)
                         )
                     elif isinstance(root, ast.Attribute):
                         sa = _is_self_attr(root)
@@ -936,8 +1392,6 @@ class _StepMethodSplitter:
                             and sa not in self.setup_log_attrs
                             and sa not in ("conn", "temp_file", "temp_dir")
                         )
-                    if require_known_binding and not root_ok:
-                        continue
                     targets.append(arg)
                     if root_ok:
                         targets.append(root)
@@ -948,8 +1402,17 @@ class _StepMethodSplitter:
                     if key in seen_keys:
                         continue
                     seen_keys.add(key)
+                    if key in self.alias_links:
+                        self.aliased_passed_keys |= self.alias_links[key] - {key}
                     pid = self._next_pid()
-                    sb_steps.append(self._make_probe_step(pid=pid, src="", expr=key, in_loop=in_loop))
+                    sb_steps.append(
+                        self._make_probe_step(
+                            pid=pid,
+                            expr=self._rewrite_sandbox_expr(target_expr),
+                            bind=self._next_bind(),
+                            in_loop=in_loop,
+                        )
+                    )
                     if in_loop:
                         mut_var = f"_shield_mut_{pid}"
                         host_stmts.append(
@@ -986,7 +1449,7 @@ class _StepMethodSplitter:
         return False
 
     def _future_uses_as_candidate_arg_or_attr(self, var_name: str, remaining: list[ast.stmt]) -> bool:
-        stdlib_attrs = (*_PURE_HOST_STDLIB_METHODS, "prefixlen", "url")
+        stdlib_attrs = (*self.pure_host_methods, "prefixlen", "url")
         for st in remaining:
             for sub in ast.walk(st):
                 if isinstance(sub, ast.Call):
@@ -994,7 +1457,7 @@ class _StepMethodSplitter:
                         isinstance(sub.func, ast.Attribute)
                         and isinstance(sub.func.value, ast.Name)
                         and sub.func.value.id == var_name
-                        and sub.func.attr not in _PURE_HOST_STDLIB_METHODS
+                        and sub.func.attr not in self.pure_host_methods
                     ):
                         return True
                     if _expr_has_candidate_call(
@@ -1040,7 +1503,7 @@ class _StepMethodSplitter:
     def _eval_host_loop_inputs(
         self, for_stmt: ast.For, used_targets: set[str]
     ) -> tuple[list[str], list[list[Any]]] | None:
-        """Evaluate pure loop iterables on the host and extract ONLY the loop variables needed by sandbox steps."""
+        """Evaluate pure loop iterables on the host and encode typed rows for ONLY sandbox-needed variables."""
         env: dict[str, Any] = {}
         for k, expr in {**self.module_consts, **self.local_bindings}.items():
             try:
@@ -1048,7 +1511,6 @@ class _StepMethodSplitter:
             except (ValueError, SyntaxError):
                 continue
 
-        # Support direct literals, local variables, `d.items()`, `d.keys()`, `zip(a, b)`.
         it = for_stmt.iter
         raw_items: list[Any] | None = None
         if isinstance(it, ast.Name) and it.id in env:
@@ -1095,7 +1557,7 @@ class _StepMethodSplitter:
             tname = for_stmt.target.id
             if tname not in used_targets:
                 return [], [[] for _ in raw_items]
-            return [tname], [[item] for item in raw_items]
+            return [tname], [[_encode_loop_value(item)] for item in raw_items]
 
         if isinstance(for_stmt.target, (ast.Tuple, ast.List)) and all(
             isinstance(el, ast.Name) for el in for_stmt.target.elts
@@ -1107,7 +1569,7 @@ class _StepMethodSplitter:
             for item in raw_items:
                 if not isinstance(item, (tuple, list)) or len(item) != len(names):
                     return None
-                rows.append([item[i] for i in keep_indices])
+                rows.append([_encode_loop_value(item[i]) for i in keep_indices])
             return kept_names, rows
         return None
 
@@ -1122,6 +1584,10 @@ class _StepMethodSplitter:
 
         for idx, stmt in enumerate(stmts):
             remaining = stmts[idx + 1 :]
+
+            # Drop bare-constant expression statements (e.g. method docstrings) so they never ship to the sandbox.
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                continue
 
             # Reject candidate-guarded `if` containing assertions.
             if isinstance(stmt, ast.If):
@@ -1138,24 +1604,29 @@ class _StepMethodSplitter:
                 ar = _is_assert_raises_with(stmt)
                 if ar is not None:
                     ar_call, opt_var = ar
-                    pid = self._next_pid()
-                    # Uniform probe step! Indistinguishable from any value call in Process 2!
-                    if (
-                        len(stmt.body) == 1
-                        and isinstance(stmt.body[0], ast.Expr)
-                        and _is_self_call(stmt.body[0].value) is None
+                    if len(stmt.body) != 1:
+                        raise UnsupportedTestPlanError("multi-statement assertRaises body is not supported")
+                    only = stmt.body[0]
+                    if (isinstance(only, ast.Expr) and _is_self_call(only.value) is None) or (
+                        isinstance(only, ast.Assign)
+                        and len(only.targets) == 1
+                        and isinstance(only.targets[0], ast.Name)
                     ):
-                        sb_steps.append(
-                            self._make_probe_step(
-                                pid=pid,
-                                src="",
-                                expr=ast.unparse(stmt.body[0].value),
-                                in_loop=in_loop,
-                            )
-                        )
+                        raw_expr = only.value
                     else:
-                        body_src = "\n".join(ast.unparse(b) for b in stmt.body)
-                        sb_steps.append(self._make_probe_step(pid=pid, src=body_src, expr=None, in_loop=in_loop))
+                        raise UnsupportedTestPlanError(
+                            f"unsupported statement inside assertRaises body: {type(only).__name__}"
+                        )
+                    self._check_sandbox_expr_safe(raw_expr)
+                    pid = self._next_pid()
+                    sb_steps.append(
+                        self._make_probe_step(
+                            pid=pid,
+                            expr=self._rewrite_sandbox_expr(raw_expr),
+                            bind=self._next_bind(),
+                            in_loop=in_loop,
+                        )
+                    )
                     replay_fn = "_shield_replay_exc_seq" if in_loop else "_shield_replay_exc"
                     host_stmts.append(
                         ast.With(
@@ -1168,13 +1639,7 @@ class _StepMethodSplitter:
                             body=[ast.Expr(value=_make_call(replay_fn, [ast.Constant(value=pid)]))],
                         )
                     )
-                    self._record_mutated_arg_exprs(
-                        ast.Module(body=stmt.body, type_ignores=[]),
-                        sb_steps,
-                        host_stmts,
-                        in_loop=in_loop,
-                        require_known_binding=True,
-                    )
+                    self._record_mutated_arg_exprs(raw_expr, sb_steps, host_stmts, in_loop=in_loop)
                     continue
 
                 has_cand = any(
@@ -1199,20 +1664,17 @@ class _StepMethodSplitter:
                     if self._block_has_assertions(stmt.body):
                         host_stmts.append(copy.deepcopy(stmt))
                     elif used_later_in_sandbox:
-                        sb_steps.append(self._make_exec_step(ast.unparse(stmt)))
+                        sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                         self.sandbox_only_fixture_vars |= with_vars
                     else:
                         host_stmts.append(copy.deepcopy(stmt))
                     continue
 
-                # `with` block whose body contains candidate calls (e.g. `with open(cfg) as f:` or
-                # `with tempfile.NamedTemporaryFile(...) as f:`): open context via enter/exit steps so every
-                # inner candidate call remains an individual out-of-process step!
                 if len(stmt.items) == 1:
                     item0 = stmt.items[0]
                     ctx_var = f"_shield_ctx_{self.method_idx}_{self.probe_counter}"
                     self.probe_counter += 1
-                    enter_src = f"{ctx_var} = {ast.unparse(item0.context_expr)}"
+                    enter_src = f"{ctx_var} = {self._rewrite_sandbox_expr(item0.context_expr)}"
                     if item0.optional_vars is not None:
                         opt_names = _collect_store_names(item0.optional_vars)
                         self.sandbox_only_fixture_vars |= opt_names
@@ -1231,46 +1693,90 @@ class _StepMethodSplitter:
 
             # 2. `try:` block
             if isinstance(stmt, ast.Try):
-                has_fail_handler = any(self._block_has_assertions(h.body) for h in stmt.handlers)
+                has_fail_handler = any(self._block_has_assertions(h.body) for h in stmt.handlers) or bool(
+                    stmt.orelse and self._block_has_assertions(stmt.orelse)
+                )
                 if has_fail_handler and not stmt.finalbody:
-                    pid = self._next_pid()
-                    if len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Expr):
+                    if stmt.orelse and self._block_has_candidate_activity(stmt.orelse):
+                        raise UnsupportedTestPlanError("candidate calls inside try/else are not supported")
+                    if any(self._block_has_candidate_activity(h.body) for h in stmt.handlers):
+                        raise UnsupportedTestPlanError("candidate calls inside except handler are not supported")
+                    for body_node in stmt.body:
+                        for sub in ast.walk(body_node):
+                            if _is_self_call(sub) is not None:
+                                raise UnsupportedTestPlanError(
+                                    "self.* calls inside try body with handler are not supported"
+                                )
+                    if len(stmt.body) != 1:
+                        raise UnsupportedTestPlanError("multi-statement try body with handler is not supported")
+                    only_try = stmt.body[0]
+                    if isinstance(only_try, ast.Expr):
+                        raw_expr = only_try.value
+                        self._check_sandbox_expr_safe(raw_expr)
+                        pid = self._next_pid()
                         sb_steps.append(
                             self._make_probe_step(
                                 pid=pid,
-                                src="",
-                                expr=ast.unparse(stmt.body[0].value),
+                                expr=self._rewrite_sandbox_expr(raw_expr),
+                                bind=self._next_bind(),
                                 in_loop=in_loop,
                             )
                         )
+                        replay_fn = "_shield_replay_exc_seq" if in_loop else "_shield_replay_exc"
+                        host_try_body: list[ast.stmt] = [
+                            ast.Expr(value=_make_call(replay_fn, [ast.Constant(value=pid)]))
+                        ]
+                    elif (
+                        isinstance(only_try, ast.Assign)
+                        and len(only_try.targets) == 1
+                        and isinstance(only_try.targets[0], ast.Name)
+                    ):
+                        raw_expr = only_try.value
+                        self._check_sandbox_expr_safe(raw_expr)
+                        pid = self._next_pid()
+                        bind_name = self._next_bind()
+                        tvar = only_try.targets[0].id
+                        sb_steps.append(
+                            self._make_probe_step(
+                                pid=pid,
+                                expr=self._rewrite_sandbox_expr(raw_expr),
+                                bind=bind_name,
+                                in_loop=in_loop,
+                            )
+                        )
+                        self.sandbox_var_map[tvar] = bind_name
+                        self.host_materialized_vars.add(tvar)
+                        host_try_body = [
+                            ast.Assign(
+                                targets=[ast.Name(id=tvar, ctx=ast.Store())],
+                                value=_make_get_expr(pid, in_loop=in_loop),
+                            )
+                        ]
                     else:
-                        sb_steps.append(
-                            self._make_probe_step(
-                                pid=pid,
-                                src="\n".join(ast.unparse(b) for b in stmt.body),
-                                expr=None,
-                                in_loop=in_loop,
-                            )
+                        raise UnsupportedTestPlanError(
+                            "multi-statement or non-expression try body with handler is not supported"
                         )
-                    replay_fn = "_shield_replay_exc_seq" if in_loop else "_shield_replay_exc"
                     host_stmts.append(
                         ast.Try(
-                            body=[ast.Expr(value=_make_call(replay_fn, [ast.Constant(value=pid)]))],
+                            body=host_try_body,
                             handlers=copy.deepcopy(stmt.handlers),
-                            orelse=[],
+                            orelse=copy.deepcopy(stmt.orelse),
                             finalbody=[],
                         )
                     )
+                    self._record_mutated_arg_exprs(raw_expr, sb_steps, host_stmts, in_loop=in_loop)
                     continue
 
-                if stmt.handlers:
+                if stmt.handlers or stmt.orelse:
                     raise UnsupportedTestPlanError(
-                        "try/except with candidate calls and non-fail handler is not supported"
+                        "try/except with candidate calls and non-fail handler or else is not supported"
                     )
                 inner_sb, inner_host = self.split_block(stmt.body, in_loop=in_loop)
                 sb_steps.extend(inner_sb)
                 if stmt.finalbody:
-                    sb_steps.append(self._make_exec_step("\n".join(ast.unparse(f) for f in stmt.finalbody)))
+                    sb_steps.append(
+                        self._make_exec_step("\n".join(self._rewrite_sandbox_stmt_src(f) for f in stmt.finalbody))
+                    )
                 host_stmts.extend(inner_host)
                 continue
 
@@ -1279,8 +1785,13 @@ class _StepMethodSplitter:
                 if not self._block_has_candidate_activity(stmt.body):
                     host_stmts.append(copy.deepcopy(stmt))
                     continue
-                inner_sb, inner_host = self.split_block(stmt.body, in_loop=True)
-                # Find which loop target names are actually read by `inner_sb`.
+                loop_target_names = _collect_store_names(stmt.target)
+                prev_loop_vars = set(self.active_loop_vars)
+                self.active_loop_vars |= loop_target_names
+                try:
+                    inner_sb, inner_host = self.split_block(stmt.body, in_loop=True)
+                finally:
+                    self.active_loop_vars = prev_loop_vars
                 sb_loads: set[str] = set()
                 for stp in inner_sb:
                     for key in ("src", "expr"):
@@ -1304,7 +1815,8 @@ class _StepMethodSplitter:
             if isinstance(stmt, ast.Expr):
                 sc = _is_self_call(stmt.value)
                 if sc is not None and (sc[0] in _ASSERT_METHODS or sc[0] == "fail"):
-                    _, call_node = sc
+                    method_name, call_node = sc
+                    is_bool_assert = method_name in ("assertTrue", "assertFalse")
                     post_host: list[ast.stmt] = []
                     new_args: list[ast.expr] = []
                     for arg_idx, arg in enumerate(call_node.args):
@@ -1320,43 +1832,61 @@ class _StepMethodSplitter:
                                     any_other_is_candidate = True
                                     break
                             if not any_other_is_candidate:
-                                replaced = self._replace_tainted_subexprs(arg, sb_steps, post_host, in_loop=in_loop)
+                                replaced = self._replace_tainted_subexprs(
+                                    arg, sb_steps, post_host, in_loop=in_loop, in_bool_assert=is_bool_assert
+                                )
                                 new_args.append(self._substitute_mutated_arg_exprs(replaced))
                                 continue
-                        new_args.append(self._replace_tainted_subexprs(arg, sb_steps, post_host, in_loop=in_loop))
+                        new_args.append(
+                            self._replace_tainted_subexprs(
+                                arg, sb_steps, post_host, in_loop=in_loop, in_bool_assert=is_bool_assert
+                            )
+                        )
                     new_kws = [
                         ast.keyword(
                             arg=kw.arg,
-                            value=self._replace_tainted_subexprs(kw.value, sb_steps, post_host, in_loop=in_loop),
+                            value=self._replace_tainted_subexprs(
+                                kw.value, sb_steps, post_host, in_loop=in_loop, in_bool_assert=False
+                            ),
                         )
                         for kw in call_node.keywords
                     ]
                     new_call = ast.Call(func=copy.deepcopy(call_node.func), args=new_args, keywords=new_kws)
                     host_stmts.append(ast.Expr(value=new_call))
                     host_stmts.extend(post_host)
-                    for sub in ast.walk(new_call):
-                        sa = _is_self_attr(sub)
-                        if sa is not None:
-                            self.host_used_setup_attrs.add(sa)
                     continue
 
                 if self._needs_sandbox_eval(stmt.value):
-                    # Uniform probe (even void candidate calls like `write_csv(...)` or `builder.select(...)`
-                    # execute cleanly as a step and fail if they raise!).
+                    if (
+                        isinstance(stmt.value, ast.Call)
+                        and isinstance(stmt.value.func, ast.Attribute)
+                        and not self._needs_sandbox_eval(stmt.value.func.value)
+                    ):
+                        raise UnsupportedTestPlanError(
+                            f"mutating non-candidate receiver with candidate expression is not supported: {ast.unparse(stmt.value)}"
+                        )
+                    self._check_sandbox_expr_safe(stmt.value)
                     pid = self._next_pid()
                     sb_steps.append(
-                        self._make_probe_step(pid=pid, src=ast.unparse(stmt), expr="None", in_loop=in_loop)
+                        self._make_probe_step(
+                            pid=pid,
+                            expr=self._rewrite_sandbox_expr(stmt.value),
+                            bind=self._next_bind(),
+                            in_loop=in_loop,
+                        )
                     )
                     host_stmts.append(ast.Expr(value=_make_get_expr(pid, in_loop=in_loop)))
                     self._record_mutated_arg_exprs(stmt.value, sb_steps, host_stmts, in_loop=in_loop)
                     continue
 
                 if _collect_load_names(stmt.value) & self.sandbox_only_fixture_vars:
-                    sb_steps.append(self._make_exec_step(ast.unparse(stmt)))
+                    sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                     continue
 
                 if self._block_has_candidate_activity(remaining):
-                    sb_steps.append(self._make_exec_step(ast.unparse(stmt)))
+                    sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
+                    if self._is_host_safe_expr_stmt(stmt):
+                        host_stmts.append(copy.deepcopy(stmt))
                 else:
                     host_stmts.append(copy.deepcopy(stmt))
                 continue
@@ -1371,13 +1901,20 @@ class _StepMethodSplitter:
                 if isinstance(target_node, (ast.Tuple, ast.List)):
                     unpacked_names = _collect_store_names(target_node)
                     if self._needs_sandbox_eval(stmt.value):
+                        self._check_sandbox_expr_safe(stmt.value)
                         pid = self._next_pid()
-                        tuple_expr = (
-                            "(" + ", ".join(el.id for el in target_node.elts if isinstance(el, ast.Name)) + ",)"
-                        )
+                        bind_name = self._next_bind()
                         sb_steps.append(
-                            self._make_probe_step(pid=pid, src=ast.unparse(stmt), expr=tuple_expr, in_loop=in_loop)
+                            self._make_probe_step(
+                                pid=pid,
+                                expr=self._rewrite_sandbox_expr(stmt.value),
+                                bind=bind_name,
+                                in_loop=in_loop,
+                            )
                         )
+                        for el_i, el in enumerate(target_node.elts):
+                            if isinstance(el, ast.Name):
+                                self.sandbox_var_map[el.id] = f"{bind_name}[{el_i}]"
                         host_stmts.append(
                             ast.Assign(
                                 targets=[copy.deepcopy(target_node)],
@@ -1392,19 +1929,30 @@ class _StepMethodSplitter:
                         host_stmts.append(copy.deepcopy(stmt))
                     else:
                         self.sandbox_only_fixture_vars |= unpacked_names
-                    sb_steps.append(self._make_exec_step(ast.unparse(stmt)))
+                    val_roots = self._collect_value_roots(stmt.value)
+                    for un in unpacked_names:
+                        self.derived_roots[un] = set(val_roots)
+                    sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                     continue
 
                 var_name = target_node.id
                 if self._needs_sandbox_eval(stmt.value):
+                    self._check_sandbox_expr_safe(stmt.value)
+                    pid = self._next_pid()
+                    bind_name = self._next_bind()
+                    sb_steps.append(
+                        self._make_probe_step(
+                            pid=pid,
+                            expr=self._rewrite_sandbox_expr(stmt.value),
+                            bind=bind_name,
+                            in_loop=in_loop,
+                        )
+                    )
+                    self.sandbox_var_map[var_name] = bind_name
                     used_as_cand_obj = self._future_uses_as_candidate_arg_or_attr(var_name, remaining)
                     if used_as_cand_obj:
                         self.sandbox_obj_vars.add(var_name)
                         if self._future_uses_in_host_non_cand(var_name, remaining):
-                            pid = self._next_pid()
-                            sb_steps.append(
-                                self._make_probe_step(pid=pid, src=ast.unparse(stmt), expr=var_name, in_loop=in_loop)
-                            )
                             host_stmts.append(
                                 ast.Assign(
                                     targets=[ast.Name(id=var_name, ctx=ast.Store())],
@@ -1413,18 +1961,9 @@ class _StepMethodSplitter:
                             )
                             self.host_materialized_vars.add(var_name)
                         else:
-                            # Still probe for unexpected exceptions during construction!
-                            pid = self._next_pid()
-                            sb_steps.append(
-                                self._make_probe_step(pid=pid, src=ast.unparse(stmt), expr="None", in_loop=in_loop)
-                            )
                             host_stmts.append(ast.Expr(value=_make_get_expr(pid, in_loop=in_loop)))
                     else:
                         self.sandbox_obj_vars.discard(var_name)
-                        pid = self._next_pid()
-                        sb_steps.append(
-                            self._make_probe_step(pid=pid, src=ast.unparse(stmt), expr=var_name, in_loop=in_loop)
-                        )
                         host_stmts.append(
                             ast.Assign(
                                 targets=[ast.Name(id=var_name, ctx=ast.Store())],
@@ -1435,25 +1974,116 @@ class _StepMethodSplitter:
                     self._record_mutated_arg_exprs(stmt.value, sb_steps, host_stmts, in_loop=in_loop)
                     continue
 
-                # Non-candidate assignment: keep on host (unless fixture-only), record in local_bindings for loops,
-                # and provisionally add to sandbox steps (dead-store pruning removes all expected-only bindings!).
                 self.sandbox_obj_vars.discard(var_name)
                 self.host_materialized_vars.discard(var_name)
+                self.sandbox_var_map.pop(var_name, None)
                 for mk in [k for k in self.mutated_arg_exprs if k == var_name or k.startswith(f"{var_name}[")]:
                     del self.mutated_arg_exprs[mk]
                 self.local_bindings[var_name] = copy.deepcopy(stmt.value)
+                self.derived_roots[var_name] = self._collect_value_roots(stmt.value)
+                if isinstance(stmt.value, (ast.Name, ast.Attribute, ast.Subscript)):
+                    self._link_alias(var_name, ast.unparse(stmt.value))
+                elif isinstance(stmt.value, (ast.Tuple, ast.List, ast.Dict, ast.BoolOp, ast.IfExp)):
+                    for load_n in _collect_load_names(stmt.value):
+                        if load_n not in self.repo_symbol_names and load_n != "self":
+                            self._link_alias(var_name, load_n)
+                    for sub in ast.walk(stmt.value):
+                        sa = _is_self_attr(sub)
+                        if sa is not None:
+                            self._link_alias(var_name, f"self.{sa}")
                 if not _is_host_unsafe_fixture_expr(stmt.value) and not (
                     _collect_load_names(stmt.value) & self.sandbox_only_fixture_vars
                 ):
                     host_stmts.append(copy.deepcopy(stmt))
                 else:
                     self.sandbox_only_fixture_vars.add(var_name)
-                sb_steps.append({"kind": "assign", "var": var_name, "src": ast.unparse(stmt)})
+                sb_steps.append({"kind": "assign", "var": var_name, "src": self._rewrite_sandbox_stmt_src(stmt)})
                 continue
 
             raise UnsupportedTestPlanError(f"unsupported statement in test method: {type(stmt).__name__}")
 
         return sb_steps, host_stmts
+
+    def validate_no_expected_or_alias_leaks(
+        self,
+        pruned_steps: list[dict[str, Any]],
+        host_stmts: list[ast.stmt],
+    ) -> None:
+        """Refuse plans where a sandbox-subscripted container or aliased candidate arg is read on host assertions."""
+        sb_subscripted_roots: set[str] = set()
+
+        def _collect_sb_subscripts(steps: list[dict[str, Any]]) -> None:
+            for stp in steps:
+                if stp["kind"] == "loop":
+                    _collect_sb_subscripts(stp["steps"])
+                    continue
+                for key in ("src", "expr"):
+                    txt = stp.get(key) or ""
+                    if not txt:
+                        continue
+                    try:
+                        tr = ast.parse(txt)
+                    except SyntaxError:
+                        continue
+                    for n in ast.walk(tr):
+                        if isinstance(n, ast.Subscript):
+                            r = n.value
+                            while isinstance(r, ast.Subscript):
+                                r = r.value
+                            if isinstance(r, ast.Name) and not r.id.startswith("_v"):
+                                sb_subscripted_roots.add(r.id)
+                            else:
+                                sa = _is_self_attr(r)
+                                if sa is not None:
+                                    sb_subscripted_roots.add(f"self.{sa}")
+
+        _collect_sb_subscripts(pruned_steps)
+
+        host_expected_roots: set[str] = set()
+        host_assert_keys: set[str] = set()
+        host_block = ast.Module(body=host_stmts, type_ignores=[])
+        for sub in ast.walk(host_block):
+            sc = _is_self_call(sub)
+            if sc is None or sc[0] not in _ASSERT_METHODS:
+                continue
+            for arg in sc[1].args:
+                for n in ast.walk(arg):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id.startswith("_shield_"):
+                        continue
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                        if (
+                            n.id != "self"
+                            and n.id not in self.host_materialized_vars
+                            and not n.id.startswith("_shield_")
+                        ):
+                            host_expected_roots.add(n.id)
+                            host_assert_keys.add(n.id)
+                    else:
+                        sa = _is_self_attr(n)
+                        if sa is not None:
+                            host_expected_roots.add(f"self.{sa}")
+                            host_assert_keys.add(f"self.{sa}")
+
+        expanded_expected = set(host_expected_roots)
+        changed = True
+        while changed:
+            changed = False
+            for r in list(expanded_expected):
+                deps = self.derived_roots.get(r)
+                if deps and not deps.issubset(expanded_expected):
+                    expanded_expected |= deps
+                    changed = True
+
+        leaked = sb_subscripted_roots & expanded_expected
+        if leaked:
+            raise UnsupportedTestPlanError(
+                f"container subscripted in sandbox cannot also be read on host assertion expected side: {sorted(leaked)}"
+            )
+        aliased_hit = self.aliased_passed_keys & host_assert_keys
+        if aliased_hit:
+            raise UnsupportedTestPlanError(
+                f"aliased candidate argument asserted on host is not supported: {sorted(aliased_hit)}"
+            )
 
 
 def _prune_dead_steps(steps: list[dict[str, Any]], live_out: set[str] | None = None) -> list[dict[str, Any]]:
@@ -1489,11 +2119,10 @@ def _prune_setup_steps(setup_stmts: list[ast.stmt], used_self_attrs: set[str]) -
     """Keep only sandbox-needed ``setUp`` statements (so host-only ``self.expected`` NEVER enters sandbox)."""
     kept: list[ast.stmt] = []
     live_attrs = set(used_self_attrs)
-    # Two-pass backward liveness over setup statements for self.<attr> dependencies.
     for stmt in reversed(setup_stmts):
         stmt_src = ast.unparse(stmt)
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            sa = _is_self_attr(stmt.targets[0])
+            sa = _root_self_attr_of_target(stmt.targets[0])
             if sa is not None:
                 is_side_effect = (
                     "logging." in stmt_src
@@ -1509,9 +2138,140 @@ def _prune_setup_steps(setup_stmts: list[ast.stmt], used_self_attrs: set[str]) -
                     dep = _is_self_attr(sub)
                     if dep is not None:
                         live_attrs.add(dep)
+        elif isinstance(stmt, ast.AugAssign):
+            sa = _root_self_attr_of_target(stmt.target)
+            if sa is not None:
+                if sa not in live_attrs:
+                    continue
+                for sub in ast.walk(stmt.value):
+                    dep = _is_self_attr(sub)
+                    if dep is not None:
+                        live_attrs.add(dep)
         kept.append(stmt)
     kept.reverse()
     return [ast.unparse(s) for s in kept]
+
+
+class _SandboxAlphaRenamer(ast.NodeTransformer):
+    """Alpha-rename sandbox test locals, loop variables, module constants, and ``self.<attr>`` names."""
+
+    def __init__(self, name_map: Mapping[str, str], self_attr_map: Mapping[str, str]):
+        self._name_map = name_map
+        self._self_attr_map = self_attr_map
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        arg_names = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if node.args.vararg is not None:
+            arg_names.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            arg_names.add(node.args.kwarg.arg)
+        sub_map = {k: v for k, v in self._name_map.items() if k not in arg_names}
+        sub = _SandboxAlphaRenamer(sub_map, self._self_attr_map)
+        node.body = [sub.visit(s) for s in node.body]
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        sa = _is_self_attr(node)
+        if sa is not None and sa in self._self_attr_map:
+            return ast.Attribute(
+                value=ast.Name(id="self", ctx=ast.Load()),
+                attr=self._self_attr_map[sa],
+                ctx=node.ctx,
+            )
+        return self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id in self._name_map:
+            return ast.Name(id=self._name_map[node.id], ctx=node.ctx)
+        return node
+
+
+def _rewrite_sandbox_code(
+    src: str,
+    name_map: Mapping[str, str],
+    self_attr_map: Mapping[str, str],
+    *,
+    mode: str = "exec",
+) -> str:
+    if not name_map and not self_attr_map:
+        return src
+    tree = ast.parse(src, mode=mode)
+    rewritten = _SandboxAlphaRenamer(name_map, self_attr_map).visit(tree)
+    ast.fix_missing_locations(rewritten)
+    return ast.unparse(rewritten)
+
+
+def _alpha_rename_step_list(
+    steps: list[dict[str, Any]],
+    name_map: Mapping[str, str],
+    self_attr_map: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for stp in steps:
+        kind = stp["kind"]
+        if kind == "assign":
+            out.append(
+                {
+                    "kind": "assign",
+                    "var": name_map.get(stp["var"], stp["var"]),
+                    "src": _rewrite_sandbox_code(stp["src"], name_map, self_attr_map, mode="exec"),
+                }
+            )
+        elif kind == "exec":
+            out.append(
+                {"kind": "exec", "src": _rewrite_sandbox_code(stp["src"], name_map, self_attr_map, mode="exec")}
+            )
+        elif kind == "probe":
+            out.append(
+                {
+                    **stp,
+                    "expr": _rewrite_sandbox_code(stp["expr"], name_map, self_attr_map, mode="eval"),
+                }
+            )
+        elif kind == "loop":
+            out.append(
+                {
+                    **stp,
+                    "vars": [name_map.get(v, v) for v in stp["vars"]],
+                    "steps": _alpha_rename_step_list(stp["steps"], name_map, self_attr_map),
+                }
+            )
+        else:
+            out.append(stp)
+    return out
+
+
+def _collect_sandbox_local_names(steps: list[dict[str, Any]], protected: set[str]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        if (
+            name in seen
+            or name in protected
+            or (name.startswith("_v") and name[2:].isdigit())
+            or name.startswith("_shield_ctx_")
+        ):
+            return
+        seen.add(name)
+        names.append(name)
+
+    def _walk(stps: list[dict[str, Any]]) -> None:
+        for stp in stps:
+            kind = stp["kind"]
+            if kind == "assign":
+                _add(stp["var"])
+            elif kind == "exec":
+                for sub in ast.walk(ast.parse(stp["src"])):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        _add(sub.id)
+            elif kind == "loop":
+                for v in stp["vars"]:
+                    _add(v)
+                _walk(stp["steps"])
+
+    _walk(steps)
+    return names
 
 
 def compile_split_test_plan(
@@ -1530,6 +2290,7 @@ def compile_split_test_plan(
             extra_sys_path.append(sp)
 
     repo_modules = _derive_repo_module_names(repo_files, extra_sys_path)
+    repo_overridden_methods = _find_repo_overridden_builtin_methods(repo_files)
 
     stdlib_imports: list[ast.stmt] = []
     repo_imports: list[ast.stmt] = []
@@ -1548,7 +2309,11 @@ def compile_split_test_plan(
             if std_names:
                 stdlib_imports.append(ast.Import(names=std_names))
                 for a in std_names:
-                    import_aliases[a.asname or a.name.split(".")[0]] = a.name
+                    if a.asname:
+                        import_aliases[a.asname] = a.name
+                    else:
+                        top = a.name.split(".")[0]
+                        import_aliases[top] = top
             if rep_names:
                 repo_imports.append(ast.Import(names=rep_names))
                 for a in rep_names:
@@ -1581,16 +2346,25 @@ def compile_split_test_plan(
             continue
         other_top_stmts.append(node)
 
+    # Sort test classes alphabetically to match unittest.TestLoader order.
+    test_classes.sort(key=lambda cls: cls.name)
+
     # Sandbox imports: NEVER import unittest or unittest.mock! Keep only non-unittest stdlib + repo imports.
     sandbox_imports: list[str] = []
+    sandbox_imported_names: set[str] = set()
     for imp in stdlib_imports:
         if isinstance(imp, ast.Import):
             kept_names = [a for a in imp.names if a.name.split(".")[0] != "unittest"]
             if kept_names:
                 sandbox_imports.append(ast.unparse(ast.Import(names=kept_names)))
+                for a in kept_names:
+                    sandbox_imported_names.add(a.asname or a.name.split(".")[0])
         elif isinstance(imp, ast.ImportFrom):
             if (imp.module or "").split(".")[0] != "unittest":
                 sandbox_imports.append(ast.unparse(imp))
+                for a in imp.names:
+                    if a.name != "*":
+                        sandbox_imported_names.add(a.asname or a.name)
     for imp in repo_imports:
         sandbox_imports.append(ast.unparse(imp))
 
@@ -1602,12 +2376,19 @@ def compile_split_test_plan(
     global_method_idx = 0
 
     for cls in test_classes:
+        for base in cls.bases:
+            bsrc = ast.unparse(base)
+            if "IsolatedAsyncioTestCase" in bsrc:
+                raise UnsupportedTestPlanError(f"async TestCase base {bsrc!r} in {cls.name} is not supported")
+
         setup_fn: ast.FunctionDef | None = None
         teardown_fn: ast.FunctionDef | None = None
         test_methods: list[ast.FunctionDef] = []
         helper_methods: list[ast.FunctionDef] = []
 
         for item in cls.body:
+            if isinstance(item, ast.AsyncFunctionDef):
+                raise UnsupportedTestPlanError(f"async method {cls.name}.{item.name} is not supported")
             if isinstance(item, ast.FunctionDef):
                 if item.name == "setUp":
                     setup_fn = item
@@ -1617,15 +2398,26 @@ def compile_split_test_plan(
                     test_methods.append(item)
                 else:
                     helper_methods.append(item)
-            elif isinstance(item, (ast.Assign, ast.AnnAssign)):
-                raise UnsupportedTestPlanError(f"class-level attribute in {cls.name} is not supported")
+            elif isinstance(item, ast.Pass) or (
+                isinstance(item, ast.Expr)
+                and isinstance(item.value, ast.Constant)
+                and isinstance(item.value.value, str)
+            ):
+                continue
+            else:
+                raise UnsupportedTestPlanError(f"unsupported class item {type(item).__name__} in {cls.name}")
 
         # Sort test methods alphabetically to match unittest.TestLoader order.
         test_methods.sort(key=lambda fn: fn.name)
 
-        setup_cand_attrs, setup_log_attrs, sb_setup_stmts, host_setup_stmts, uses_mkdtemp = _split_setup_method(
-            setup_fn, set(repo_symbols)
-        )
+        (
+            setup_cand_attrs,
+            setup_log_attrs,
+            setup_assigned_attrs,
+            sb_setup_stmts,
+            host_setup_stmts,
+            uses_mkdtemp,
+        ) = _split_setup_method(setup_fn, set(repo_symbols))
         if uses_mkdtemp:
             any_uses_mkdtemp = True
 
@@ -1655,7 +2447,19 @@ def compile_split_test_plan(
                 )
             )
 
-        teardown_lines = [ast.unparse(s) for s in teardown_fn.body] if teardown_fn is not None else []
+        teardown_lines = (
+            [
+                ast.unparse(s)
+                for s in teardown_fn.body
+                if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+            ]
+            if teardown_fn is not None
+            else []
+        )
+        setup_attr_rename = {attr: f"_a{i}" for i, attr in enumerate(sorted(setup_assigned_attrs))}
+        protected_local_names = (
+            set(repo_symbols) | sandbox_imported_names | _SAFE_SANDBOX_BUILTINS | {"self", "_shield_temp_dir"}
+        )
 
         for tm in test_methods:
             _validate_method_supported(tm, import_aliases)
@@ -1669,23 +2473,33 @@ def compile_split_test_plan(
                 repo_symbols=repo_symbols,
                 setup_cand_attrs=setup_cand_attrs,
                 setup_log_attrs=setup_log_attrs,
+                setup_assigned_attrs=setup_assigned_attrs,
                 module_consts=module_consts,
+                sandbox_imported_names=sandbox_imported_names,
+                repo_overridden_methods=repo_overridden_methods,
             )
             sb_steps, host_stmts = splitter.split_block(tm.body, in_loop=False)
             sb_steps = _prune_dead_steps(sb_steps)
+            splitter.validate_no_expected_or_alias_leaks(sb_steps, host_stmts)
             all_used_module_consts |= splitter.sandbox_used_module_consts
 
             used_setup_attrs = splitter.sandbox_used_self_attrs | setup_cand_attrs | setup_log_attrs
             pruned_setup_lines = _prune_setup_steps(sb_setup_stmts, used_setup_attrs)
+
+            local_names = _collect_sandbox_local_names(sb_steps, protected_local_names)
+            local_rename = {n: f"_l{i}" for i, n in enumerate(local_names)}
+            renamed_steps = _alpha_rename_step_list(sb_steps, local_rename, setup_attr_rename)
+            renamed_setup = [_rewrite_sandbox_code(s, {}, setup_attr_rename, mode="exec") for s in pruned_setup_lines]
+            renamed_teardown = [_rewrite_sandbox_code(s, {}, setup_attr_rename, mode="exec") for s in teardown_lines]
 
             sandbox_methods.append(
                 {
                     "id": str(m_idx),
                     "argv_override": argv_override,
                     "uses_mkdtemp": uses_mkdtemp,
-                    "setup": pruned_setup_lines,
-                    "steps": sb_steps,
-                    "teardown": teardown_lines,
+                    "setup": renamed_setup,
+                    "steps": renamed_steps,
+                    "teardown": renamed_teardown,
                 }
             )
 
@@ -1713,13 +2527,19 @@ def compile_split_test_plan(
     if not expected_methods:
         raise UnsupportedTestPlanError("eval_test_code contains no test methods")
 
-    # Module-level constants go to sandbox only if referenced by a remaining sandbox step.
+    # Module-level constants go to sandbox only if referenced by a remaining sandbox step, alpha-renamed to `_cN`.
+    used_const_keys = [k for k in sorted(all_used_module_consts) if k in module_consts]
+    mod_const_rename = {k: f"_c{i}" for i, k in enumerate(used_const_keys)}
     sandbox_module_consts: list[str] = []
-    for k in sorted(all_used_module_consts):
-        if k in module_consts:
-            mc_node = ast.Assign(targets=[ast.Name(id=k, ctx=ast.Store())], value=copy.deepcopy(module_consts[k]))
-            ast.fix_missing_locations(mc_node)
-            sandbox_module_consts.append(ast.unparse(mc_node))
+    for k in used_const_keys:
+        mc_node = ast.Assign(targets=[ast.Name(id=k, ctx=ast.Store())], value=copy.deepcopy(module_consts[k]))
+        ast.fix_missing_locations(mc_node)
+        sandbox_module_consts.append(_rewrite_sandbox_code(ast.unparse(mc_node), mod_const_rename, {}, mode="exec"))
+    if mod_const_rename:
+        for sm in sandbox_methods:
+            sm["setup"] = [_rewrite_sandbox_code(s, mod_const_rename, {}, mode="exec") for s in sm["setup"]]
+            sm["steps"] = _alpha_rename_step_list(sm["steps"], mod_const_rename, {})
+            sm["teardown"] = [_rewrite_sandbox_code(s, mod_const_rename, {}, mode="exec") for s in sm["teardown"]]
 
     host_mod = ast.Module(body=host_body_stmts, type_ignores=[])
     ast.fix_missing_locations(host_mod)
@@ -1752,30 +2572,44 @@ def compile_split_test_plan(
 # Candidate worker fed to `python -I -S -` over stdin pipe (ZERO probe code in sys.orig_argv!).
 _CANDIDATE_WORKER_SRC = r"""
 def _shield_worker_main():
-    import argparse as _ag
     import base64 as _b64
-    import binascii as _binascii
-    import csv as _csv
-    import email.message as _em
+    import collections as _col
     import io as _io
-    import ipaddress as _ip
     import json as _json
     import logging as _logging
     import math as _math
     import os as _os
-    import pathlib as _pl
     import re as _re
-    import sqlite3 as _sq
     import sys as _sys
-    import tarfile as _tarfile
-    import urllib.error as _uerr
-    import xml.etree.ElementTree as _et
-    import zipfile as _zipfile
+    import types as _types
+
+    def _opt_import(name):
+        try:
+            mod = __import__(name, fromlist=['*'])
+            return mod
+        except ImportError:
+            return None
+
+    _ag = _opt_import('argparse')
+    _binascii = _opt_import('binascii')
+    _csv = _opt_import('csv')
+    _em = _opt_import('email.message')
+    _enum = _opt_import('enum')
+    _ip = _opt_import('ipaddress')
+    _pl = _opt_import('pathlib')
+    _sq = _opt_import('sqlite3')
+    _tarfile = _opt_import('tarfile')
+    _uerr = _opt_import('urllib.error')
+    _et = _opt_import('xml.etree.ElementTree')
+    _zipfile = _opt_import('zipfile')
 
     _cmd_fd = int(_os.environ.pop('_SHIELD_CMD_FD'))
     _resp_fd = int(_os.environ.pop('_SHIELD_RESP_FD'))
+    _rpc_token = _os.environ.pop('_SHIELD_RPC_TOKEN')
     _os.set_inheritable(_cmd_fd, False)
     _os.set_inheritable(_resp_fd, False)
+    _cmd_ino = _os.fstat(_cmd_fd).st_ino
+    _resp_ino = _os.fstat(_resp_fd).st_ino
 
     # Capture private references BEFORE any candidate code is ever imported!
     _cmd_f = _os.fdopen(_cmd_fd, 'r', encoding='utf-8')
@@ -1783,8 +2617,13 @@ def _shield_worker_main():
     _json_loads = _json.loads
     _json_encode = _json.JSONEncoder(allow_nan=False).encode
     _b64encode = _b64.b64encode
+    _b64decode = _b64.b64decode
     _type = type
-    _type_getattr = type.__getattribute__
+    _type_mro_get = type.__dict__['__mro__'].__get__
+    _type_dict_get = type.__dict__['__dict__'].__get__
+    _type_name_get = type.__dict__['__name__'].__get__
+    _type_qualname_get = type.__dict__['__qualname__'].__get__
+    _obj_getattr = object.__getattribute__
     _str_add = str.__add__
     _int_add = int.__add__
     _float_add = float.__add__
@@ -1794,23 +2633,74 @@ def _shield_worker_main():
     _tuple_iter = tuple.__iter__
     _set_iter = set.__iter__
     _frozenset_iter = frozenset.__iter__
-    _sq_row = _sq.Row
-    _sq_row_keys = _sq.Row.keys
+    _deque = _col.deque
+    _deque_iter = _col.deque.__iter__
+    _deque_maxlen_get = _col.deque.maxlen.__get__
+    _ordered_dict = _col.OrderedDict
+    _default_dict = _col.defaultdict
+    _counter = _col.Counter
+    _mappingproxy = _types.MappingProxyType
+    _mappingproxy_items = _types.MappingProxyType.items
+    _user_dict = _col.UserDict
+    _user_list = _col.UserList
+    _user_str = _col.UserString
+    _dict_keys_type = _type({}.keys())
+    _dict_items_type = _type({}.items())
+    _dict_values_type = _type({}.values())
+    _TRUSTED_STDLIB_SUBTYPES = frozenset(
+        _x for _x in (
+            dict, list, tuple, set, frozenset, str, bytes, bytearray, int, float,
+            _user_dict, _user_list, _user_str, _deque, _ordered_dict, _default_dict, _counter,
+            getattr(_enum, 'Enum', None), getattr(_enum, 'ReprEnum', None),
+            getattr(_enum, 'IntEnum', None), getattr(_enum, 'StrEnum', None),
+            getattr(_enum, 'Flag', None), getattr(_enum, 'IntFlag', None),
+        ) if _x is not None
+    )
+    _MAPPING_OVERRIDE_NAMES = frozenset({
+        '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
+        '__bool__', '__missing__', 'get', 'keys', 'values', 'items',
+    })
+    _SEQ_OVERRIDE_NAMES = frozenset({
+        '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
+        '__bool__', '__reversed__', 'index', 'count',
+    })
+    _SET_OVERRIDE_NAMES = frozenset({
+        '__contains__', '__iter__', '__len__', '__eq__', '__ne__', '__bool__',
+        '__le__', '__lt__', '__ge__', '__gt__', '__and__', '__or__', '__sub__', '__xor__',
+    })
+    _SCALAR_OVERRIDE_NAMES = frozenset({
+        '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
+        '__bool__', '__lt__', '__le__', '__gt__', '__ge__', '__hash__',
+        'lower', 'upper', 'strip', 'startswith', 'endswith', 'find', 'index', 'count', 'replace', 'split',
+    })
+    _sq_row = _sq.Row if _sq is not None else None
+    _sq_row_keys = _sq.Row.keys if _sq is not None else None
+    _sq_cursor = _sq.Cursor if _sq is not None else None
     _orig_cwd = _os.getcwd()
     _orig_argv = list(_sys.argv)
     _orig_info = _logging.info
     _orig_error = _logging.error
     _base_sys_path = [p for p in _sys.path if p not in ('', _orig_cwd)]
 
-    _PATH_TYPES = (_pl.PosixPath, _pl.WindowsPath, _pl.PurePosixPath, _pl.PureWindowsPath)
-    _IP_TYPES = (
-        _ip.IPv4Address,
-        _ip.IPv6Address,
-        _ip.IPv4Network,
-        _ip.IPv6Network,
-        _ip.IPv4Interface,
-        _ip.IPv6Interface,
+    _PATH_TYPES = (
+        (_pl.PosixPath, _pl.WindowsPath, _pl.PurePosixPath, _pl.PureWindowsPath)
+        if _pl is not None
+        else ()
     )
+    _IP_TYPES = (
+        (
+            _ip.IPv4Address,
+            _ip.IPv6Address,
+            _ip.IPv4Network,
+            _ip.IPv6Network,
+            _ip.IPv4Interface,
+            _ip.IPv6Interface,
+        )
+        if _ip is not None
+        else ()
+    )
+    _EMAIL_TYPES = (_em.Message, _em.EmailMessage) if _em is not None else ()
+    _AG_NS = _ag.Namespace if _ag is not None else None
     _MAX_DEPTH = 32
     _MAX_ITEMS = 50000
     _MAX_BYTES = 2 * 1024 * 1024
@@ -1830,7 +2720,6 @@ def _shield_worker_main():
         IndexError: 'builtins.IndexError',
         IsADirectoryError: 'builtins.IsADirectoryError',
         KeyError: 'builtins.KeyError',
-        KeyboardInterrupt: 'builtins.KeyboardInterrupt',
         LookupError: 'builtins.LookupError',
         MemoryError: 'builtins.MemoryError',
         ModuleNotFoundError: 'builtins.ModuleNotFoundError',
@@ -1852,30 +2741,64 @@ def _shield_worker_main():
         UnicodeError: 'builtins.UnicodeError',
         ValueError: 'builtins.ValueError',
         ZeroDivisionError: 'builtins.ZeroDivisionError',
-        _ag.ArgumentTypeError: 'argparse.ArgumentTypeError',
-        _binascii.Error: 'binascii.Error',
-        _csv.Error: 'csv.Error',
-        _ip.AddressValueError: 'ipaddress.AddressValueError',
-        _ip.NetmaskValueError: 'ipaddress.NetmaskValueError',
         _json.JSONDecodeError: 'json.decoder.JSONDecodeError',
         _re.error: 're.error',
-        _sq.DatabaseError: 'sqlite3.DatabaseError',
-        _sq.Error: 'sqlite3.Error',
-        _sq.IntegrityError: 'sqlite3.IntegrityError',
-        _sq.OperationalError: 'sqlite3.OperationalError',
-        _sq.ProgrammingError: 'sqlite3.ProgrammingError',
-        _tarfile.CompressionError: 'tarfile.CompressionError',
-        _tarfile.ReadError: 'tarfile.ReadError',
-        _tarfile.TarError: 'tarfile.TarError',
-        _uerr.HTTPError: 'urllib.error.HTTPError',
-        _uerr.URLError: 'urllib.error.URLError',
-        _et.ParseError: 'xml.etree.ElementTree.ParseError',
-        _zipfile.BadZipFile: 'zipfile.BadZipFile',
-        _zipfile.LargeZipFile: 'zipfile.LargeZipFile',
     }
+    if _ag is not None:
+        _EXC_BY_OBJ[_ag.ArgumentTypeError] = 'argparse.ArgumentTypeError'
+    if _binascii is not None:
+        _EXC_BY_OBJ[_binascii.Error] = 'binascii.Error'
+    if _csv is not None:
+        _EXC_BY_OBJ[_csv.Error] = 'csv.Error'
+    if _ip is not None:
+        _EXC_BY_OBJ[_ip.AddressValueError] = 'ipaddress.AddressValueError'
+        _EXC_BY_OBJ[_ip.NetmaskValueError] = 'ipaddress.NetmaskValueError'
+    if _sq is not None:
+        _EXC_BY_OBJ[_sq.DatabaseError] = 'sqlite3.DatabaseError'
+        _EXC_BY_OBJ[_sq.Error] = 'sqlite3.Error'
+        _EXC_BY_OBJ[_sq.IntegrityError] = 'sqlite3.IntegrityError'
+        _EXC_BY_OBJ[_sq.OperationalError] = 'sqlite3.OperationalError'
+        _EXC_BY_OBJ[_sq.ProgrammingError] = 'sqlite3.ProgrammingError'
+    if _tarfile is not None:
+        _EXC_BY_OBJ[_tarfile.CompressionError] = 'tarfile.CompressionError'
+        _EXC_BY_OBJ[_tarfile.ReadError] = 'tarfile.ReadError'
+        _EXC_BY_OBJ[_tarfile.TarError] = 'tarfile.TarError'
+    if _uerr is not None:
+        _EXC_BY_OBJ[_uerr.HTTPError] = 'urllib.error.HTTPError'
+        _EXC_BY_OBJ[_uerr.URLError] = 'urllib.error.URLError'
+    if _et is not None:
+        _EXC_BY_OBJ[_et.ParseError] = 'xml.etree.ElementTree.ParseError'
+    if _zipfile is not None:
+        _EXC_BY_OBJ[_zipfile.BadZipFile] = 'zipfile.BadZipFile'
+        _EXC_BY_OBJ[_zipfile.LargeZipFile] = 'zipfile.LargeZipFile'
 
     def _mro_has(t, base_cls):
-        return base_cls in _type_getattr(t, '__mro__')
+        return base_cls in _type_mro_get(t)
+
+    def _has_custom_overrides(t, stop_cls, names):
+        for _cls in _type_mro_get(t):
+            if _cls is stop_cls or _cls is object:
+                break
+            if _cls in _TRUSTED_STDLIB_SUBTYPES:
+                continue
+            _cd = _type_dict_get(_cls)
+            for _nm in names:
+                if _nm in _cd:
+                    return True
+        return False
+
+    def _decode_loop_val(obj):
+        if _type(obj) is dict and '__t__' in obj:
+            tg = obj['__t__']
+            if tg == 'bytes':
+                return _b64decode(obj['b64'].encode('ascii'))
+            if tg == 'tuple':
+                return tuple(_decode_loop_val(x) for x in obj['v'])
+            if tg == 'list':
+                return [_decode_loop_val(x) for x in obj['v']]
+            if tg == 'dict':
+                return {_decode_loop_val(k): _decode_loop_val(v) for k, v in obj['items']}
+        return obj
 
     def _encode(val, depth=0, budget=None):
         if budget is None:
@@ -1890,13 +2813,13 @@ def _shield_worker_main():
             return val
         if t is int:
             return val
-        if _mro_has(t, int):
+        if _mro_has(t, int) and not _has_custom_overrides(t, int, _SCALAR_OVERRIDE_NAMES):
             return _int_add(val, 0)
         if t is float:
             if _math.isnan(val) or _math.isinf(val):
                 return {'__t__': 'float', 'v': repr(val)}
             return val
-        if _mro_has(t, float):
+        if _mro_has(t, float) and not _has_custom_overrides(t, float, _SCALAR_OVERRIDE_NAMES):
             fv = _float_add(val, 0.0)
             if _math.isnan(fv) or _math.isinf(fv):
                 return {'__t__': 'float', 'v': repr(fv)}
@@ -1905,7 +2828,7 @@ def _shield_worker_main():
             if len(val) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
             return val
-        if _mro_has(t, str):
+        if _mro_has(t, str) and not _has_custom_overrides(t, str, _SCALAR_OVERRIDE_NAMES):
             sv = _str_add(val, '')
             if len(sv) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
@@ -1914,7 +2837,7 @@ def _shield_worker_main():
             if len(val) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
             return {'__t__': 'bytes', 'b64': _b64encode(val).decode('ascii')}
-        if _mro_has(t, bytes):
+        if _mro_has(t, bytes) and not _has_custom_overrides(t, bytes, _SCALAR_OVERRIDE_NAMES):
             bv = _bytes_add(val, b'')
             if len(bv) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
@@ -1923,17 +2846,59 @@ def _shield_worker_main():
             if len(val) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
             return {'__t__': 'bytearray', 'b64': _b64encode(bytes(val)).decode('ascii')}
-        if _mro_has(t, list):
+        if t is memoryview:
+            bv = memoryview.tobytes(val)
+            if len(bv) > _MAX_BYTES:
+                return {'__t__': 'limit_exceeded'}
+            return {'__t__': 'bytes', 'b64': _b64encode(bv).decode('ascii')}
+        if _mro_has(t, list) and not _has_custom_overrides(t, list, _SEQ_OVERRIDE_NAMES):
             return {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in _list_iter(val)]}
-        if _mro_has(t, tuple):
+        if _mro_has(t, tuple) and not _has_custom_overrides(t, tuple, _SEQ_OVERRIDE_NAMES):
             return {'__t__': 'tuple', 'v': [_encode(x, depth + 1, budget) for x in _tuple_iter(val)]}
-        if _mro_has(t, set):
+        if _mro_has(t, _deque) and not _has_custom_overrides(t, _deque, _SEQ_OVERRIDE_NAMES):
+            return {'__t__': 'deque', 'v': [_encode(x, depth + 1, budget) for x in _deque_iter(val)], 'maxlen': _deque_maxlen_get(val)}
+        if _mro_has(t, set) and not _has_custom_overrides(t, set, _SET_OVERRIDE_NAMES):
             return {'__t__': 'set', 'v': [_encode(x, depth + 1, budget) for x in _set_iter(val)]}
-        if _mro_has(t, frozenset):
+        if _mro_has(t, frozenset) and not _has_custom_overrides(t, frozenset, _SET_OVERRIDE_NAMES):
             return {'__t__': 'frozenset', 'v': [_encode(x, depth + 1, budget) for x in _frozenset_iter(val)]}
-        if _mro_has(t, dict):
-            return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _dict_items(val)]}
-        if t is _sq_row:
+        if _mro_has(t, dict) and not _has_custom_overrides(t, dict, _MAPPING_OVERRIDE_NAMES):
+            _pairs = list(_dict_items(val))
+            return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+        if t is _mappingproxy:
+            _pairs = list(_mappingproxy_items(val))
+            return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+        if t is _dict_keys_type:
+            return {'__t__': 'dict_keys', 'v': [_encode(x, depth + 1, budget) for x in list(iter(val))]}
+        if t is _dict_items_type:
+            return {'__t__': 'dict_items', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in list(iter(val))]}
+        if t is _dict_values_type:
+            return {'__t__': 'dict_values', 'v': [_encode(x, depth + 1, budget) for x in list(iter(val))]}
+        if _mro_has(t, _user_dict) and not _has_custom_overrides(t, _user_dict, _MAPPING_OVERRIDE_NAMES):
+            try:
+                _d = _obj_getattr(val, 'data')
+            except AttributeError:
+                _d = None
+            if _d is not None and _mro_has(_type(_d), dict) and not _has_custom_overrides(_type(_d), dict, _MAPPING_OVERRIDE_NAMES):
+                _pairs = list(_dict_items(_d))
+                return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+        if _mro_has(t, _user_list) and not _has_custom_overrides(t, _user_list, _SEQ_OVERRIDE_NAMES):
+            try:
+                _d = _obj_getattr(val, 'data')
+            except AttributeError:
+                _d = None
+            if _d is not None and _mro_has(_type(_d), list) and not _has_custom_overrides(_type(_d), list, _SEQ_OVERRIDE_NAMES):
+                return {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in list(_list_iter(_d))]}
+        if _mro_has(t, _user_str) and not _has_custom_overrides(t, _user_str, _SCALAR_OVERRIDE_NAMES):
+            try:
+                _d = _obj_getattr(val, 'data')
+            except AttributeError:
+                _d = None
+            if _d is not None and _mro_has(_type(_d), str) and not _has_custom_overrides(_type(_d), str, _SCALAR_OVERRIDE_NAMES):
+                _sv = _str_add(_d, '')
+                if len(_sv) > _MAX_BYTES:
+                    return {'__t__': 'limit_exceeded'}
+                return _sv
+        if _sq_row is not None and t is _sq_row:
             ks = list(_sq_row_keys(val))
             return {'__t__': 'sqlite_row', 'keys': ks, 'vals': [_encode(val[i], depth + 1, budget) for i in range(len(ks))]}
         if t is _io.BytesIO:
@@ -1946,41 +2911,99 @@ def _shield_worker_main():
             if len(raw_s) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
             return {'__t__': 'stringio', 'v': raw_s, 'pos': int(val.tell())}
-        if t in (_em.Message, _em.EmailMessage):
+        if _EMAIL_TYPES and t in _EMAIL_TYPES:
             raw_e = val.as_string()
             if len(raw_e) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
             return {'__t__': 'email_msg', 'v': raw_e}
-        if t in _PATH_TYPES:
+        if _PATH_TYPES and t in _PATH_TYPES:
             return {'__t__': 'path', 'v': str(val)}
-        if t in _IP_TYPES:
-            return {'__t__': 'ip', 'cls': t.__name__, 'v': str(val)}
-        if t is _ag.Namespace:
+        if _IP_TYPES and t in _IP_TYPES:
+            return {'__t__': 'ip', 'cls': _type_name_get(t), 'v': str(val)}
+        if _AG_NS is not None and t is _AG_NS:
             return {'__t__': 'namespace', 'items': [[str(k), _encode(v, depth + 1, budget)] for k, v in vars(val).items()]}
-        if t is _sq.Cursor:
+        if _sq_cursor is not None and t is _sq_cursor:
             return {'__t__': 'sqlite_cursor', 'rows': _encode(val.fetchall(), depth + 1, budget)}
-        return {'__t__': 'opaque', 'type': getattr(t, '__qualname__', 'unknown')}
+        _truthy_err = False
+        try:
+            _truthy = bool(val)
+        except BaseException:
+            _truthy = False
+            _truthy_err = True
+        return {'__t__': 'opaque', 'type': _type_qualname_get(t), 'truthy': _truthy, 'truthy_err': _truthy_err}
 
     def _encode_exc(exc):
         t = _type(exc)
-        tag = '__unknown__'
-        for cls in _type_getattr(t, '__mro__'):
+        tags = []
+        for cls in _type_mro_get(t):
             mapped = _EXC_BY_OBJ.get(cls)
-            if mapped is not None:
-                tag = mapped
-                break
+            if mapped is not None and mapped not in tags:
+                tags.append(mapped)
+        tag = tags[0] if tags else '__unknown__'
         try:
             msg = str(exc)[:4096]
-        except Exception:
+        except BaseException:
             msg = ''
-        rec = {'tag': tag, 'msg': msg}
-        if tag == 'builtins.KeyError' and len(getattr(exc, 'args', ())) == 1:
-            rec['key_arg'] = _encode(exc.args[0])
+        rec = {'tag': tag, 'tags': tags, 'msg': msg}
+        raw_args = getattr(exc, 'args', ())
+        if isinstance(raw_args, tuple) and len(raw_args) <= 8:
+            enc_args = []
+            for a in raw_args:
+                if a is None or _type(a) in (bool, int, float, str):
+                    enc_args.append(_encode(a))
+                else:
+                    enc_args = None
+                    break
+            if enc_args is not None:
+                rec['args'] = enc_args
+        if 'builtins.KeyError' in tags and len(raw_args) == 1:
+            rec['key_arg'] = _encode(raw_args[0])
+        if 'builtins.SystemExit' in tags:
+            code_v = getattr(exc, 'code', None)
+            if code_v is None or _type(code_v) in (int, str):
+                rec['exit_code'] = code_v
+        if 'builtins.OSError' in tags:
+            errno_v = getattr(exc, 'errno', None)
+            strerror_v = getattr(exc, 'strerror', None)
+            filename_v = getattr(exc, 'filename', None)
+            if _type(errno_v) is int:
+                rec['errno'] = errno_v
+            if _type(strerror_v) is str:
+                rec['strerror'] = strerror_v[:4096]
+            if _type(filename_v) is str:
+                rec['filename'] = filename_v[:4096]
+        if 'builtins.UnicodeDecodeError' in tags:
+            reason_v = getattr(exc, 'reason', None)
+            encoding_v = getattr(exc, 'encoding', None)
+            if _type(reason_v) is str:
+                rec['reason'] = reason_v[:4096]
+            if _type(encoding_v) is str:
+                rec['encoding'] = encoding_v[:128]
+        if 'urllib.error.HTTPError' in tags:
+            hc = getattr(exc, 'code', None)
+            hr = getattr(exc, 'reason', None)
+            hu = getattr(exc, 'url', None)
+            if _type(hc) is int:
+                rec['http_code'] = hc
+            if _type(hr) is str:
+                rec['http_reason'] = hr[:4096]
+            if _type(hu) is str:
+                rec['http_url'] = hu[:4096]
         return rec
 
-    def _send(obj):
-        _resp_f.write(_json_encode(obj) + '\n')
+    def _send(obj, _tok=_rpc_token, _seq=[0]):
+        try:
+            if _os.fstat(_cmd_fd).st_ino != _cmd_ino or _os.fstat(_resp_fd).st_ino != _resp_ino:
+                _os._exit(1)
+        except OSError:
+            _os._exit(1)
+        _out = dict(obj)
+        _out['t'] = _tok
+        _out['seq'] = _seq[0]
+        _seq[0] += 1
+        _resp_f.write(_json_encode(_out) + '\n')
         _resp_f.flush()
+    del _rpc_token
 
     class _CaseBox:
         pass
@@ -1992,6 +3015,11 @@ def _shield_worker_main():
     _send({'ok': True, 'v': 'ready'})
 
     for _line in _cmd_f:
+        try:
+            if _os.fstat(_cmd_fd).st_ino != _cmd_ino or _os.fstat(_resp_fd).st_ino != _resp_ino:
+                _os._exit(1)
+        except OSError:
+            _os._exit(1)
         _line = _line.strip()
         if not _line:
             continue
@@ -2030,19 +3058,21 @@ def _shield_worker_main():
                 _send({'ok': False, 'exc': _encode_exc(_e)})
         elif _op == 'bind':
             for _k, _v in (_req.get('bindings') or {}).items():
-                _method_ns[_k] = _v
+                _method_ns[_k] = _decode_loop_val(_v)
             _send({'ok': True, 'v': None})
-        elif _op == 'step':
-            _src = _req.get('src') or ''
-            _expr = _req.get('expr')
+        elif _op == 'exec':
             try:
-                if _src:
-                    exec(compile(_src, '<probe_step>', 'exec'), _method_ns)
-                if _expr is not None:
-                    _val = eval(compile(_expr, '<probe_step>', 'eval'), _method_ns)
-                    _send({'ok': True, 'v': _encode(_val)})
-                else:
-                    _send({'ok': True, 'v': None})
+                exec(compile(_req['src'], '<probe_exec>', 'exec'), _method_ns)
+                _send({'ok': True, 'v': None})
+            except BaseException as _e:
+                _send({'ok': False, 'exc': _encode_exc(_e)})
+        elif _op == 'step':
+            _expr = _req['expr']
+            _bind = _req['bind']
+            try:
+                _val = eval(compile(_expr, '<step>', 'eval'), _method_ns)
+                _method_ns[_bind] = _val
+                _send({'ok': True, 'v': _encode(_val)})
             except BaseException as _e:
                 _send({'ok': False, 'exc': _encode_exc(_e)})
         elif _op == 'end_method':
@@ -2072,33 +3102,76 @@ _shield_worker_main()
 def build_sandbox_probe_launcher(plan: SplitTestPlan, run_tag: str) -> str:
     """Build the out-of-process sandbox recorder script running inside ``eval_session.run``.
 
-    The launcher NEVER imports candidate code, owns the recorded step dictionary in its own OS process memory,
-    feeds the worker script over ``stdin`` (zero probe code in ``sys.orig_argv``), and drives the worker one step
-    at a time using a uniform ``{"ok": true, "v": ...}`` / ``{"ok": false, "exc": ...}`` protocol.
+    The launcher strips the workspace from ``sys.path`` before importing stdlib, unlinks ``main.py`` before
+    spawning the isolated candidate worker (``python -I -S -`` over ``stdin``), and drives every candidate call
+    through an identical expression-only ``{"op": "step", "expr": ..., "bind": "_vN"}`` request.
     """
     start_marker = f"{_PROBE_START_PREFIX}{run_tag}__"
     end_marker = f"{_PROBE_END_PREFIX}{run_tag}__"
     return (
         "def _shield_out_of_process_recorder():\n"
+        "    import sys\n"
+        "    _ws0 = sys.path[0] if sys.path else ''\n"
+        "    sys.path[:] = [p for p in sys.path if p and p != _ws0 and p != '.']\n"
         "    import json\n"
         "    import os\n"
+        "    import random\n"
+        "    import resource\n"
+        "    import secrets\n"
         "    import shutil\n"
         "    import subprocess\n"
-        "    import sys\n"
         "    import tempfile\n\n"
+        "    if sys.platform.startswith('linux'):\n"
+        "        try:\n"
+        "            import ctypes\n"
+        "            ctypes.CDLL('libc.so.6').prctl(4, 0, 0, 0, 0)\n"
+        "        except Exception:\n"
+        "            pass\n\n"
+        "    _me = globals().get('__file__')\n"
+        "    if _me:\n"
+        "        try:\n"
+        "            _self_path = os.path.abspath(_me)\n"
+        "            if os.path.isfile(_self_path) and os.path.basename(_self_path) == 'main.py':\n"
+        "                os.unlink(_self_path)\n"
+        "        except OSError:\n"
+        "            pass\n\n"
         f"    schedule = {plan.sandbox_schedule!r}\n"
         f"    worker_src = {_CANDIDATE_WORKER_SRC!r}\n"
         f"    max_line = {MAX_STEP_LINE_BYTES}\n"
         f"    max_total = {MAX_PROBE_JSON_BYTES}\n\n"
         "    def _reject_const(tok):\n"
         "        raise ValueError(f'non-finite JSON constant: {tok}')\n\n"
+        "    def _relocate_fd(old_fd, forbidden):\n"
+        "        try:\n"
+        "            soft_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]\n"
+        "        except Exception:\n"
+        "            soft_nofile = 256\n"
+        "        hi = min(180, max(28, int(soft_nofile) - 16))\n"
+        "        cands = [fd for fd in range(24, hi) if fd not in forbidden]\n"
+        "        random.SystemRandom().shuffle(cands)\n"
+        "        for cand in cands:\n"
+        "            try:\n"
+        "                os.fstat(cand)\n"
+        "                continue\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "            try:\n"
+        "                os.dup2(old_fd, cand, inheritable=True)\n"
+        "                os.close(old_fd)\n"
+        "                return cand\n"
+        "            except OSError:\n"
+        "                continue\n"
+        "        os.set_inheritable(old_fd, True)\n"
+        "        return old_fd\n\n"
         "    cmd_r, cmd_w = os.pipe()\n"
         "    resp_r, resp_w = os.pipe()\n"
-        "    os.set_inheritable(cmd_r, True)\n"
-        "    os.set_inheritable(resp_w, True)\n"
+        "    cmd_r = _relocate_fd(cmd_r, {cmd_w, resp_r, resp_w})\n"
+        "    resp_w = _relocate_fd(resp_w, {cmd_r, cmd_w, resp_r})\n"
+        "    rpc_token = secrets.token_hex(16)\n"
         "    child_env = dict(os.environ)\n"
         "    child_env['_SHIELD_CMD_FD'] = str(cmd_r)\n"
         "    child_env['_SHIELD_RESP_FD'] = str(resp_w)\n"
+        "    child_env['_SHIELD_RPC_TOKEN'] = rpc_token\n"
         "    created_temp_dirs = []\n"
         "    with tempfile.TemporaryFile() as stderr_file:\n"
         "        proc = subprocess.Popen(\n"
@@ -2115,7 +3188,8 @@ def build_sandbox_probe_launcher(plan: SplitTestPlan, run_tag: str) -> str:
         "        proc.stdin.write(worker_src.encode('utf-8'))\n"
         "        proc.stdin.close()\n"
         "        cmd_f = os.fdopen(cmd_w, 'w', encoding='utf-8')\n"
-        "        resp_f = os.fdopen(resp_r, 'rb')\n\n"
+        "        resp_f = os.fdopen(resp_r, 'rb')\n"
+        "        expected_seq = [0]\n\n"
         "        def _read_resp():\n"
         "            raw_line = resp_f.readline(max_line + 1)\n"
         "            if not raw_line or len(raw_line) > max_line or not raw_line.endswith(b'\\n'):\n"
@@ -2123,11 +3197,16 @@ def build_sandbox_probe_launcher(plan: SplitTestPlan, run_tag: str) -> str:
         "            obj = json.loads(raw_line.decode('utf-8'), parse_constant=_reject_const)\n"
         "            if type(obj) is not dict or type(obj.get('ok')) is not bool:\n"
         "                raise RuntimeError('invalid worker response envelope')\n"
-        "            if obj['ok'] and set(obj.keys()) != {'ok', 'v'}:\n"
-        "                raise RuntimeError('unexpected keys in ok worker response')\n"
-        "            if (not obj['ok']) and set(obj.keys()) != {'ok', 'exc'}:\n"
+        "            if obj.get('t') != rpc_token or type(obj.get('seq')) is not int or obj['seq'] != expected_seq[0]:\n"
+        "                raise RuntimeError('worker response authentication or sequence mismatch')\n"
+        "            expected_seq[0] += 1\n"
+        "            if obj['ok']:\n"
+        "                if set(obj.keys()) != {'ok', 'v', 't', 'seq'}:\n"
+        "                    raise RuntimeError('unexpected keys in ok worker response')\n"
+        "                return {'ok': True, 'v': obj['v']}\n"
+        "            if set(obj.keys()) != {'ok', 'exc', 't', 'seq'}:\n"
         "                raise RuntimeError('unexpected keys in error worker response')\n"
-        "            return obj\n\n"
+        "            return {'ok': False, 'exc': obj['exc']}\n\n"
         "        def _rpc(req):\n"
         "            cmd_f.write(json.dumps(req, allow_nan=False) + '\\n')\n"
         "            cmd_f.flush()\n"
@@ -2156,11 +3235,11 @@ def build_sandbox_probe_launcher(plan: SplitTestPlan, run_tag: str) -> str:
         "                    for stp in steps:\n"
         "                        kind = stp['kind']\n"
         "                        if kind in ('exec', 'assign'):\n"
-        "                            r = _rpc({'op': 'step', 'src': stp['src'], 'expr': None})\n"
+        "                            r = _rpc({'op': 'exec', 'src': stp['src']})\n"
         "                            if not r['ok']:\n"
         "                                return r['exc']\n"
         "                        elif kind == 'probe':\n"
-        "                            r = _rpc({'op': 'step', 'src': stp['src'], 'expr': stp['expr']})\n"
+        "                            r = _rpc({'op': 'step', 'expr': stp['expr'], 'bind': stp['bind']})\n"
         "                            if stp['seq']:\n"
         "                                seq_probes.setdefault(stp['pid'], []).append(r)\n"
         "                            else:\n"
@@ -2271,14 +3350,15 @@ def extract_probe_payload(stdout: str, run_tag: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-# Host assertion subprocess script (runs in `python -I -S -` with RLIMIT_CPU, RLIMIT_AS, empty cwd,
-# safe in-memory ZipFile/tarfile decompression caps, read-only workspace open(), and last-binding AST getsource!).
+# Host assertion subprocess script (runs in `python -I -S -` with RLIMIT_CPU, RLIMIT_FSIZE=0, RLIMIT_AS/RSS cap,
+# unwritable empty cwd, safe in-memory ZipFile/tarfile/pathlib shims, workspace open(), and AST getsource).
 _HOST_ASSERT_SUBPROCESS_SRC = r"""
 def _shield_host_subprocess_main():
     import argparse
     import ast
     import base64
     import binascii
+    import collections
     import csv
     import email
     import inspect
@@ -2286,12 +3366,15 @@ def _shield_host_subprocess_main():
     import ipaddress
     import json
     import math
+    import os
     import pathlib
     import re
     import resource
     import sqlite3
     import sys
     import tarfile
+    import threading
+    import time
     import types
     import unittest
     import urllib.error
@@ -2307,32 +3390,40 @@ def _shield_host_subprocess_main():
     max_archive_bytes = int(req['max_archive_bytes'])
     max_depth = int(req['max_depth'])
     max_items = int(req['max_items'])
+    max_hashed_items = int(req['max_hashed_items'])
+    mem_bytes = max_mem_mb * 1024 * 1024
 
-    # Apply strict CPU and address-space limits before touching any untrusted payload data.
-    try:
-        resource.setrlimit(resource.RLIMIT_CPU, (max_cpu, max_cpu))
-    except (OSError, ValueError):
-        pass
+    # Fail closed if kernel limits cannot be enforced.
+    resource.setrlimit(resource.RLIMIT_CPU, (max_cpu, max_cpu))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     if sys.platform.startswith('linux'):
-        try:
-            mem_bytes = max_mem_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except (OSError, ValueError):
-            pass
+        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+    else:
+        # On macOS (where RLIMIT_AS cannot be set below dyld shared cache), monitor RSS continuously and post-run.
+        def _rss_watchdog():
+            while True:
+                if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss > mem_bytes:
+                    os._exit(137)
+                time.sleep(0.005)
+        threading.Thread(target=_rss_watchdog, daemon=True).start()
 
     class _UnknownCandidateException(BaseException):
         pass
 
     class _OpaqueRemoteObject:
-        __slots__ = ('type_name',)
-        def __init__(self, type_name):
+        __slots__ = ('type_name', '_truthy', '_truthy_err')
+        def __init__(self, type_name, truthy=False, truthy_err=False):
             self.type_name = type_name
+            self._truthy = bool(truthy)
+            self._truthy_err = bool(truthy_err)
         def __eq__(self, other):
             return False
         def __ne__(self, other):
             return True
         def __bool__(self):
-            raise TypeError(f'Cannot coerce opaque remote object ({self.type_name}) to bool')
+            if self._truthy_err:
+                raise TypeError(f'Opaque remote object ({self.type_name}) __bool__ raised an error')
+            return self._truthy
         def __contains__(self, item):
             raise TypeError(f'Opaque remote object ({self.type_name}) is not a container')
         def __len__(self):
@@ -2349,7 +3440,9 @@ def _shield_host_subprocess_main():
         def __init__(self, rows):
             self._rows = list(rows)
         def fetchall(self):
-            return list(self._rows)
+            rows = list(self._rows)
+            self._rows = []
+            return rows
         def fetchone(self):
             return self._rows.pop(0) if self._rows else None
 
@@ -2370,13 +3463,9 @@ def _shield_host_subprocess_main():
         def __len__(self):
             return len(self._vals)
         def __eq__(self, other):
-            if isinstance(other, dict):
-                return self._map == other
-            if isinstance(other, tuple):
-                return self._vals == other
             if isinstance(other, _TrustedRow):
                 return self._keys == other._keys and self._vals == other._vals
-            return False
+            return NotImplemented
 
     class _HostRepoSymbolRef:
         __slots__ = ('module', 'name', 'extra_sys_path')
@@ -2384,6 +3473,50 @@ def _shield_host_subprocess_main():
             self.module = module
             self.name = name
             self.extra_sys_path = tuple(extra_sys_path)
+
+    _BasePath = pathlib.PosixPath if os.name != 'nt' else pathlib.WindowsPath
+
+    class _SafePath(_BasePath):
+        def _deny(self, *args, **kwargs):
+            raise PermissionError('host Path filesystem access is disallowed')
+        open = _deny
+        read_text = _deny
+        read_bytes = _deny
+        write_text = _deny
+        write_bytes = _deny
+        unlink = _deny
+        rmdir = _deny
+        mkdir = _deny
+        touch = _deny
+        rename = _deny
+        replace = _deny
+        chmod = _deny
+        lchmod = _deny
+        symlink_to = _deny
+        hardlink_to = _deny
+        iterdir = _deny
+        glob = _deny
+        rglob = _deny
+        exists = _deny
+        is_file = _deny
+        is_dir = _deny
+        is_symlink = _deny
+        stat = _deny
+        lstat = _deny
+        resolve = _deny
+        expanduser = _deny
+        readlink = _deny
+        samefile = _deny
+
+    _safe_pathlib_mod = types.ModuleType('pathlib')
+    for _k, _v in vars(pathlib).items():
+        setattr(_safe_pathlib_mod, _k, _v)
+    _safe_pathlib_mod.Path = _SafePath
+    if os.name != 'nt':
+        _safe_pathlib_mod.PosixPath = _SafePath
+    else:
+        _safe_pathlib_mod.WindowsPath = _SafePath
+    sys.modules['pathlib'] = _safe_pathlib_mod
 
     _TRUSTED_EXCEPTIONS = {
         'builtins.ArithmeticError': ArithmeticError,
@@ -2399,7 +3532,6 @@ def _shield_host_subprocess_main():
         'builtins.IndexError': IndexError,
         'builtins.IsADirectoryError': IsADirectoryError,
         'builtins.KeyError': KeyError,
-        'builtins.KeyboardInterrupt': KeyboardInterrupt,
         'builtins.LookupError': LookupError,
         'builtins.MemoryError': MemoryError,
         'builtins.ModuleNotFoundError': ModuleNotFoundError,
@@ -2483,6 +3615,8 @@ def _shield_host_subprocess_main():
             seq = obj.get('v')
             if not isinstance(seq, list):
                 raise ValueError(f'{tag} missing list v')
+            if tag in ('set', 'frozenset') and len(seq) > max_hashed_items:
+                raise ValueError('hashed container decode limit exceeded')
             dec = [_decode(x, depth + 1, budget) for x in seq]
             if tag == 'list':
                 return dec
@@ -2491,16 +3625,51 @@ def _shield_host_subprocess_main():
             if tag == 'set':
                 return set(dec)
             return frozenset(dec)
+        if tag == 'deque':
+            seq = obj.get('v')
+            if not isinstance(seq, list):
+                raise ValueError('deque missing list v')
+            ml = obj.get('maxlen')
+            if ml is not None and (not isinstance(ml, int) or isinstance(ml, bool) or ml < 0):
+                raise ValueError('invalid deque maxlen')
+            return collections.deque([_decode(x, depth + 1, budget) for x in seq], maxlen=ml)
         if tag == 'dict':
             items = obj.get('items')
             if not isinstance(items, list):
                 raise ValueError('dict missing items')
+            if len(items) > max_hashed_items:
+                raise ValueError('hashed container decode limit exceeded')
             out = {}
             for pair in items:
                 if not isinstance(pair, list) or len(pair) != 2:
                     raise ValueError('dict item must be 2-element list')
                 out[_decode(pair[0], depth + 1, budget)] = _decode(pair[1], depth + 1, budget)
             return out
+        if tag == 'dict_keys':
+            seq = obj.get('v')
+            if not isinstance(seq, list):
+                raise ValueError('dict_keys missing list v')
+            if len(seq) > max_hashed_items:
+                raise ValueError('hashed container decode limit exceeded')
+            return dict.fromkeys(_decode(x, depth + 1, budget) for x in seq).keys()
+        if tag == 'dict_items':
+            items = obj.get('items')
+            if not isinstance(items, list):
+                raise ValueError('dict_items missing items')
+            if len(items) > max_hashed_items:
+                raise ValueError('hashed container decode limit exceeded')
+            out = {}
+            for pair in items:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError('dict_items item must be 2-element list')
+                out[_decode(pair[0], depth + 1, budget)] = _decode(pair[1], depth + 1, budget)
+            return out.items()
+        if tag == 'dict_values':
+            seq = obj.get('v')
+            if not isinstance(seq, list):
+                raise ValueError('dict_values missing list v')
+            dec = [_decode(x, depth + 1, budget) for x in seq]
+            return dict(enumerate(dec)).values()
         if tag == 'sqlite_row':
             ks = obj.get('keys')
             vs = obj.get('vals')
@@ -2537,7 +3706,7 @@ def _shield_host_subprocess_main():
             raw_p = obj.get('v')
             if not isinstance(raw_p, str):
                 raise ValueError('path missing v')
-            return pathlib.Path(raw_p)
+            return _SafePath(raw_p)
         if tag == 'ip':
             cls = _TRUSTED_IP_CLASSES.get(str(obj.get('cls', '')))
             if cls is None or not isinstance(obj.get('v'), str):
@@ -2561,30 +3730,70 @@ def _shield_host_subprocess_main():
                 raise ValueError('sqlite_cursor rows must be list')
             return _TrustedCursor(rows)
         if tag == 'opaque':
-            return _OpaqueRemoteObject(str(obj.get('type', 'unknown')))
+            return _OpaqueRemoteObject(
+                str(obj.get('type', 'unknown')),
+                bool(obj.get('truthy', False)),
+                bool(obj.get('truthy_err', False)),
+            )
         raise ValueError(f'unknown wire tag {tag!r}')
+
+    _combined_exc_cache = {}
 
     def _reconstruct_exc(exc_rec):
         if not isinstance(exc_rec, dict):
             return _UnknownCandidateException('malformed exception record')
-        tag = str(exc_rec.get('tag', '__unknown__'))
         msg = str(exc_rec.get('msg', ''))[:4096]
-        cls = _TRUSTED_EXCEPTIONS.get(tag)
-        if cls is None:
+        raw_tags = exc_rec.get('tags')
+        if not isinstance(raw_tags, list) or not raw_tags:
+            raw_tags = [str(exc_rec.get('tag', '__unknown__'))]
+        trusted = []
+        for tname in raw_tags:
+            c = _TRUSTED_EXCEPTIONS.get(str(tname))
+            if c is not None and c not in trusted:
+                trusted.append(c)
+        if not trusted:
             return _UnknownCandidateException(msg)
-        if cls is KeyError and 'key_arg' in exc_rec:
+        bases = [c for c in trusted if not any(o is not c and issubclass(o, c) for o in trusted)]
+        if len(bases) > 1:
+            bkey = tuple(bases)
+            cls = _combined_exc_cache.get(bkey)
+            if cls is None:
+                try:
+                    cls = type('_CombinedCandidateExc', bkey, {})
+                except TypeError:
+                    cls = bases[0]
+                _combined_exc_cache[bkey] = cls
+        else:
+            cls = bases[0]
+        if issubclass(cls, KeyError) and 'key_arg' in exc_rec:
             try:
-                return KeyError(_decode(exc_rec['key_arg']))
+                return cls(_decode(exc_rec['key_arg']))
             except Exception:
-                return KeyError(msg)
-        if cls is json.JSONDecodeError:
-            return json.JSONDecodeError(msg, '', 0)
-        if cls is UnicodeDecodeError:
-            return UnicodeDecodeError('utf-8', b'', 0, 1, msg)
-        if cls is UnicodeEncodeError:
-            return UnicodeEncodeError('utf-8', '', 0, 1, msg)
-        if cls is urllib.error.HTTPError:
-            return urllib.error.HTTPError('', 0, msg, None, None)
+                return cls(msg)
+        if issubclass(cls, SystemExit) and 'exit_code' in exc_rec:
+            return cls(exc_rec['exit_code'])
+        if issubclass(cls, json.JSONDecodeError):
+            return cls(msg, '', 0)
+        if issubclass(cls, UnicodeDecodeError):
+            return cls(str(exc_rec.get('encoding') or 'utf-8'), b'', 0, 1, str(exc_rec.get('reason') or msg))
+        if issubclass(cls, UnicodeEncodeError):
+            return cls('utf-8', '', 0, 1, msg)
+        if issubclass(cls, urllib.error.HTTPError):
+            hc = exc_rec.get('http_code')
+            code_i = hc if (isinstance(hc, int) and not isinstance(hc, bool)) else 0
+            hr = str(exc_rec.get('http_reason') or msg)
+            hu = str(exc_rec.get('http_url') or '')
+            return cls(hu, code_i, hr, None, None)
+        if issubclass(cls, OSError) and 'errno' in exc_rec:
+            fn = exc_rec.get('filename')
+            st = exc_rec.get('strerror') or msg
+            return cls(exc_rec['errno'], st, fn) if fn is not None else cls(exc_rec['errno'], st)
+        if isinstance(exc_rec.get('args'), list) and exc_rec['args']:
+            try:
+                dec_args = [_decode(a) for a in exc_rec['args']]
+                return cls(*dec_args)
+            except Exception:
+                pass
         return cls(msg)
 
     # Bounded stream reader so zip/bz2/gzip bombs fail within milliseconds and fixed RSS.
@@ -2622,9 +3831,6 @@ def _shield_host_subprocess_main():
         def __init__(self, file, mode='r', *args, **kwargs):
             if isinstance(file, (str, bytes, pathlib.PurePath)):
                 raise PermissionError('host ZipFile only accepts in-memory file objects')
-            if any(c in str(mode) for c in ('w', 'a', 'x')):
-                super().__init__(file, mode, *args, **kwargs)
-                return
             super().__init__(file, mode, *args, **kwargs)
         def open(self, name, mode='r', *args, **kwargs):
             info = name if isinstance(name, zipfile.ZipInfo) else self.getinfo(name)
@@ -2634,20 +3840,42 @@ def _shield_host_subprocess_main():
         def read(self, name, pwd=None):
             with self.open(name, 'r', pwd=pwd) as fp:
                 return fp.read()
+        def extract(self, *args, **kwargs):
+            raise PermissionError('host archive extraction is disallowed')
+        def extractall(self, *args, **kwargs):
+            raise PermissionError('host archive extraction is disallowed')
+
+    def _deny_host_archive_fs(*args, **kwargs):
+        raise PermissionError('host archive filesystem helper is disallowed')
 
     _safe_zip_mod = types.ModuleType('zipfile')
     for _k, _v in vars(zipfile).items():
         setattr(_safe_zip_mod, _k, _v)
     _safe_zip_mod.ZipFile = _SafeZipFile
+    _safe_zip_mod.is_zipfile = _deny_host_archive_fs
+    _safe_zip_mod.Path = _deny_host_archive_fs
+    sys.modules['zipfile'] = _safe_zip_mod
 
     _real_tar_open = tarfile.open
+    _real_tarfile_cls = tarfile.TarFile
+
+    class _SafeTarFile(_real_tarfile_cls):
+        def __init__(self, name=None, mode='r', fileobj=None, *args, **kwargs):
+            if name is not None or fileobj is None or isinstance(fileobj, (str, bytes, pathlib.PurePath)):
+                raise PermissionError('host TarFile only accepts in-memory fileobj')
+            super().__init__(name=None, mode=mode, fileobj=fileobj, *args, **kwargs)
+        def extract(self, *args, **kwargs):
+            raise PermissionError('host archive extraction is disallowed')
+        def extractall(self, *args, **kwargs):
+            raise PermissionError('host archive extraction is disallowed')
+        def _extract_member(self, *args, **kwargs):
+            raise PermissionError('host archive extraction is disallowed')
 
     def _safe_tar_open(name=None, mode='r', fileobj=None, *args, **kwargs):
         if name is not None:
             raise PermissionError('host tarfile.open only accepts in-memory fileobj')
         if fileobj is None or isinstance(fileobj, (str, bytes, pathlib.PurePath)):
             raise PermissionError('host tarfile.open requires in-memory fileobj')
-        # For read modes, pre-decompress compressed streams (bz2/gz/xz) with a hard byte cap BEFORE tarfile parses!
         if str(mode).startswith('r') and hasattr(fileobj, 'getvalue'):
             raw = fileobj.getvalue()
             if raw.startswith(b'BZh'):
@@ -2685,12 +3913,18 @@ def _shield_host_subprocess_main():
                     raise MemoryError('xz tar stream exceeded host decompression cap')
                 fileobj = io.BytesIO(out)
                 mode = 'r:'
-        return _real_tar_open(name=None, mode=mode, fileobj=fileobj, *args, **kwargs)
+        tf = _real_tar_open(name=None, mode=mode, fileobj=fileobj, *args, **kwargs)
+        tf.extract = _deny_host_archive_fs
+        tf.extractall = _deny_host_archive_fs
+        return tf
 
     _safe_tar_mod = types.ModuleType('tarfile')
     for _k, _v in vars(tarfile).items():
         setattr(_safe_tar_mod, _k, _v)
     _safe_tar_mod.open = _safe_tar_open
+    _safe_tar_mod.TarFile = _SafeTarFile
+    _safe_tar_mod.is_tarfile = _deny_host_archive_fs
+    sys.modules['tarfile'] = _safe_tar_mod
 
     payload = req['payload']
     workspace_files = {k.strip().lstrip('./'): v for k, v in req['workspace_files'].items()}
@@ -2718,7 +3952,6 @@ def _shield_host_subprocess_main():
     def _shield_get_temp_dir():
         mid = current_method_idx[0]
         if mid is None or mid not in temp_dirs:
-            # setUp runs BEFORE test method body in unittest; match by method order cursor!
             raise AssertionError('Missing launcher temp_dir for method')
         return str(temp_dirs[mid])
 
@@ -2779,7 +4012,7 @@ def _shield_host_subprocess_main():
         content = workspace_files[rel]
         return io.BytesIO(content.encode('utf-8')) if 'b' in str(mode) else io.StringIO(content)
 
-    # AST getsource shim takes the last top-level binding and fails closed on non-plain/decorated defs.
+    # AST getsource shim takes the last top-level binding, allowing plain/wraps-preserving decorators while failing closed on decoys.
     def _ast_getsource(ref):
         mod_parts = ref.module.split('.')
         cands = ['/'.join(mod_parts) + '.py', '/'.join(mod_parts + ['__init__.py'])]
@@ -2798,20 +4031,44 @@ def _shield_host_subprocess_main():
         if not ref.name:
             return src_text
         tree = ast.parse(src_text)
+        _local_defs = {
+            n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        def _is_plain_dotted(expr):
+            cur = expr
+            while isinstance(cur, ast.Attribute):
+                cur = cur.value
+            return isinstance(cur, ast.Name)
+
+        def _local_dec_preserves_wrapped(fn_node):
+            for sub in ast.walk(fn_node):
+                if isinstance(sub, ast.Call):
+                    f = sub.func
+                    if isinstance(f, ast.Name) and f.id in ('wraps', 'update_wrapper'):
+                        return True
+                    if isinstance(f, ast.Attribute) and f.attr in ('wraps', 'update_wrapper'):
+                        return True
+            return False
+
+        def _is_allowed_decorator(dec):
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if not _is_plain_dotted(target):
+                return False
+            if isinstance(dec, ast.Call):
+                for sub in ast.walk(dec):
+                    if isinstance(sub, (ast.Lambda, ast.NamedExpr)):
+                        return False
+            if isinstance(target, ast.Name) and target.id in _local_defs:
+                return _local_dec_preserves_wrapped(_local_defs[target.id])
+            return True
+
         last_node = None
         last_is_plain_def = False
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == ref.name:
                 last_node = node
-                last_is_plain_def = not bool(node.decorator_list)
-            elif isinstance(node, ast.Assign):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id == ref.name:
-                        last_node = node
-                        last_is_plain_def = False
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == ref.name:
-                last_node = node
-                last_is_plain_def = False
+                last_is_plain_def = all(_is_allowed_decorator(d) for d in node.decorator_list)
             elif isinstance(node, ast.Delete):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name) and tgt.id == ref.name:
@@ -2823,11 +4080,23 @@ def _shield_host_subprocess_main():
                         last_node = node
                         last_is_plain_def = False
             else:
-                # Conditional definition (e.g. inside if/try) fails closed.
+                # Any other top-level store/rebind (Assign, AnnAssign, For, NamedExpr/walrus, With, Except, Match, If)
+                # fails closed so decoys cannot masquerade as the bound function.
+                rebound = False
                 for sub in ast.walk(node):
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub.name == ref.name:
-                        last_node = sub
-                        last_is_plain_def = False
+                        rebound = True
+                    elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and sub.id == ref.name:
+                        rebound = True
+                    elif isinstance(sub, ast.ExceptHandler) and sub.name == ref.name:
+                        rebound = True
+                    elif isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name == ref.name:
+                        rebound = True
+                    elif isinstance(sub, ast.MatchMapping) and sub.rest == ref.name:
+                        rebound = True
+                if rebound:
+                    last_node = node
+                    last_is_plain_def = False
         if last_node is None or not last_is_plain_def:
             raise OSError(f'symbol {ref.name} in {ref.module} is not a plain top-level definition')
         seg = ast.get_source_segment(src_text, last_node)
@@ -2854,8 +4123,62 @@ def _shield_host_subprocess_main():
     for sname, sinfo in req['repo_symbols'].items():
         mod.__dict__[sname] = _HostRepoSymbolRef(sinfo['module'], sinfo['name'], sinfo['extra_sys_path'])
 
-    # Map method name -> method_idx so setUp() knows current_method_idx before test_* runs!
     method_idx_by_name = {m: str(i) for i, m in enumerate(expected_methods)}
+
+    # Install interpreter-level audit hook BEFORE executing host test code: denies all FS writes/mutators,
+    # process/network ops, and host file opens outside read-only Python stdlib roots.
+    _stdlib_roots = tuple(
+        dict.fromkeys(
+            os.path.realpath(p)
+            for p in (
+                *sys.path,
+                sys.prefix,
+                sys.base_prefix,
+                sys.exec_prefix,
+                sys.base_exec_prefix,
+            )
+            if p and os.path.isdir(p)
+        )
+    )
+    _blocked_audit_events = frozenset({
+        'os.remove', 'os.rmdir', 'os.rename', 'os.mkdir', 'os.chmod', 'os.chown',
+        'os.truncate', 'os.symlink', 'os.link', 'os.putenv', 'os.unsetenv',
+        'os.utime', 'os.mkfifo', 'os.mknod', 'os.chflags', 'os.lchflags',
+        'os.setxattr', 'os.removexattr', 'os.kill', 'os.killpg', 'os.forkpty',
+        'os.system', 'os.posix_spawn', 'os.fork', 'os.exec',
+        'shutil.copyfile', 'shutil.rmtree', 'shutil.move', 'shutil.chown', 'shutil.make_archive', 'shutil.unpack_archive',
+        'subprocess.Popen', 'socket.__new__', 'socket.connect', 'socket.bind',
+        'socket.sendmsg', 'socket.sendto', 'socket.getaddrinfo', 'socket.gethostbyname',
+        'socket.gethostbyname_ex', 'socket.gethostbyaddr', 'socket.getnameinfo',
+        'urllib.Request', 'http.client.connect', 'ctypes.dlopen', 'ctypes.dlsym',
+    })
+    _write_open_flags = (
+        getattr(os, 'O_WRONLY', 0)
+        | getattr(os, 'O_RDWR', 0)
+        | getattr(os, 'O_CREAT', 0)
+        | getattr(os, 'O_TRUNC', 0)
+        | getattr(os, 'O_APPEND', 0)
+    )
+
+    def _host_audit_hook(event, args):
+        if event in _blocked_audit_events:
+            raise PermissionError(f'host assertion runner forbids {event}')
+        if event == 'open':
+            path, mode, flags = args
+            if isinstance(mode, str) and any(ch in mode for ch in ('w', 'a', 'x', '+')):
+                raise PermissionError('host assertion runner forbids file writes')
+            if isinstance(flags, int) and (flags & _write_open_flags):
+                raise PermissionError('host assertion runner forbids file writes')
+            if isinstance(path, int):
+                raise PermissionError('host assertion runner forbids raw fd open')
+            if isinstance(path, (str, bytes)):
+                real = os.path.realpath(os.fsdecode(path))
+                if not any(real == r or real.startswith(r + os.sep) for r in _stdlib_roots):
+                    raise PermissionError(f'host assertion runner forbids host file access: {real}')
+
+    sys.addaudithook(_host_audit_hook)
+    sys.modules['ctypes'] = None
+    sys.modules['_ctypes'] = None
 
     exec(compile(req['host_test_src'], '__shield_host_assertions__.py', 'exec'), mod.__dict__)
     if 'inspect' in mod.__dict__:
@@ -2864,6 +4187,8 @@ def _shield_host_subprocess_main():
         mod.__dict__['zipfile'] = _safe_zip_mod
     if 'tarfile' in mod.__dict__:
         mod.__dict__['tarfile'] = _safe_tar_mod
+    if 'pathlib' in mod.__dict__:
+        mod.__dict__['pathlib'] = _safe_pathlib_mod
 
     started = []
     passed = []
@@ -2892,7 +4217,23 @@ def _shield_host_subprocess_main():
     suite = unittest.loader.TestLoader().loadTestsFromModule(mod)
     buf = io.StringIO()
     runner = unittest.TextTestRunner(stream=buf, verbosity=2, resultclass=_HostResult)
-    res = runner.run(suite)
+    try:
+        res = runner.run(suite)
+    except BaseException as exc:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    'tests_pass': False,
+                    'tests_run': len(started),
+                    'output': f'host assertion aborted: {type(exc).__name__}: {exc}\n{buf.getvalue()}'[:16384],
+                }
+            )
+        )
+        return
+
+    if not sys.platform.startswith('linux'):
+        if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss > mem_bytes:
+            os._exit(137)
 
     expected_ok = bool(expected_methods) and set(expected_methods).issubset(set(passed))
     ok = (
@@ -2920,7 +4261,7 @@ def evaluate_host_assertions(
     max_cpu_s: int = DEFAULT_HOST_CPU_LIMIT_S,
     max_memory_mb: int = DEFAULT_HOST_MEMORY_LIMIT_MB,
 ) -> HostGradeOutcome:
-    """Execute ``plan.host_test_src`` inside a resource-bounded, isolated host subprocess (zero candidate imports)."""
+    """Execute ``plan.host_test_src`` inside a resource-bounded, unwritable host subprocess (zero candidate imports)."""
     if not isinstance(payload, Mapping):
         return HostGradeOutcome(tests_pass=False, tests_run=0, output="missing or malformed sandbox probe payload")
 
@@ -2939,51 +4280,80 @@ def evaluate_host_assertions(
             "max_archive_bytes": MAX_ARCHIVE_DECOMPRESS_BYTES,
             "max_depth": MAX_DECODE_DEPTH,
             "max_items": MAX_DECODE_ITEMS,
+            "max_hashed_items": MAX_DECODE_HASHED_ITEMS,
         },
         allow_nan=False,
     ).encode("utf-8")
 
-    # Run inside an empty temp dir with `-I -S` and minimal env; kill process group on timeout.
-    with tempfile.TemporaryDirectory(prefix="shield_host_eval_") as empty_dir:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-c", _HOST_ASSERT_SUBPROCESS_SRC],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=empty_dir,
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            start_new_session=True,
-        )
+    # Run inside an unwritable empty temp dir with `-I -S` and minimal env; drop root to `nobody` (no extra groups).
+    priv_kwargs: dict[str, Any] = {}
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
         try:
-            out_bytes, err_bytes = proc.communicate(input=req_body, timeout=host_timeout)
-        except subprocess.TimeoutExpired:
+            nobody = pwd.getpwnam("nobody")
+        except KeyError:
+            msg = "host assertion privilege drop failed: 'nobody' user not found"
+            return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=msg)
+        priv_kwargs["user"] = nobody.pw_uid
+        priv_kwargs["group"] = nobody.pw_gid
+        priv_kwargs["extra_groups"] = []
+
+    with tempfile.TemporaryDirectory(prefix="shield_host_eval_") as empty_dir:
+        os.chmod(empty_dir, 0o555)
+        try:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait()
-            return HostGradeOutcome(
-                tests_pass=False,
-                tests_run=0,
-                output=f"host assertion evaluation timed out after {host_timeout:g}s",
-            )
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _HOST_ASSERT_SUBPROCESS_SRC],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=empty_dir,
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": empty_dir,
+                        "TMPDIR": empty_dir,
+                    },
+                    start_new_session=True,
+                    **priv_kwargs,
+                )
+            except OSError as exc:
+                msg = f"host assertion subprocess spawn failed: {exc}"
+                return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=msg)
+            try:
+                out_bytes, err_bytes = proc.communicate(input=req_body, timeout=host_timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait()
+                msg = f"host assertion evaluation timed out after {host_timeout:g}s"
+                return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=None)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                    proc.wait()
+                msg = f"host assertion subprocess communication failed: {exc}"
+                return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=None)
+        finally:
+            with contextlib.suppress(OSError):
+                os.chmod(empty_dir, 0o700)
 
     if proc.returncode != 0:
         err_text = err_bytes.decode("utf-8", errors="replace")[:4096]
-        return HostGradeOutcome(
-            tests_pass=False,
-            tests_run=0,
-            output=f"host assertion subprocess terminated (rc={proc.returncode}): {err_text}",
-        )
+        msg = f"host assertion subprocess terminated (rc={proc.returncode}): {err_text}"
+        return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=None)
 
     try:
         res = json.loads(out_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
     except (ValueError, UnicodeDecodeError):
-        return HostGradeOutcome(tests_pass=False, tests_run=0, output="malformed host assertion output")
+        msg = "malformed host assertion output"
+        return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=None)
     if not isinstance(res, dict):
-        return HostGradeOutcome(tests_pass=False, tests_run=0, output="malformed host assertion dict")
+        msg = "malformed host assertion dict"
+        return HostGradeOutcome(tests_pass=False, tests_run=0, output=msg, infra_error=None)
     return HostGradeOutcome(
         tests_pass=bool(res.get("tests_pass")),
         tests_run=int(res.get("tests_run") or 0),
         output=str(res.get("output") or ""),
+        infra_error=None,
     )

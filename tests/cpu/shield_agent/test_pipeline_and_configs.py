@@ -642,6 +642,8 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     for pid, upd_kwargs in fake_client.policies.updates:
         assert pid in configured_ids
         assert upd_kwargs["role_list"] == []
+        assert "content_type" not in upd_kwargs
+        assert "applies_to" not in upd_kwargs
         assert {(s.type, s.field) for s in upd_kwargs["event_selector_list"]} == set(TOOL_SAFETY_SELECTOR_SPECS)
 
     # Re-running after update reuses all 5 without sending writes.

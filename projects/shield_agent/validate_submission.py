@@ -155,8 +155,8 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
         errors.append("run.command must be non-empty")
     gpus = run.get("gpus")
     if is_cpu_only_opt:
-        if not (isinstance(gpus, int) and not isinstance(gpus, bool) and 0 <= gpus <= 8):
-            errors.append(f"run.gpus must be an integer 0..8 for CPU-only opt rows, got {gpus!r}")
+        if not (isinstance(gpus, int) and not isinstance(gpus, bool) and gpus == 1):
+            errors.append(f"run.gpus must be 1 for CPU-only opt rows, got {gpus!r}")
     elif not (isinstance(gpus, int) and not isinstance(gpus, bool) and 1 <= gpus <= 8):
         errors.append(f"run.gpus must be an integer 1..8, got {gpus!r}")
     hw = run.get("hardware")

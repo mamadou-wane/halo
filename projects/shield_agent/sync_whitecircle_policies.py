@@ -215,10 +215,8 @@ def sync_ipi_policies(
                         pid,
                         name=spec.name,
                         rules=target_rules,
-                        content_type="any",
                         event_selector_list=target_selectors,
                         role_list=target_roles,
-                        applies_to="output",
                         mode="prod",
                     )
                 except api_err_cls as exc:
