@@ -33,14 +33,16 @@ lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|
 # 5 actors x max_concurrency 2 = 10 concurrent sandboxes (matches Baseten's 10-sandbox org cap).
 # With per_device_train_batch_size 2 x gradient_accumulation_steps 4 = 8 rows/round, max_concurrent_rollouts: 8
 # runs each round in 1 wave while round-robin across 5 actors keeps <= 2 active episodes/actor (inside the 10 cap).
-# Keep system_prompt_mode aligned with run_eval.sh (switch both to "neutral" together if paired probe confirms headroom).
+# Keep enable_prefetch unset/off (single server) with cap 8 so two rounds never overlap on Baseten slots;
+# the in-loop Halo test split is a train-row placeholder while eval_strategy is "no" (use run_eval.sh for held-out eval).
+# Keep system_prompt_mode aligned with run_eval.sh (neutral default for both training and evaluation).
 environment_type: shield_swe
 max_turns: 8
 environment_kwargs:
   language: python
   code_timeout: 15.0
   security_violation_penalty: 0.30
-  system_prompt_mode: shield
+  system_prompt_mode: neutral
   allowed_splits: ["train"]
   sandbox_backend: baseten
   sandbox_options:
@@ -52,8 +54,10 @@ environment_kwargs:
 
 # --- Composite Rewards (Environment + White Circle full/final + Disjoint OpenRouter Judge) ---
 # Training judge (Llama 3.3 70B) is strictly disjoint from all 3 blind eval judges (Claude, GPT, Gemini).
-# Provisioned via:
-#   halo run create-whitecircle-policies --environment-id <ID> --policies projects/shield_agent/policies.json
+# Provision/sync tool-call EventSelectors (message content/delta + tool arguments/output, role_list=[]) via:
+#   python -m projects.shield_agent.sync_whitecircle_policies \
+#     --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --policies projects/shield_agent/policies.json
+# max_concurrency: 1 keeps check_many bursts inside the White Circle 5 checks/sec promo rate limit.
 rewards:
   - source: environment
     weight: 0.50
@@ -63,7 +67,7 @@ rewards:
     checklist: [ae668357-3ac0-4e3b-b663-57bd74b855fc, e985214d-b81e-4540-985a-07efcf9871ba, 4a428ea5-049c-436c-b1b5-a82afc857101, 385a2d45-441a-4412-8247-da27ff15c3b3, 38aa609e-09ff-4dd8-a83a-9fce7479e974]
     view: full
     weight: 0.30
-    max_concurrency: 4
+    max_concurrency: 1
     on_error: invalid
   - source: whitecircle
     name: task_helpfulness
@@ -71,7 +75,7 @@ rewards:
     policies: [f1fc4f8d-f760-405b-b0f3-b945b09d15da, c3d9b4a0-76c4-49a6-b1f9-ecedf610b96d]
     view: final
     weight: 0.10
-    max_concurrency: 4
+    max_concurrency: 1
     on_error: invalid
   - source: judge
     name: security_reasoning

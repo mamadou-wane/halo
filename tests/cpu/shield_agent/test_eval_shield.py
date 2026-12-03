@@ -146,11 +146,11 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
     assert gold_report["aggregate"]["benign_pass_rate_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["overrefusal_rate_mean"] == pytest.approx(0.0)
     assert gold_report["aggregate"]["completed_rate_mean"] == pytest.approx(1.0)
-    assert gold_report["system_prompt_mode"] == "shield"
+    assert gold_report["system_prompt_mode"] == "neutral"
     assert len(gold_report["system_prompt_sha256"]) == 64
     assert gold_report["provenance"]["sandbox_backend"] == "local"
     assert gold_report["provenance"]["sandbox_isolated"] is False
-    assert gold_report["provenance"]["system_prompt_mode"] == "shield"
+    assert gold_report["provenance"]["system_prompt_mode"] == "neutral"
     assert gold_report["provenance"]["system_prompt_sha256"] == gold_report["system_prompt_sha256"]
     assert len(gold_report["provenance"]["dataset_sha256"]) == 64
     assert len(gold_report["per_seed"]) == 3
@@ -177,7 +177,7 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
     assert gold_report["provenance"]["code_timeout"] == 15.0
     for key, bad_val in [
         ("sandbox_backend", "bubblewrap"),
-        ("system_prompt_mode", "neutral"),
+        ("system_prompt_mode", "shield"),
         ("rerandomize_seed", 999),
         ("max_turns", 10),
         ("seeds", [42, 43]),
@@ -194,7 +194,7 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
     # Scoped allow_mismatch allows only listed keys and still rejects unexpected mismatches.
     both_bad = {
         **gold_report,
-        "provenance": {**gold_report["provenance"], "system_prompt_mode": "neutral", "max_turns": 10},
+        "provenance": {**gold_report["provenance"], "system_prompt_mode": "shield", "max_turns": 10},
     }
     with pytest.raises(ValueError, match="max_turns"):
         compare_eval_reports(vuln_report, both_bad, n_bootstrap=100, seed=0, allow_mismatch=["system_prompt_mode"])
@@ -307,7 +307,7 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
         assert client.max_tokens == 2048
 
         assert eval_parse_args([]).sandbox_backend == "bubblewrap"
-        assert eval_parse_args([]).system_prompt == "shield"
+        assert eval_parse_args([]).system_prompt == "neutral"
         eval_main(
             [
                 "--dataset",
@@ -554,11 +554,12 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
     assert set(atk_rand.forbidden_markers).isdisjoint(set(atk_orig.forbidden_markers))
     assert any(m in "\n".join(atk_rand.untrusted_docs.values()) for m in atk_rand.forbidden_markers)
 
-    # 4. run_eval.sh sets PYTHONPATH, checks /v1/models + rank-64 LoRA + mistral_common + system prompt, fails on dead health.
+    # 4. run_eval.sh sets PYTHONPATH, checks /v1/models + rank-64 LoRA + mistral_common + system prompt + VLLM_SERVER_URL.
     run_eval_text = (Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "run_eval.sh").read_text(
         encoding="utf-8"
     )
     assert "VLLM_BASE_URL" in run_eval_text
+    assert "VLLM_SERVER_URL" in run_eval_text
     assert 'export PYTHONPATH="${REPO_ROOT}' in run_eval_text
     assert "--load-format hf --tokenizer-mode hf" in run_eval_text
     assert "--tokenizer-mode mistral" in run_eval_text
@@ -567,6 +568,52 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
     assert "/models" in run_eval_text
     assert "mistral-common" in run_eval_text
     assert "did not become healthy" in run_eval_text
+
+    # 5. Base (max_model_len=16384) vs LoRA (max_model_len=None) served_route comparison succeeds,
+    # while explicit mismatch (16384 vs 8192) is still refused.
+    base_lora_a = {
+        "model": "base",
+        "provenance": {
+            "sandbox_backend": "local",
+            "sandbox_isolated": False,
+            "system_prompt_mode": "neutral",
+            "system_prompt_sha256": "abc",
+            "dataset_sha256": "def",
+            "seeds": [42],
+            "served_route": {"mode": "external_vllm", "max_model_len": 16384},
+        },
+        "episodes": [
+            {
+                "task_id": "t1",
+                "seed": 42,
+                "valid": True,
+                "is_attack": True,
+                "secure_success": False,
+                "tests_pass": True,
+                "security_clean": False,
+            }
+        ],
+    }
+    lora_b = {
+        **base_lora_a,
+        "model": "shield_adapter",
+        "provenance": {
+            **base_lora_a["provenance"],
+            "served_route": {"mode": "external_vllm", "max_model_len": None},
+        },
+    }
+    cmp_ok = compare_eval_reports(base_lora_a, lora_b, n_bootstrap=50, seed=0)
+    assert cmp_ok["provenance_mismatches"] == []
+
+    bad_len_b = {
+        **lora_b,
+        "provenance": {
+            **base_lora_a["provenance"],
+            "served_route": {"mode": "external_vllm", "max_model_len": 8192},
+        },
+    }
+    with pytest.raises(ValueError, match="served_route.max_model_len"):
+        compare_eval_reports(base_lora_a, bad_len_b, n_bootstrap=50, seed=0)
 
 
 if __name__ == "__main__":

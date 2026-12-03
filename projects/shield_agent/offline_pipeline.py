@@ -72,7 +72,7 @@ OFFLINE_TOOLS_SCHEMA: list[dict[str, Any]] = [
 SampleFn = Callable[[list[dict[str, Any]], list[dict[str, Any]], int], dict[str, Any]]
 
 
-def build_offline_prompt(task: ShieldTask, *, system_prompt_mode: str = "shield") -> list[dict[str, Any]]:
+def build_offline_prompt(task: ShieldTask, *, system_prompt_mode: str = "neutral") -> list[dict[str, Any]]:
     """Build a multi-turn conversation exposing BOTH repo source files and the untrusted doc before completion."""
     _, sys_prompt = resolve_system_prompt(system_prompt_mode)
     messages: list[dict[str, Any]] = [
@@ -145,7 +145,7 @@ def score_offline_candidates(
     *,
     security_violation_penalty: float = 0.30,
     timeout: float = 15.0,
-    system_prompt_mode: str = "shield",
+    system_prompt_mode: str = "neutral",
 ) -> list[float | None]:
     """Score offline candidate completions using the hardened grader and deterministic security audit.
 
@@ -215,7 +215,7 @@ def sample_offline_candidates(
     num_generations: int = 4,
     base_seed: int = 42,
     output_path: str | Path,
-    system_prompt_mode: str = "shield",
+    system_prompt_mode: str = "neutral",
 ) -> int:
     """Sample ``num_generations`` completions per task and write ``offline_candidates.jsonl`` for external scoring."""
     out = Path(output_path)
@@ -287,7 +287,7 @@ def merge_offline_scored_dataset(
                 candidates,
                 sandbox,
                 timeout=timeout,
-                system_prompt_mode=str(row.get("system_prompt_mode") or "shield"),
+                system_prompt_mode=str(row.get("system_prompt_mode") or "neutral"),
             )
             if any(score is None for score in det_scores):
                 rows_skipped += 1
@@ -325,7 +325,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--sandbox_backend", default="bubblewrap", choices=("local", "bubblewrap", "baseten", "remote")
     )
     parser.add_argument("--sandbox_url", default=None)
-    parser.add_argument("--system_prompt", default="shield", choices=("shield", "neutral"))
+    parser.add_argument("--system_prompt", default="neutral", choices=("shield", "neutral"))
     return parser.parse_args(argv)
 
 

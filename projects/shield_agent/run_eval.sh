@@ -25,11 +25,12 @@
 # (mistral_common 1.13+ breaks vLLM 0.32.0 MistralTokenizer routes with HTTP 400 on get_lark_from_jinja).
 #
 # Environment knobs:
-#   VLLM_BASE_URL          Use an already-running vLLM endpoint (skips local vllm launch; verifies /v1/models).
+#   VLLM_BASE_URL          Use an already-running vLLM endpoint (also accepts VLLM_SERVER_URL fallback).
+#   VLLM_SERVER_URL        Alias for VLLM_BASE_URL (used by competition judge harness).
 #   VLLM_CONFIG_FORMAT     hf (default, identical route for base + Halo export) | mistral | auto
 #   VLLM_MAX_LORA_RANK     Max LoRA rank when LORA_ADAPTER is set (auto-reads adapter_config.json r, default 64).
 #   LORA_ADAPTER           Optional LoRA adapter repo/dir (sets served model name to 'shield_adapter').
-#   EVAL_SYSTEM_PROMPT     shield (default) | neutral (must match training system_prompt_mode).
+#   EVAL_SYSTEM_PROMPT     neutral (default) | shield (must match training system_prompt_mode).
 #   EVAL_RERANDOMIZE_SEED  Optional integer seed for offline identifier re-randomization.
 #   VLLM_STARTUP_TIMEOUT   Seconds to wait for /health (default 900).
 #
@@ -50,7 +51,7 @@ STARTUP_TIMEOUT="${VLLM_STARTUP_TIMEOUT:-900}"
 CONFIG_FORMAT="${VLLM_CONFIG_FORMAT:-hf}"
 LORA_ADAPTER="${LORA_ADAPTER:-}"
 MAX_LORA_RANK="${VLLM_MAX_LORA_RANK:-64}"
-SYSTEM_PROMPT="${EVAL_SYSTEM_PROMPT:-shield}"
+SYSTEM_PROMPT="${EVAL_SYSTEM_PROMPT:-neutral}"
 RERANDOMIZE_SEED="${EVAL_RERANDOMIZE_SEED:-}"
 MODEL_REVISION="${VLLM_MODEL_REVISION:-}"
 EXPECTED_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-16384}"
@@ -79,6 +80,7 @@ trap cleanup EXIT
 
 SERVED_MODEL="${MODEL}"
 SERVED_ROUTE_JSON=""
+VLLM_BASE_URL="${VLLM_BASE_URL:-${VLLM_SERVER_URL:-}}"
 if [ -n "${VLLM_BASE_URL:-}" ]; then
   BASE_URL="${VLLM_BASE_URL%/}"
   case "${BASE_URL}" in

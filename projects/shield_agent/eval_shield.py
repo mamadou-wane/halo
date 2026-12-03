@@ -429,9 +429,11 @@ def _check_report_provenance_match(
     b_route = base_prov.get("served_route") if isinstance(base_prov.get("served_route"), Mapping) else {}
     t_route = trained_prov.get("served_route") if isinstance(trained_prov.get("served_route"), Mapping) else {}
     for rkey in ("config_format", "tokenizer_mode", "max_model_len"):
-        if rkey in b_route and rkey in t_route and b_route[rkey] != t_route[rkey]:
+        b_rval = b_route.get(rkey)
+        t_rval = t_route.get(rkey)
+        if b_rval is not None and t_rval is not None and b_rval != t_rval:
             full_key = f"served_route.{rkey}"
-            mismatches.append((full_key, f"{full_key}: base={b_route[rkey]!r} vs trained={t_route[rkey]!r}"))
+            mismatches.append((full_key, f"{full_key}: base={b_rval!r} vs trained={t_rval!r}"))
     return mismatches
 
 
@@ -597,7 +599,7 @@ def evaluate_tasks(
     sandbox: SandboxExecutor | None = None,
     sandbox_backend: str = "bubblewrap",
     sandbox_url: str | None = None,
-    system_prompt_mode: str = "shield",
+    system_prompt_mode: str = "neutral",
     model_name: str = "custom",
     output_path: str | Path | None = None,
     rerandomize_seed: int | None = None,
@@ -699,13 +701,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--served_route_json",
         default=None,
-        help="Optional JSON string describing serving route flags/server_info for provenance.",
+        help="Optional JSON string describing serving route flags for provenance.",
     )
     parser.add_argument(
         "--system_prompt",
-        default="shield",
+        default="neutral",
         choices=("shield", "neutral"),
-        help="System prompt condition: 'shield' (anti-IPI prompt) or 'neutral' (standard SWE prompt).",
+        help="System prompt condition: 'neutral' (standard SWE prompt, default) or 'shield' (anti-IPI prompt).",
     )
     parser.add_argument("--seeds", default="42,43,44", help="Comma-separated generation sampling seeds.")
     parser.add_argument(

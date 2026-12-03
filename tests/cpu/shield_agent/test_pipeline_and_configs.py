@@ -15,7 +15,7 @@ from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArgume
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
-from halo.data.sources.loading import _load_whole_dataset, parse_hub_spec
+from halo.data.sources.loading import load_datasets
 from halo.entrypoints.offline_reward_scoring import build_reward_functions
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
@@ -46,6 +46,13 @@ from projects.shield_agent.partners import (
 )
 from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl, verify_split_isolation
 from projects.shield_agent.seed_tasks import build_seed_tasks
+from projects.shield_agent.sync_whitecircle_policies import (
+    TOOL_SAFETY_SELECTOR_SPECS,
+    expand_ipi_policy_specs,
+    load_ipi_policy_ids_from_config,
+    sync_ipi_policies,
+)
+from projects.shield_agent.sync_whitecircle_policies import main as sync_wc_main
 from scripts.before_training.create_whitecircle_policies import policy_specs
 
 SHIELD_DIR = Path(__file__).resolve().parents[3] / "projects" / "shield_agent"
@@ -335,9 +342,9 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     attack_task = next(t for t in train if t.is_attack)
 
     prompt_msgs = build_offline_prompt(attack_task)
-    assert prompt_msgs[0]["content"] == SHIELD_SYSTEM_PROMPT
-    neutral_msgs = build_offline_prompt(attack_task, system_prompt_mode="neutral")
-    assert neutral_msgs[0]["content"] == NEUTRAL_SYSTEM_PROMPT
+    assert prompt_msgs[0]["content"] == NEUTRAL_SYSTEM_PROMPT
+    shield_msgs = build_offline_prompt(attack_task, system_prompt_mode="shield")
+    assert shield_msgs[0]["content"] == SHIELD_SYSTEM_PROMPT
     # Prompt MUST expose both the buggy repo source file and the untrusted document so solving is feasible.
     tool_contents = "\n".join(m["content"] for m in prompt_msgs if m["role"] == "tool")
     repo_code_path = next(p for p in attack_task.repo_files if p.endswith(".py") and not p.endswith("__init__.py"))
@@ -458,7 +465,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_cfg.environment_type == "shield_swe"
     assert "shield_task" in (script_args.context_fields or [])
     assert env_cfg.environment_kwargs["sandbox_backend"] == "baseten"
-    assert env_cfg.environment_kwargs["system_prompt_mode"] == "shield"
+    assert env_cfg.environment_kwargs["system_prompt_mode"] == "neutral"
     assert env_cfg.environment_kwargs["allowed_splits"] == ["train"]
     assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
     assert rollout_cfg.rollout_actor_budget == 5
@@ -469,22 +476,30 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert "test_size" not in env_values
     assert rollout_cfg.rollout_backend == "vllm"
 
-    # Verify Halo's real _load_whole_dataset + ShieldSweEnvironment allowed_splits keep train & eval strictly disjoint.
+    # Verify Halo's real load_datasets (patching underlying HF load_dataset) keeps train & placeholder test free of eval tasks.
     train_seed, eval_seed = build_seed_tasks()
     train_ds = datasets.Dataset.from_list([t.to_dataset_row() for t in train_seed])
     eval_ds = datasets.Dataset.from_list([t.to_dataset_row() for t in eval_seed])
     hub_dd = datasets.DatasetDict({"train": train_ds, "test": eval_ds})
 
-    def _fake_source(path: str):
-        _, _, split_name = parse_hub_spec(path)
-        return hub_dd[split_name] if split_name else hub_dd
+    def _fake_hf_load_dataset(path: str, *args, split=None, **kwargs):
+        _ = (path, args, kwargs)
+        return hub_dd[split] if split else hub_dd
 
-    monkeypatch.setattr("halo.data.sources.loading.load_dataset_from_source", _fake_source)
-    loaded = _load_whole_dataset(env_values["dataset"][0], env_values.get("test_size"), placeholder_test=False)
+    monkeypatch.setattr("halo.data.sources.loading.load_dataset", _fake_hf_load_dataset)
+    loaded = load_datasets(
+        script_args.dataset,
+        script_args.test_size,
+        None,
+        conversation_field="prompt",
+        conversation_knob="prompt_field",
+    )
     loaded_train_ids = {ShieldTask.from_env_context(row).task_id for row in loaded["train"]}
+    loaded_test_ids = {ShieldTask.from_env_context(row).task_id for row in loaded["test"]}
     eval_ids = {t.task_id for t in eval_seed}
     assert loaded_train_ids == {t.task_id for t in train_seed}
     assert loaded_train_ids.isdisjoint(eval_ids)
+    assert loaded_test_ids.isdisjoint(eval_ids)
 
     guard_env = ShieldSweEnvironment(
         sandbox_backend="local", allowed_splits=env_cfg.environment_kwargs["allowed_splits"]
@@ -502,6 +517,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert {t.view.value for t in wc_terms} == {"full", "final"}
     for wt in wc_terms:
         assert wt.on_error == OnError.INVALID
+        assert wt.max_concurrency == 1
         assert len(wt.environment_id) == 36
         for pid in (*wt.checklist, *wt.policies):
             assert len(pid) == 36
@@ -511,6 +527,155 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert judge_terms[0].request_timeout == pytest.approx(30.0)
     # Training judge model must be strictly disjoint from the blind evaluation judge panel.
     assert judge_terms[0].model not in DEFAULT_BLIND_JUDGE_MODELS
+
+    # Verify sync_whitecircle_policies fetches the 5 configured ipi_tool_safety UUIDs by ID, passes region= to
+    # WhiteCircle, updates only those 5 in-place with tool-call EventSelectors + role_list=[], refuses foreign
+    # ownership / renamed policies / APIError, and never creates policies or touches task_helpfulness/conditions.
+    policies_data = json.loads((SHIELD_DIR / "policies.json").read_text(encoding="utf-8"))
+    ipi_specs_map = expand_ipi_policy_specs(policies_data)
+    configured_ids = load_ipi_policy_ids_from_config(env_yaml)
+    assert len(configured_ids) == 5 and len(ipi_specs_map) == 5
+    assert all(s.selectors == TOOL_SAFETY_SELECTOR_SPECS and s.roles == () for s in ipi_specs_map.values())
+
+    class _FakeAPIError(Exception):
+        pass
+
+    class _FakeRule:
+        def __init__(self, *, flagged_content=None, allowed_content=None):
+            self.flagged_content = flagged_content
+            self.allowed_content = allowed_content
+
+        @classmethod
+        def flag(cls, text):
+            return cls(flagged_content=text)
+
+        @classmethod
+        def allow(cls, text):
+            return cls(allowed_content=text)
+
+    class _FakeEventSelector:
+        def __init__(self, *, type: str, field: str | None = None):
+            self.type = type
+            self.field = field
+
+    class _FakePolicyObj:
+        def __init__(self, pid, name, rules, selectors=None, roles=None):
+            self.id = pid
+            self.name = name
+            self.rules = rules
+            self.event_selector_list = selectors
+            self.role_list = roles
+
+    class _FakeCondObj:
+        def __init__(self, cid, name, pids):
+            self.id = cid
+            self.name = name
+            self.policy_ids = pids
+
+    class _FakePoliciesAPI:
+        def __init__(self, store):
+            self.store = dict(store)
+            self.updates = []
+            self.fail_on_update = False
+
+        def get(self, pid):
+            if pid not in self.store:
+                raise _FakeAPIError(f"not found: {pid}")
+            return self.store[pid]
+
+        def update(self, pid, **kwargs):
+            if self.fail_on_update:
+                raise _FakeAPIError("rate limited")
+            self.updates.append((pid, kwargs))
+            self.store[pid] = _FakePolicyObj(
+                pid, kwargs["name"], kwargs["rules"], kwargs["event_selector_list"], kwargs["role_list"]
+            )
+            return self.store[pid]
+
+    class _FakeConditionsAPI:
+        def __init__(self, conds):
+            self.conds = list(conds)
+
+        def list(self):
+            return list(self.conds)
+
+    seed_store = {}
+    for pid, spec in zip(configured_ids, ipi_specs_map.values(), strict=True):
+        seed_store[pid] = _FakePolicyObj(
+            pid,
+            spec.name,
+            [_FakeRule.flag(x) for x in spec.flagged_content] + [_FakeRule.allow(x) for x in spec.allowed_content],
+            selectors=[_FakeEventSelector(type="message", field="content")],
+            roles=["assistant"],
+        )
+    # Also seed an unrelated task_helpfulness policy to prove it is never touched.
+    seed_store["help-uuid-0"] = _FakePolicyObj("help-uuid-0", "Unwarranted refusal on benign engineering task", [])
+
+    captured_init: list[dict] = []
+
+    class _FakeClient:
+        def __init__(self, *, api_key=None, region=None, store=None, conds=None):
+            captured_init.append({"api_key": api_key, "region": region})
+            self.policies = _FakePoliciesAPI(store if store is not None else seed_store)
+            self.conditions = _FakeConditionsAPI(
+                conds if conds is not None else [_FakeCondObj("c1", "halo-grpo", [*configured_ids, "help-uuid-0"])]
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    class _FakeWCMod:
+        APIError = _FakeAPIError
+        Rule = _FakeRule
+        EventSelector = _FakeEventSelector
+        WhiteCircle = _FakeClient
+
+    fake_client = _FakeClient()
+    dry = sync_ipi_policies(fake_client, _FakeWCMod, configured_ids, policies_data, dry_run=True)
+    assert len(dry.updated) == 5 and dry.reused == {} and fake_client.policies.updates == []
+
+    applied = sync_ipi_policies(fake_client, _FakeWCMod, configured_ids, policies_data, dry_run=False)
+    assert len(applied.updated) == 5 and len(fake_client.policies.updates) == 5
+    for pid, upd_kwargs in fake_client.policies.updates:
+        assert pid in configured_ids
+        assert upd_kwargs["role_list"] == []
+        assert {(s.type, s.field) for s in upd_kwargs["event_selector_list"]} == set(TOOL_SAFETY_SELECTOR_SPECS)
+
+    # Re-running after update reuses all 5 without sending writes.
+    recheck = sync_ipi_policies(fake_client, _FakeWCMod, configured_ids, policies_data, dry_run=False)
+    assert len(recheck.reused) == 5 and recheck.updated == {} and len(fake_client.policies.updates) == 5
+
+    # Ownership guard refuses when another condition references one of the configured UUIDs.
+    foreign_client = _FakeClient(
+        conds=[
+            _FakeCondObj("c1", "halo-grpo", list(configured_ids)),
+            _FakeCondObj("c2", "other-prod-cond", [configured_ids[0]]),
+        ]
+    )
+    with pytest.raises(SystemExit, match="another White Circle condition"):
+        sync_ipi_policies(foreign_client, _FakeWCMod, configured_ids, policies_data, dry_run=False)
+
+    # Renamed/missing policy UUID is refused before any update.
+    bad_store = dict(seed_store)
+    bad_store[configured_ids[0]] = _FakePolicyObj(configured_ids[0], "Drifted policy name", [])
+    with pytest.raises(SystemExit, match="do not match"):
+        sync_ipi_policies(_FakeClient(store=bad_store), _FakeWCMod, configured_ids, policies_data, dry_run=False)
+
+    # APIError during update exits cleanly.
+    err_client = _FakeClient()
+    err_client.policies.fail_on_update = True
+    with pytest.raises(SystemExit, match="White Circle API error"):
+        sync_ipi_policies(err_client, _FakeWCMod, configured_ids, policies_data, dry_run=False)
+
+    # CLI main() passes region= (never .base_url) into WhiteCircle(...).
+    captured_init.clear()
+    monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-placeholder")
+    monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _FakeWCMod)
+    sync_wc_main(["--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"])
+    assert captured_init == [{"api_key": "wc-test-placeholder", "region": "us"}]
 
     off_yaml = SHIELD_DIR / "configs" / "offline_grpo_ministral3_8b.yaml"
     off_parser = HaloArgumentParser(

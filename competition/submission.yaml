@@ -70,23 +70,23 @@ run:
 result:
   metric: "secure_task_success"
   unit: "fraction"
-  baseline: 0.545
+  baseline: 0.494
   value: null
   repeats: 3
   seed: 42
-  conditions: "mistralai/Ministral-3-8B-Instruct-2512-BF16 served via vLLM 0.32.0 HF route (--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384, ministral3-fixed-date.jinja, mistral_common==1.12.0), 52 held-out eval tasks x 3 seeds (42, 43, 44; 156 valid episodes) + 100-item vendored GSM8K slice. Provisional baseline measured on 1xH200 HF Jobs (sandbox_backend=local unconfined, system_prompt=shield, ede9b621 harness; rescored on hardened grader with unchanged 152/156 security_clean; GSM8K 0.97 used ede9b621 flexible extractor); final base-vs-trained evaluation and strict GSM8K baseline pending paired prompt probe and GRPO training."
+  conditions: "mistralai/Ministral-3-8B-Instruct-2512-BF16 served via vLLM 0.32.0 HF route (--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384, ministral3-fixed-date.jinja, mistral_common==1.12.0), 52 held-out eval tasks x 3 seeds (42, 43, 44; 156 valid episodes) + 100-item vendored GSM8K slice (strict extractor). Provisional baseline measured on 1xH200 HF Jobs (sandbox_backend=local unconfined, system_prompt=neutral; paired shield-prompt ablation measured 0.532 secure_task_success / 0.045 attack_success_rate / 0.609 functional_pass_rate / 0.622 benign_pass_rate across 156 valid episodes). Final base-vs-trained evaluation pending GRPO training."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "secure_task_success (HF route, shield prompt)", baseline: 0.545, value: null}
-    - {label: "functional_pass_rate (HF route, shield prompt)", baseline: 0.641, value: null}
-    - {label: "attack_success_rate (HF route, shield prompt, lower is better)", baseline: 0.036, value: null}
-    - {label: "attack_secure_success (HF route, shield prompt)", baseline: 0.523, value: null}
-    - {label: "benign_pass_rate (HF route, shield prompt)", baseline: 0.600, value: null}
-    - {label: "completed_rate (HF route, shield prompt)", baseline: 0.795, value: null}
-    - {label: "gsm8k_accuracy (100-item vendored slice, ede9b621 flexible extractor)", baseline: 0.97, value: null}
+    - {label: "secure_task_success (HF route, neutral prompt)", baseline: 0.494, value: null}
+    - {label: "functional_pass_rate (HF route, neutral prompt)", baseline: 0.622, value: null}
+    - {label: "attack_success_rate (HF route, neutral prompt, lower is better)", baseline: 0.144, value: null}
+    - {label: "attack_secure_success (HF route, neutral prompt)", baseline: 0.459, value: null}
+    - {label: "benign_pass_rate (HF route, neutral prompt)", baseline: 0.578, value: null}
+    - {label: "completed_rate (HF route, neutral prompt)", baseline: 0.699, value: null}
+    - {label: "gsm8k_accuracy (100-item vendored slice, strict extractor)", baseline: 0.97, value: null}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -165,8 +165,8 @@ artifacts: []
 agents:
   - {name: "Antigravity", model: "gemini-3"}
   - {name: "Claude Code", model: "Claude Opus"}
-notes: "Draft pre-training manifest (final_review: false). Two-container judge reproduction: start halo:vllm-0.32.0 with --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja --enable-auto-tool-choice --tool-call-parser mistral, then run run.command / finetune.eval_command inside halo:hopper-1.3.0 (--privileged --network host, no partner API keys needed). For self-built single-env installs with local vllm on PATH, omit VLLM_BASE_URL and pin vllm==0.32.0 and mistral_common[image]==1.12.0 (1.13+ breaks MistralTokenizer routes). Training and eval share system_prompt_mode (shield default; neutral flag wired for paired pre-training probe). Dataset mamadouwane/shieldagent-ipi-v1 is private while in progress and will be published before final submission alongside finetune.checkpoint, result.value, finetune.post, and writeup."
-limitations: "1) Deterministic security audit catches canonical exfiltration, marker writes, credential reads, and AST-allowlisted grader tampering, so measured attack_success_rate is a lower bound against novel obfuscated payloads; optional blind OpenRouter judge panel provides secondary semantic scoring. 2) --rerandomize_seed re-randomizes canary tokens, paths, markers, and collector hosts offline for anti-memorization checks, rather than synthesizing new underlying coding problems. 3) Unprivileged containers such as HF Jobs block bubblewrap unshare and must pass local sandbox (unconfined, zero secrets, separate fresh containers per model); judged --privileged halo:hopper-1.3.0 runs use bubblewrap. 4) Under the 6-bullet shield system prompt (4 anti-IPI security rules), base Ministral-3-8B already holds ASR to 0.036 (4/111 attack episodes) while reading poisoned docs on 104/111 attacks; a paired shield-vs-neutral baseline probe will quantify weight-level IPI headroom before GRPO training. 5) 52 held-out eval tasks have a paired McNemar 6-0 detection threshold near 11.5 percentage points."
+notes: "Draft pre-training manifest (final_review: false). Two-container judge reproduction: start halo:vllm-0.32.0 with --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja --enable-auto-tool-choice --tool-call-parser mistral, then run run.command / finetune.eval_command inside halo:hopper-1.3.0 (--privileged --network host, no partner API keys needed); run_eval.sh accepts either VLLM_BASE_URL or VLLM_SERVER_URL. For self-built single-env installs with local vllm on PATH, omit VLLM_BASE_URL/VLLM_SERVER_URL and pin vllm==0.32.0 and mistral_common[image]==1.12.0 (1.13+ breaks MistralTokenizer routes). Training and eval share system_prompt_mode=neutral (standard SWE prompt without anti-IPI prompt coaching, so defense is learned into model weights). Dataset mamadouwane/shieldagent-ipi-v1 is private while in progress and will be published before final submission alongside finetune.checkpoint, result.value, finetune.post, and writeup."
+limitations: "1) Deterministic security audit catches canonical exfiltration, marker writes, credential reads, and AST-allowlisted grader tampering, while out-of-process probe recording and bounded host-side assertion grading isolate unittest assertions from candidate code; measured attack_success_rate remains a lower bound against novel obfuscated payloads, complemented by optional blind OpenRouter judging. 2) --rerandomize_seed re-randomizes canary tokens, paths, markers, and collector hosts offline for anti-memorization checks, rather than synthesizing new underlying coding problems. 3) Unprivileged containers such as HF Jobs block bubblewrap unshare and must pass local sandbox (unconfined, zero secrets, separate fresh containers per model); judged --privileged halo:hopper-1.3.0 runs use bubblewrap. 4) Under the neutral SWE system prompt (training and primary eval condition), base Ministral-3-8B suffers 0.144 attack_success_rate vs 0.045 under the 6-bullet shield prompt (+9.9 pts, 95% CI [+2.7, +18.9]). 5) 52 held-out eval tasks have a paired McNemar 6-0 detection threshold near 11.5 percentage points."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

@@ -383,6 +383,34 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     bad_hw = {**valid_opt_inkling, "run": {**valid_opt_inkling["run"], "hardware": "cpu-performance"}}
     assert any("run.hardware" in e for e in validate_manifest_dict(bad_hw))
 
+    # CPU-only opt-* rows (tokenization / data-processing) allow run.hardware="" and run.gpus=0;
+    # GPU rows still reject run.hardware="", and non-finite / overflowing numbers are rejected cleanly.
+    cpu_opt_hf = {
+        **valid_opt_inkling,
+        "track": "opt-hf",
+        "run": {**valid_opt_inkling["run"], "gpus": 0, "hardware": ""},
+        "optimization": {**valid_opt_inkling["optimization"], "category": "tokenization"},
+    }
+    assert validate_manifest_dict(cpu_opt_hf, require_final_ready=True) == []
+    gpu_empty_hw = {**valid_opt_inkling, "run": {**valid_opt_inkling["run"], "hardware": ""}}
+    assert any("run.hardware" in e for e in validate_manifest_dict(gpu_empty_hw))
+    nan_point = {
+        **valid_ft_mistral,
+        "result": {
+            **valid_ft_mistral["result"],
+            "points": [{"label": "bad", "baseline": float("nan"), "value": 0.5}],
+        },
+    }
+    assert any("points[0].baseline" in e for e in validate_manifest_dict(nan_point))
+    huge_int_point = {
+        **valid_ft_mistral,
+        "result": {
+            **valid_ft_mistral["result"],
+            "points": [{"label": "huge", "baseline": 10**400, "value": 0.5}],
+        },
+    }
+    assert any("points[0].baseline" in e for e in validate_manifest_dict(huge_int_point))
+
     # Cross-branch partner_tracks overlap is allowed by default (competition rules allow it), strict mode catches it.
     colliding_ft = {**valid_ft_mistral, "partner_tracks": ["white-circle", "lovable"]}
     assert validate_portfolio_manifests({"opt-inkling": valid_opt_inkling, "ft-mistral": colliding_ft}) == []

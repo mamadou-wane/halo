@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -72,6 +73,7 @@ VALID_HARDWARE = frozenset({"H100", "H200", "B200", "B300", "RTX 6000 PRO"})
 VALID_OPT_CATEGORIES = frozenset(
     {"data-processing", "tokenization", "sft-step-time", "async-rl", "weight-sync", "other"}
 )
+CPU_ONLY_OPT_CATEGORIES = frozenset({"data-processing", "tokenization"})
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _API_ENV_IN_CMD_RE = re.compile(
@@ -85,7 +87,12 @@ def _is_non_empty_str(val: Any) -> bool:
 
 
 def _is_number(val: Any) -> bool:
-    return isinstance(val, int | float) and not isinstance(val, bool)
+    if not isinstance(val, int | float) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool = False) -> list[str]:
@@ -140,13 +147,22 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
 
     # 3. `run` section checks.
     run = data.get("run") if isinstance(data.get("run"), Mapping) else {}
+    opt_section = data.get("optimization") if isinstance(data.get("optimization"), Mapping) else {}
+    is_cpu_only_opt = (
+        isinstance(track, str) and track.startswith("opt-") and opt_section.get("category") in CPU_ONLY_OPT_CATEGORIES
+    )
     if not _is_non_empty_str(run.get("command")):
         errors.append("run.command must be non-empty")
     gpus = run.get("gpus")
-    if not (isinstance(gpus, int) and not isinstance(gpus, bool) and 1 <= gpus <= 8):
+    if is_cpu_only_opt:
+        if not (isinstance(gpus, int) and not isinstance(gpus, bool) and 0 <= gpus <= 8):
+            errors.append(f"run.gpus must be an integer 0..8 for CPU-only opt rows, got {gpus!r}")
+    elif not (isinstance(gpus, int) and not isinstance(gpus, bool) and 1 <= gpus <= 8):
         errors.append(f"run.gpus must be an integer 1..8, got {gpus!r}")
     hw = run.get("hardware")
-    if hw not in VALID_HARDWARE:
+    if is_cpu_only_opt and hw == "":
+        pass
+    elif hw not in VALID_HARDWARE:
         errors.append(f"run.hardware must be one of {sorted(VALID_HARDWARE)}, got {hw!r}")
     if not _is_number(run.get("minutes")) or float(run["minutes"]) <= 0:
         errors.append(f"run.minutes must be a positive number, got {run.get('minutes')!r}")
