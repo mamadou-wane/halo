@@ -30,8 +30,9 @@ lora_alpha: 128
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
 # --- Environment (ShieldSweEnvironment on Baseten microVMs) ---
-# 5 actors x max_concurrency 2 = 10 concurrent sandboxes (matches Baseten's 10-sandbox org cap) with
-# max_concurrent_rollouts: 5 and eval_strategy: "no" during training so episodes never contend for slots.
+# 5 actors x max_concurrency 2 = 10 concurrent sandboxes (matches Baseten's 10-sandbox org cap).
+# With per_device_train_batch_size 2 x gradient_accumulation_steps 4 = 8 rows/round, max_concurrent_rollouts: 8
+# runs each round in 1 wave while round-robin across 5 actors keeps <= 2 active episodes/actor (inside the 10 cap).
 # Keep system_prompt_mode aligned with run_eval.sh (switch both to "neutral" together if paired probe confirms headroom).
 environment_type: shield_swe
 max_turns: 8
@@ -40,6 +41,7 @@ environment_kwargs:
   code_timeout: 15.0
   security_violation_penalty: 0.30
   system_prompt_mode: shield
+  allowed_splits: ["train"]
   sandbox_backend: baseten
   sandbox_options:
     cpu: 2
@@ -92,7 +94,7 @@ rollout_backend: vllm
 rollout_server_url: "http://127.0.0.1:8000"
 rollout_group_port: 51216
 rollout_actor_budget: 5
-max_concurrent_rollouts: 5
+max_concurrent_rollouts: 8
 sync_weights_every_n_steps: 1
 rollout_temperature: 0.8
 rollout_top_p: 0.95
@@ -101,10 +103,9 @@ rollout_max_episode_tokens: 6144
 train_on_sampled_tokens: true
 episode_timeout: 600.0
 
-# --- Dataset (private HF Hub dataset repo while working; flip public before final submission) ---
+# --- Dataset (load ONLY @train with no test_size so held-out test split is never merged into training) ---
 dataset:
-  - mamadouwane/shieldagent-ipi-v1
-test_size: 0.05
+  - mamadouwane/shieldagent-ipi-v1@train
 prompt_field: prompt
 context_fields:
   - shield_task

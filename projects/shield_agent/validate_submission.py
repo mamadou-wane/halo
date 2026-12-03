@@ -169,6 +169,24 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
     repeats = res.get("repeats")
     if not (isinstance(repeats, int) and not isinstance(repeats, bool) and repeats >= 3):
         errors.append(f"result.repeats must be an integer >= 3, got {repeats!r}")
+    points = res.get("points")
+    if not isinstance(points, list):
+        errors.append(f"result.points must be a list, got {type(points).__name__}")
+    else:
+        for idx, pt in enumerate(points):
+            if not isinstance(pt, Mapping):
+                errors.append(f"result.points[{idx}] must be a YAML mapping")
+                continue
+            if not _is_non_empty_str(pt.get("label")):
+                errors.append(f"result.points[{idx}].label must be non-empty")
+            if not _is_number(pt.get("baseline")):
+                errors.append(f"result.points[{idx}].baseline must be an unquoted number, got {pt.get('baseline')!r}")
+            pt_val = pt.get("value")
+            if is_final:
+                if not _is_number(pt_val):
+                    errors.append(f"result.points[{idx}].value must be an unquoted number, got {pt_val!r}")
+            elif pt_val is not None and not _is_number(pt_val):
+                errors.append(f"result.points[{idx}].value must be null (draft) or an unquoted number, got {pt_val!r}")
 
     # 5. Track-specific rules (`opt-*` vs `ft-*`).
     if isinstance(track, str) and track.startswith("opt-"):

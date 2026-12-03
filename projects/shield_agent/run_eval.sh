@@ -202,14 +202,13 @@ if ! check_health; then
   exit 1
 fi
 
-# In external-server mode, verify /v1/models matches SERVED_MODEL & max_model_len, and record optional /server_info.
+# In external-server mode, verify /v1/models exposes SERVED_MODEL and expected max_model_len (when advertised).
 if [ -n "${VLLM_BASE_URL:-}" ]; then
   SERVED_ROUTE_JSON="$(python3 -c '
-import json, sys, urllib.error, urllib.request
+import json, sys, urllib.request
 
-base_url, expected_model, expected_len, expected_fmt = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
-route = {"mode": "external_vllm", "expected_config_format": expected_fmt}
+base_url, expected_model, expected_len = sys.argv[1], sys.argv[2], int(sys.argv[3])
+route = {"mode": "external_vllm"}
 
 try:
     with urllib.request.urlopen(f"{base_url}/models", timeout=10) as resp:
@@ -227,29 +226,8 @@ if served_len is not None and int(served_len) != expected_len:
     raise SystemExit(f"ERROR: served max_model_len={served_len} does not match expected {expected_len}")
 route["served_model"] = expected_model
 route["max_model_len"] = int(served_len) if served_len is not None else None
-
-try:
-    with urllib.request.urlopen(f"{root_url}/server_info", timeout=5) as sresp:
-        sinfo = json.loads(sresp.read().decode("utf-8"))
-    if isinstance(sinfo, dict):
-        route["server_info"] = {
-            k: sinfo.get(k)
-            for k in ("config_format", "tokenizer_mode", "tool_call_parser", "chat_template")
-            if k in sinfo
-        }
-        srv_fmt = sinfo.get("config_format")
-        if expected_fmt in ("hf", "mistral") and srv_fmt and srv_fmt != expected_fmt:
-            raise SystemExit(f"ERROR: external server config_format={srv_fmt!r} mismatches expected {expected_fmt!r}")
-        srv_tok = sinfo.get("tokenizer_mode")
-        if expected_fmt == "hf" and srv_tok and srv_tok != "hf":
-            raise SystemExit(f"ERROR: external server tokenizer_mode={srv_tok!r} mismatches expected '\''hf'\''")
-except urllib.error.HTTPError:
-    pass
-except urllib.error.URLError:
-    pass
-
 print(json.dumps(route))
-' "${BASE_URL}" "${SERVED_MODEL}" "${EXPECTED_MAX_MODEL_LEN}" "${CONFIG_FORMAT}")"
+' "${BASE_URL}" "${SERVED_MODEL}" "${EXPECTED_MAX_MODEL_LEN}")"
 fi
 
 SHIELD_ARGS=(

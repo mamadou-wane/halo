@@ -266,6 +266,11 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     draft_final_errs = validate_manifest_dict(template, require_final_ready=True)
     for expected_field in ("result.value", "finetune.checkpoint", "finetune.post", "writeup"):
         assert any(expected_field in e for e in draft_final_errs), draft_final_errs
+    bad_points = {
+        **template,
+        "result": {**template["result"], "points": [{"label": "p0", "baseline": 0.5, "value": "quoted"}]},
+    }
+    assert any("result.points[0].value" in e for e in validate_manifest_dict(bad_points, require_final_ready=False))
 
     valid_opt_inkling = {
         **template,

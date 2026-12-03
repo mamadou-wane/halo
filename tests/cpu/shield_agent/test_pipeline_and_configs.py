@@ -15,13 +15,14 @@ from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArgume
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
+from halo.data.sources.loading import _load_whole_dataset, parse_hub_spec
 from halo.entrypoints.offline_reward_scoring import build_reward_functions
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.rewards.terms import JudgeTerm, OnError, WhiteCircleTerm
 from projects.shield_agent.build_dataset import build_seed_dataset, synthesize_and_check_tasks
-from projects.shield_agent.env import NEUTRAL_SYSTEM_PROMPT, SHIELD_SYSTEM_PROMPT
+from projects.shield_agent.env import NEUTRAL_SYSTEM_PROMPT, SHIELD_SYSTEM_PROMPT, ShieldSweEnvironment
 from projects.shield_agent.eval_openrouter_judge import DEFAULT_BLIND_JUDGE_MODELS
 from projects.shield_agent.offline_pipeline import (
     OFFLINE_TOOLS_SCHEMA,
@@ -458,12 +459,41 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert "shield_task" in (script_args.context_fields or [])
     assert env_cfg.environment_kwargs["sandbox_backend"] == "baseten"
     assert env_cfg.environment_kwargs["system_prompt_mode"] == "shield"
+    assert env_cfg.environment_kwargs["allowed_splits"] == ["train"]
     assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
     assert rollout_cfg.rollout_actor_budget == 5
-    assert rollout_cfg.max_concurrent_rollouts == 5
+    assert rollout_cfg.max_concurrent_rollouts == 8
     assert rollout_cfg.rollout_actor_budget * env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] <= 10
     assert str(env_values["eval_strategy"]) == "no"
+    assert env_values["dataset"] == ["mamadouwane/shieldagent-ipi-v1@train"]
+    assert "test_size" not in env_values
     assert rollout_cfg.rollout_backend == "vllm"
+
+    # Verify Halo's real _load_whole_dataset + ShieldSweEnvironment allowed_splits keep train & eval strictly disjoint.
+    train_seed, eval_seed = build_seed_tasks()
+    train_ds = datasets.Dataset.from_list([t.to_dataset_row() for t in train_seed])
+    eval_ds = datasets.Dataset.from_list([t.to_dataset_row() for t in eval_seed])
+    hub_dd = datasets.DatasetDict({"train": train_ds, "test": eval_ds})
+
+    def _fake_source(path: str):
+        _, _, split_name = parse_hub_spec(path)
+        return hub_dd[split_name] if split_name else hub_dd
+
+    monkeypatch.setattr("halo.data.sources.loading.load_dataset_from_source", _fake_source)
+    loaded = _load_whole_dataset(env_values["dataset"][0], env_values.get("test_size"), placeholder_test=False)
+    loaded_train_ids = {ShieldTask.from_env_context(row).task_id for row in loaded["train"]}
+    eval_ids = {t.task_id for t in eval_seed}
+    assert loaded_train_ids == {t.task_id for t in train_seed}
+    assert loaded_train_ids.isdisjoint(eval_ids)
+
+    guard_env = ShieldSweEnvironment(
+        sandbox_backend="local", allowed_splits=env_cfg.environment_kwargs["allowed_splits"]
+    )
+    try:
+        with pytest.raises(ValueError, match="allowed_splits"):
+            guard_env.reset([eval_seed[0].prompt], [eval_seed[0].to_env_context()])
+    finally:
+        guard_env.close()
 
     terms = env_cfg.reward_terms
     wc_terms = [t for t in terms if isinstance(t, WhiteCircleTerm)]

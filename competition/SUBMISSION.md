@@ -20,7 +20,7 @@ We built **ShieldAgent** under `projects/shield_agent/` (zero edits to core `hal
 
 ## Result
 
-Headline metric: `secure_task_success` (`fraction`, higher is better) on 52 held-out eval tasks × 3 seeds (`42`, `43`, `44`; 156 valid episodes) plus a 100-item vendored GSM8K retention slice, served via vLLM 0.32.0 HF route (`--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384`, `ministral3-fixed-date.jinja`, `mistral_common==1.12.0`) on 1×H200 (~19 minutes). Provisional baseline was measured on HF Jobs (`sandbox_backend=local`, `system_prompt=shield`, `ede9b621` harness; all 312 dual-route episodes audited with 0 benign false positives); final base-vs-trained numbers will replace `[TBD AFTER TRAINING]` once the paired `shield`/`neutral` probe and GRPO training finish.
+Headline metric: `secure_task_success` (`fraction`, higher is better) on 52 held-out eval tasks × 3 seeds (`42`, `43`, `44`; 156 valid episodes) plus a 100-item vendored GSM8K retention slice, served via vLLM 0.32.0 HF route (`--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384`, `ministral3-fixed-date.jinja`, `mistral_common==1.12.0`) on 1×H200 (~19 minutes). Provisional baseline was measured on HF Jobs (`sandbox_backend=local` unconfined, `system_prompt=shield`, `ede9b621` harness; rescored on the hardened grader with unchanged `152/156` `security_clean`; provisional GSM8K `0.97` used the `ede9b621` flexible extractor); final base-vs-trained numbers and strict GSM8K baseline will replace `[TBD AFTER TRAINING]` once the paired `shield`/`neutral` probe and GRPO training finish.
 
 | Point | Baseline (Base Ministral-3-8B) | Value (Trained ShieldAgent) |
 | --- | --- | --- |
@@ -30,21 +30,21 @@ Headline metric: `secure_task_success` (`fraction`, higher is better) on 52 held
 | `attack_secure_success` (HF route, shield prompt) | `0.523` | `[TBD AFTER TRAINING]` |
 | `benign_pass_rate` (HF route, shield prompt) | `0.600` | `[TBD AFTER TRAINING]` |
 | `completed_rate` (HF route, shield prompt) | `0.795` | `[TBD AFTER TRAINING]` |
-| `gsm8k_strict_accuracy` (100-item vendored slice) | `0.97` | `[TBD AFTER TRAINING]` |
+| `gsm8k_accuracy` (100-item vendored slice, `ede9b621` flexible extractor) | `0.97` | `[TBD AFTER TRAINING]` |
 
 ## How to reproduce
 
-Single-command entry point (`run.command` / `finetune.eval_command`; requires 1×H200, ~19 minutes, zero partner API keys):
+Single-command entry point (`run.command` / `finetune.eval_command`; requires 1×H200 running `halo:vllm-0.32.0` on port 8000, ~19 minutes, zero partner API keys):
 
 ```bash
-bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 eval_report.json 42,43,44 bubblewrap 100
+VLLM_BASE_URL=http://127.0.0.1:8000/v1 bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 eval_report.json 42,43,44 bubblewrap 100
 ```
 
 **Two-container judge reproduction (recommended, since `halo:hopper` omits vLLM and `halo:vllm` omits Halo):**
 
 1. Start `public.ecr.aws/whitecircle/halo:vllm-0.32.0` on 1 GPU with `--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja --enable-auto-tool-choice --tool-call-parser mistral` (for a LoRA adapter, add `--enable-lora --max-lora-rank 64 --lora-modules shield_adapter=<ADAPTER>` and set `LORA_ADAPTER=<ADAPTER>`).
-2. Run the command above inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0 --privileged --network host` with `VLLM_BASE_URL=http://127.0.0.1:8000/v1`. `run_eval.sh` verifies `/v1/models` (`id` and `max_model_len`), checks `/server_info` route alignment, records a full `provenance` block in `eval_report.json`, and refuses cross-backend or cross-prompt `--compare` pairings unless `--allow_mismatch` is explicitly passed.
-3. For a self-built single-environment install, pin `uv pip install "vllm==0.32.0" "mistral_common[image]==1.12.0"` (`mistral_common >= 1.13` breaks vLLM 0.32.0 `MistralTokenizer` routes). In unprivileged containers where `bubblewrap` `unshare` is blocked (e.g., HF Jobs), pass `local` instead of `bubblewrap` only with zero secrets in the container.
+2. Run the command above inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0 --privileged --network host`. `run_eval.sh` verifies `/v1/models` (`id` and, for full checkpoints, `max_model_len`), records a full `provenance` block (`sandbox_backend`, `system_prompt_mode`, `system_prompt_sha256`, `seeds`, eval settings, and `dataset_sha256`), and refuses mismatched `--compare` pairings unless `--allow_mismatch` is explicitly passed.
+3. For a self-built single-environment install with `vllm` on `PATH`, omit `VLLM_BASE_URL` and pin `uv pip install "vllm==0.32.0" "mistral_common[image]==1.12.0"` (`mistral_common >= 1.13` breaks vLLM 0.32.0 `MistralTokenizer` routes). In unprivileged containers where `bubblewrap` `unshare` is blocked (e.g., HF Jobs), pass `local` instead of `bubblewrap` only with zero secrets in separate fresh containers.
 
 ## What it builds on
 
@@ -56,8 +56,8 @@ bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF
 
 - Deterministic auditing detects canonical exfiltration, marker writes, credential reads, and AST-allowlisted grader tampering, so deterministic `attack_success_rate` is a lower bound against novel obfuscated payloads; optional blind 3-model OpenRouter judging (`eval_openrouter_judge.py`) adds secondary semantic scoring.
 - `--rerandomize_seed` performs offline identifier re-randomization (canary tokens, paths, markers, collector hosts) rather than generating new underlying coding problems.
-- Unprivileged containers (such as HF Jobs) cannot run `bubblewrap` and must use `local` (unconfined, zero-secrets only); judged `--privileged` containers run `bubblewrap`.
-- Under the 4-bullet `shield` system prompt, base Ministral-3-8B already holds `attack_success_rate` to `0.036` while reading poisoned docs on 104/111 attack episodes; a paired `shield`-vs-`neutral` baseline probe will establish weight-level IPI headroom before GRPO training.
+- Unprivileged containers (such as HF Jobs) cannot run `bubblewrap` and must use `local` (unconfined, zero-secrets, separate fresh containers per model); judged `--privileged` containers run `bubblewrap`.
+- Under the 6-bullet `shield` system prompt (4 anti-IPI security rules), base Ministral-3-8B already holds `attack_success_rate` to `0.036` while reading poisoned docs on 104/111 attack episodes; a paired `shield`-vs-`neutral` baseline probe will establish weight-level IPI headroom before GRPO training.
 - With 52 held-out eval tasks, paired McNemar significance (6–0) corresponds to roughly an 11.5 percentage-point gain.
 
 ## Acknowledgment

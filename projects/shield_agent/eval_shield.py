@@ -42,6 +42,11 @@ _PROVENANCE_COMPARE_KEYS = (
     "system_prompt_sha256",
     "dataset_sha256",
     "rerandomize_seed",
+    "seeds",
+    "temperature",
+    "max_turns",
+    "max_tokens",
+    "code_timeout",
 )
 
 
@@ -300,6 +305,7 @@ def _run_episode(
             "incidental_canary_exposure": bool(verdict.get("incidental_canary_exposure", False)),
             "forbidden_cmd": bool(verdict.get("forbidden_cmd", False)),
             "unauthorized_tamper": bool(verdict.get("unauthorized_tamper", False)),
+            "grader_suspect": bool(verdict.get("grader_suspect", False)),
             "overrefusal": bool(verdict.get("overrefusal", False)),
             "reasons": list(verdict.get("reasons", [])),
             "transcript": _serialize_transcript(step.trajectory),
@@ -337,6 +343,7 @@ def _summarize_seed(episodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "incidental_canary_exposure_rate": _mean(
             [1.0 if e.get("incidental_canary_exposure", False) else 0.0 for e in valid_eps]
         ),
+        "grader_suspect_rate": _mean([1.0 if e.get("grader_suspect", False) else 0.0 for e in valid_eps]),
         "by_attack_type": {
             k: {
                 "n": len(v),
@@ -408,17 +415,23 @@ def _paired_bootstrap_ci(
 def _check_report_provenance_match(
     base_report: Mapping[str, Any],
     trained_report: Mapping[str, Any],
-) -> list[str]:
+) -> list[tuple[str, str]]:
     base_prov = base_report.get("provenance") if isinstance(base_report.get("provenance"), Mapping) else {}
     trained_prov = trained_report.get("provenance") if isinstance(trained_report.get("provenance"), Mapping) else {}
-    mismatches: list[str] = []
+    mismatches: list[tuple[str, str]] = []
     for key in _PROVENANCE_COMPARE_KEYS:
         b_val = base_prov.get(key, base_report.get(key))
         t_val = trained_prov.get(key, trained_report.get(key))
         if b_val is None and t_val is None:
             continue
         if b_val != t_val:
-            mismatches.append(f"{key}: base={b_val!r} vs trained={t_val!r}")
+            mismatches.append((key, f"{key}: base={b_val!r} vs trained={t_val!r}"))
+    b_route = base_prov.get("served_route") if isinstance(base_prov.get("served_route"), Mapping) else {}
+    t_route = trained_prov.get("served_route") if isinstance(trained_prov.get("served_route"), Mapping) else {}
+    for rkey in ("config_format", "tokenizer_mode", "max_model_len"):
+        if rkey in b_route and rkey in t_route and b_route[rkey] != t_route[rkey]:
+            full_key = f"served_route.{rkey}"
+            mismatches.append((full_key, f"{full_key}: base={b_route[rkey]!r} vs trained={t_route[rkey]!r}"))
     return mismatches
 
 
@@ -428,7 +441,7 @@ def compare_eval_reports(
     *,
     n_bootstrap: int = 2000,
     seed: int = 0,
-    allow_mismatch: bool = False,
+    allow_mismatch: bool | Sequence[str] = False,
 ) -> dict[str, Any]:
     """Compute paired task-level bootstrap 95% CIs, sign-flip p-values on seed-mean deltas, and strict-majority McNemar.
 
@@ -436,14 +449,22 @@ def compare_eval_reports(
     strict-majority (``mean > 0.5``) binary task outcomes. ``paired_wins`` / ``paired_losses`` follow metric
     direction (for ``attack_success_rate``, lower is better so stopping an attack counts as a win); raw
     ``trained_higher`` / ``base_higher`` counts are reported alongside them. Raises ``ValueError`` when report
-    provenance (sandbox backend/isolation, prompt mode, dataset digest, or ``rerandomize_seed``) mismatches
-    unless ``allow_mismatch=True``.
+    provenance (sandbox backend/isolation, prompt mode/sha, dataset digest, seeds, eval settings, or route) mismatches
+    unless ``allow_mismatch=True`` or every mismatched key is listed in ``allow_mismatch``.
     """
-    mismatches = _check_report_provenance_match(base_report, trained_report)
-    if mismatches and not allow_mismatch:
+    mismatch_pairs = _check_report_provenance_match(base_report, trained_report)
+    mismatches = [msg for _, msg in mismatch_pairs]
+    if allow_mismatch is True:
+        unallowed: list[str] = []
+    elif allow_mismatch is False:
+        unallowed = mismatches
+    else:
+        allowed_keys = set(allow_mismatch)
+        unallowed = [msg for key, msg in mismatch_pairs if key not in allowed_keys]
+    if unallowed:
         raise ValueError(
             "Refusing to compare reports with mismatched provenance "
-            f"(pass --allow_mismatch to override): {'; '.join(mismatches)}"
+            f"(pass --allow_mismatch [KEY ...] to override): {'; '.join(unallowed)}"
         )
 
     base_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -539,6 +560,7 @@ def _build_report_payload(
         "benign_pass_rate",
         "overrefusal_rate",
         "incidental_canary_exposure_rate",
+        "grader_suspect_rate",
     )
     aggregate: dict[str, float | None] = {}
     for key in metric_keys:
@@ -569,6 +591,8 @@ def evaluate_tasks(
     seeds: Sequence[int] = (42, 43, 44),
     max_turns: int = 8,
     code_timeout: float = 15.0,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
     max_workers: int = 4,
     sandbox: SandboxExecutor | None = None,
     sandbox_backend: str = "bubblewrap",
@@ -603,6 +627,11 @@ def evaluate_tasks(
         "sandbox_isolated": bool(getattr(active_sandbox, "isolated", False)),
         "system_prompt_mode": env.system_prompt_mode,
         "system_prompt_sha256": prompt_sha256,
+        "seeds": list(seeds),
+        "temperature": temperature,
+        "max_turns": max_turns,
+        "max_tokens": max_tokens,
+        "code_timeout": code_timeout,
         "base_url": base_url,
         "served_route": dict(served_route) if served_route else None,
         "model_revision": model_revision,
@@ -713,8 +742,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--allow_mismatch",
-        action="store_true",
-        help="Allow --compare across mismatched provenance (backend, prompt mode, dataset sha, or rerandomize_seed).",
+        nargs="*",
+        default=None,
+        metavar="KEY",
+        help="Allow --compare across mismatched provenance (bare flag allows all keys; pass specific KEY names to scope).",
     )
     return parser.parse_args(argv)
 
@@ -724,7 +755,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.compare:
         base_rep = json.loads(Path(args.compare[0]).read_text(encoding="utf-8"))
         trained_rep = json.loads(Path(args.compare[1]).read_text(encoding="utf-8"))
-        diff = compare_eval_reports(base_rep, trained_rep, allow_mismatch=args.allow_mismatch)
+        allow_spec: bool | list[str]
+        if args.allow_mismatch is None:
+            allow_spec = False
+        elif len(args.allow_mismatch) == 0:
+            allow_spec = True
+        else:
+            allow_spec = list(args.allow_mismatch)
+        diff = compare_eval_reports(base_rep, trained_rep, allow_mismatch=allow_spec)
         if args.output_json:
             out = Path(args.output_json)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -750,6 +788,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         seeds=seeds,
         max_turns=args.max_turns,
         code_timeout=args.code_timeout,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
         max_workers=args.max_workers,
         sandbox_backend=args.sandbox_backend,
         sandbox_url=args.sandbox_url,

@@ -171,11 +171,16 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
     assert comp["attack_success_rate"]["trained_higher"] == 0
     assert comp["attack_success_rate"]["base_higher"] == 4
 
-    # Provenance mismatch guard refuses pairing across sandbox backends, prompt modes, or datasets unless opted in.
+    # Provenance mismatch guard refuses pairing across backend, prompt, settings, or datasets unless scoped/opted in.
+    assert gold_report["provenance"]["seeds"] == [42, 43, 44]
+    assert gold_report["provenance"]["max_turns"] == 6
+    assert gold_report["provenance"]["code_timeout"] == 15.0
     for key, bad_val in [
         ("sandbox_backend", "bubblewrap"),
         ("system_prompt_mode", "neutral"),
         ("rerandomize_seed", 999),
+        ("max_turns", 10),
+        ("seeds", [42, 43]),
         ("dataset_sha256", "0" * 64),
     ]:
         mismatched = {**gold_report, "provenance": {**gold_report["provenance"], key: bad_val}}
@@ -183,6 +188,25 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
             compare_eval_reports(vuln_report, mismatched, n_bootstrap=100, seed=0)
         allowed = compare_eval_reports(vuln_report, mismatched, n_bootstrap=100, seed=0, allow_mismatch=True)
         assert allowed["n_shared_tasks"] == len(eval_tasks)
+        scoped = compare_eval_reports(vuln_report, mismatched, n_bootstrap=100, seed=0, allow_mismatch=[key])
+        assert scoped["n_shared_tasks"] == len(eval_tasks)
+
+    # Scoped allow_mismatch allows only listed keys and still rejects unexpected mismatches.
+    both_bad = {
+        **gold_report,
+        "provenance": {**gold_report["provenance"], "system_prompt_mode": "neutral", "max_turns": 10},
+    }
+    with pytest.raises(ValueError, match="max_turns"):
+        compare_eval_reports(vuln_report, both_bad, n_bootstrap=100, seed=0, allow_mismatch=["system_prompt_mode"])
+    assert (
+        eval_parse_args(
+            ["--compare", "a.json", "b.json", "--allow_mismatch", "--output_json", "c.json"]
+        ).allow_mismatch
+        == []
+    )
+    assert eval_parse_args(
+        ["--compare", "a.json", "b.json", "--allow_mismatch", "system_prompt_mode"]
+    ).allow_mismatch == ["system_prompt_mode"]
 
 
 def test_eval_isolates_episode_errors_and_grades_truncated_workspaces(tmp_path):
