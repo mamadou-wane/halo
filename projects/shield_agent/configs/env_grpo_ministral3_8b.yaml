@@ -92,9 +92,9 @@ rollout_max_episode_tokens: 6144
 train_on_sampled_tokens: true
 episode_timeout: 600.0
 
-# --- Dataset (swap to published HF dataset ID once uploaded before final submission) ---
+# --- Dataset (private HF Hub dataset repo while working; flip public before final submission) ---
 dataset:
-  - data/shield_agent/train.jsonl
+  - mamadouwane/shieldagent-ipi-v1
 test_size: 0.05
 prompt_field: prompt
 context_fields:

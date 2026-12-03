@@ -9,7 +9,7 @@
 set -euo pipefail
 
 MODEL="${1:?Usage: bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DATASET_JSONL] [OUTPUT_JSON] [SEEDS] [SANDBOX_BACKEND] [GSM8K_SAMPLES]}"
-DATASET="${2:-data/shield_agent/eval.jsonl}"
+DATASET="${2:-mamadouwane/shieldagent-ipi-v1}"
 OUTPUT_JSON="${3:-eval_report.json}"
 SEEDS="${4:-42,43,44}"
 SANDBOX_BACKEND="${5:-bubblewrap}"
