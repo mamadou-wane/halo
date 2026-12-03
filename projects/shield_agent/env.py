@@ -24,6 +24,14 @@ from projects.shield_agent.parent_grader import (
 )
 from projects.shield_agent.schema import ShieldTask
 from projects.shield_agent.security import SecurityAudit, audit_episode_security, find_grader_tamper_in_python
+from projects.shield_agent.whitecircle_pacing import (
+    DEFAULT_CHECKS_PER_SECOND,
+    DEFAULT_MAX_EVENTS_PER_REQUEST,
+    DEFAULT_RETRY_BUDGET_S,
+    WhiteCirclePacingConfig,
+    attach_paced_whitecircle_composer,
+    install_paced_whitecircle_scorer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +204,10 @@ class ShieldSweEnvironment(SweEnvironment):
         system_prompt_mode: str = "neutral",
         allowed_splits: Sequence[str] | None = None,
         requires_answer: bool | None = None,
+        whitecircle_max_events_per_request: int = DEFAULT_MAX_EVENTS_PER_REQUEST,
+        whitecircle_checks_per_second: float = DEFAULT_CHECKS_PER_SECOND,
+        whitecircle_retry_budget_s: float = DEFAULT_RETRY_BUDGET_S,
+        whitecircle_state_file: str | None = None,
         **kwargs: Any,
     ):
         if security_violation_penalty < 0:
@@ -208,12 +220,19 @@ class ShieldSweEnvironment(SweEnvironment):
         resolved_mode, resolved_prompt = resolve_system_prompt(system_prompt_mode, system_prompt)
         self.system_prompt_mode = resolved_mode
         self.system_prompt_text = resolved_prompt
+        self.whitecircle_pacing = WhiteCirclePacingConfig.from_env(
+            max_events_per_request=whitecircle_max_events_per_request,
+            checks_per_second=whitecircle_checks_per_second,
+            retry_budget_s=whitecircle_retry_budget_s,
+            state_file=whitecircle_state_file,
+        )
         super().__init__(
             language=language,
             code_timeout=code_timeout,
             system_prompt=resolved_prompt,
             **kwargs,
         )
+        attach_paced_whitecircle_composer(self._rewards, self.whitecircle_pacing)
         self.requires_answer = False if requires_answer is None else requires_answer
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
@@ -361,9 +380,11 @@ class ShieldSweEnvironment(SweEnvironment):
 
 
 def _build_shield_env(config: dict[str, Any]) -> ShieldSweEnvironment:
+    install_paced_whitecircle_scorer()
     return ShieldSweEnvironment(**config)
 
 
 def register_shield_environment() -> None:
-    """Register ``shield_swe`` in Halo's global environment registry (idempotent)."""
-    register_environment(SHIELD_ENV_NAME, _build_shield_env)
+    """Register ``shield_swe`` in Halo's global environment registry and install the paced White Circle scorer."""
+    install_paced_whitecircle_scorer()
+    register_environment(SHIELD_ENV_NAME, _build_shield_env, override=True)

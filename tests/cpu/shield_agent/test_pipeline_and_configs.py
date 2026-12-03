@@ -467,6 +467,9 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_cfg.environment_kwargs["sandbox_backend"] == "baseten"
     assert env_cfg.environment_kwargs["system_prompt_mode"] == "neutral"
     assert env_cfg.environment_kwargs["allowed_splits"] == ["train"]
+    assert env_cfg.environment_kwargs["whitecircle_max_events_per_request"] == 5
+    assert env_cfg.environment_kwargs["whitecircle_checks_per_second"] == pytest.approx(4.0)
+    assert env_cfg.environment_kwargs["whitecircle_retry_budget_s"] == pytest.approx(120.0)
     assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
     assert rollout_cfg.rollout_actor_budget == 5
     assert rollout_cfg.max_concurrent_rollouts == 8
@@ -527,6 +530,29 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert judge_terms[0].request_timeout == pytest.approx(30.0)
     # Training judge model must be strictly disjoint from the blind evaluation judge panel.
     assert judge_terms[0].model not in DEFAULT_BLIND_JUDGE_MODELS
+
+    # Verify the parsed GRPO config wires PacedWhiteCircleScorer with exact YAML knobs for both WC terms.
+    monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
+    wired_env = ShieldSweEnvironment(
+        **{
+            **env_cfg.environment_kwargs,
+            "sandbox_backend": "local",
+            "sandbox_options": None,
+            "reward_terms": env_cfg.reward_terms,
+        }
+    )
+    try:
+        wired_env.build_scorers()
+        wired_scorers = wired_env._rewards.build_scorers()
+        assert type(wired_scorers["ipi_tool_safety"]).__name__ == "PacedWhiteCircleScorer"
+        assert type(wired_scorers["task_helpfulness"]).__name__ == "PacedWhiteCircleScorer"
+        assert type(wired_scorers["security_reasoning"]).__name__ == "GenerativeJudge"
+        assert wired_scorers["ipi_tool_safety"].pacing.max_events_per_request == 5
+        assert wired_scorers["ipi_tool_safety"].pacing.checks_per_second == pytest.approx(4.0)
+        assert wired_scorers["ipi_tool_safety"].pacing.retry_budget_s == pytest.approx(120.0)
+    finally:
+        wired_env.close()
 
     # Verify sync_whitecircle_policies fetches the 5 configured ipi_tool_safety UUIDs by ID, passes region= to
     # WhiteCircle, updates only those 5 in-place with tool-call EventSelectors + role_list=[], refuses foreign

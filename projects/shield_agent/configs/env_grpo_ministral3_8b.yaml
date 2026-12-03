@@ -51,13 +51,19 @@ environment_kwargs:
     idle_ttl: "10m"
   tool_success_reward: 0.02
   tool_error_penalty: 0.05
+  whitecircle_max_events_per_request: 5
+  whitecircle_checks_per_second: 4.0
+  whitecircle_retry_budget_s: 120.0
 
 # --- Composite Rewards (Environment + White Circle full/final + Disjoint OpenRouter Judge) ---
 # Training judge (Llama 3.3 70B) is strictly disjoint from all 3 blind eval judges (Claude, GPT, Gemini).
 # Sync tool-call EventSelectors (message content/delta + tool arguments/output, role_list=[]) via:
 #   python -m projects.shield_agent.sync_whitecircle_policies \
 #     --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --policies projects/shield_agent/policies.json
-# max_concurrency: 1 keeps check_many bursts inside the White Circle 5 checks/sec promo rate limit.
+# PacedWhiteCircleScorer chunks requests to <= 5 events, shares a cross-process 4 checks/s budget across all 5 Ray
+# actors and both White Circle terms (safely under the 5 checks/s promo cap), and retries rate-limited events with
+# exponential backoff up to 120 s/episode (~19 checks/episode x 8 episodes ~= 150 checks/round ~= 38 s WC time
+# against ~116 s of Baseten rollouts). max_concurrency: 1 keeps per-actor requests serialized.
 rewards:
   - source: environment
     weight: 0.50

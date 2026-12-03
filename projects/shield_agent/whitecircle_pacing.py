@@ -1,0 +1,446 @@
+"""Cross-process paced White Circle scorer for ShieldAgent GRPO training.
+
+Enforces client-side chunking (default <= 5 events per ``check_many`` request), a shared cross-process
+rolling-window + rate budget across all Ray ``EnvironmentActor`` processes and White Circle reward terms
+(default <= 4.0 checks/s, safely below the 5 checks/s promo limit), and exponential backoff with jitter on
+per-event ``status='failed'`` rate-limit responses and HTTP 429/503 errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import hashlib
+import json
+import logging
+import math
+import os
+import random
+import re
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from halo.rewards import composer as reward_composer
+from halo.rewards.samples import ScoringSample
+from halo.rewards.scorers.base import Scorer, ScoreResult
+from halo.rewards.scorers.whitecircle import (
+    _ERROR_BODY_CHARS,
+    _FLAGGED,
+    MAX_EVENTS_PER_REQUEST,
+    WhiteCircleScorer,
+    _api_key,
+    conversation_events,
+    require_whitecircle,
+)
+from halo.rewards.terms import WhiteCircleTerm
+
+if TYPE_CHECKING:
+    from whitecircle import AsyncWhiteCircle
+    from whitecircle.types import Event, EventResult
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_EVENTS_PER_REQUEST = 5
+DEFAULT_CHECKS_PER_SECOND = 4.0
+DEFAULT_RETRY_BUDGET_S = 120.0
+DEFAULT_WINDOW_S = 1.08
+DEFAULT_INITIAL_BACKOFF_S = 0.5
+DEFAULT_MAX_BACKOFF_S = 8.0
+
+ENV_MAX_EVENTS_PER_REQUEST = "SHIELD_WC_MAX_EVENTS_PER_REQUEST"
+ENV_CHECKS_PER_SECOND = "SHIELD_WC_CHECKS_PER_SECOND"
+ENV_RETRY_BUDGET_S = "SHIELD_WC_RETRY_BUDGET_S"
+ENV_STATE_FILE = "SHIELD_WC_STATE_FILE"
+
+_RATE_LIMIT_NOTE_RE = re.compile(r"rate[\s_-]*limit|too\s+many\s+requests|\b429\b|throttl", re.IGNORECASE)
+_RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 503})
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for_path(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_LOCKS[key] = lock
+        return lock
+
+
+@dataclass(frozen=True)
+class WhiteCirclePacingConfig:
+    """Knobs controlling chunking, shared rate pacing, and rate-limit backoff for White Circle checks."""
+
+    max_events_per_request: int = DEFAULT_MAX_EVENTS_PER_REQUEST
+    checks_per_second: float = DEFAULT_CHECKS_PER_SECOND
+    retry_budget_s: float = DEFAULT_RETRY_BUDGET_S
+    window_s: float = DEFAULT_WINDOW_S
+    initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S
+    max_backoff_s: float = DEFAULT_MAX_BACKOFF_S
+    state_file: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_events_per_request, bool) or not isinstance(self.max_events_per_request, int):
+            raise ValueError(f"whitecircle_max_events_per_request must be an int, got {self.max_events_per_request!r}")
+        if not (1 <= self.max_events_per_request <= MAX_EVENTS_PER_REQUEST):
+            raise ValueError(
+                f"whitecircle_max_events_per_request must be in [1, {MAX_EVENTS_PER_REQUEST}], "
+                f"got {self.max_events_per_request}"
+            )
+        if not math.isfinite(self.checks_per_second) or self.checks_per_second <= 0:
+            raise ValueError(f"whitecircle_checks_per_second must be > 0, got {self.checks_per_second!r}")
+        if not math.isfinite(self.retry_budget_s) or self.retry_budget_s <= 0:
+            raise ValueError(f"whitecircle_retry_budget_s must be > 0, got {self.retry_budget_s!r}")
+        if not math.isfinite(self.window_s) or self.window_s <= 0:
+            raise ValueError(f"window_s must be > 0, got {self.window_s!r}")
+        if not math.isfinite(self.initial_backoff_s) or self.initial_backoff_s <= 0:
+            raise ValueError(f"initial_backoff_s must be > 0, got {self.initial_backoff_s!r}")
+        if not math.isfinite(self.max_backoff_s) or self.max_backoff_s < self.initial_backoff_s:
+            raise ValueError(
+                f"max_backoff_s ({self.max_backoff_s!r}) must be >= initial_backoff_s ({self.initial_backoff_s!r})"
+            )
+
+    @property
+    def window_cap(self) -> int:
+        """Maximum events permitted in any rolling ``window_s`` interval (always >= ``max_events_per_request``)."""
+        return max(self.max_events_per_request, int(math.floor(self.checks_per_second)))
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        max_events_per_request: int = DEFAULT_MAX_EVENTS_PER_REQUEST,
+        checks_per_second: float = DEFAULT_CHECKS_PER_SECOND,
+        retry_budget_s: float = DEFAULT_RETRY_BUDGET_S,
+        window_s: float = DEFAULT_WINDOW_S,
+        initial_backoff_s: float = DEFAULT_INITIAL_BACKOFF_S,
+        max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
+        state_file: str | None = None,
+    ) -> WhiteCirclePacingConfig:
+        """Build a config applying explicit env-var overrides (when set) on top of caller/YAML defaults."""
+        raw_max_ev = os.environ.get(ENV_MAX_EVENTS_PER_REQUEST)
+        raw_cps = os.environ.get(ENV_CHECKS_PER_SECOND)
+        raw_budget = os.environ.get(ENV_RETRY_BUDGET_S)
+        raw_state = os.environ.get(ENV_STATE_FILE)
+        return cls(
+            max_events_per_request=int(raw_max_ev) if raw_max_ev else int(max_events_per_request),
+            checks_per_second=float(raw_cps) if raw_cps else float(checks_per_second),
+            retry_budget_s=float(raw_budget) if raw_budget else float(retry_budget_s),
+            window_s=float(window_s),
+            initial_backoff_s=float(initial_backoff_s),
+            max_backoff_s=float(max_backoff_s),
+            state_file=raw_state if raw_state else state_file,
+        )
+
+
+def default_budget_state_path(scope_key: str) -> Path:
+    """Deterministic per-uid, per-key state file under ``tempfile.gettempdir()`` shared by all local actors."""
+    digest = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"shield_wc_pace_{os.getuid()}_{digest}.json"
+
+
+class CrossProcessRateLimiter:
+    """``fcntl.flock``-coordinated rolling-window + average-rate reservation scheduler across OS processes.
+
+    The file lock is held only for the sub-millisecond reservation update (never while sleeping). Each reservation
+    assigns a monotonic departure timestamp ``t_sched`` that satisfies BOTH:
+      1. Average rate <= ``config.checks_per_second`` (GCRA spacing ``n / checks_per_second``).
+      2. Rolling window cap: at most ``config.window_cap`` events in any rolling ``config.window_s`` interval.
+    """
+
+    def __init__(self, config: WhiteCirclePacingConfig, *, scope_key: str):
+        self.config = config
+        self.state_path = Path(config.state_file) if config.state_file else default_budget_state_path(scope_key)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread_lock = _lock_for_path(self.state_path)
+
+    def reserve(self, count: int, *, deadline: float | None = None) -> float:
+        """Reserve ``count`` event slots and return seconds to wait before sending (raises ``TimeoutError`` if
+        the reserved departure slot would exceed ``deadline``, without committing the reservation)."""
+        cap = self.config.window_cap
+        if count <= 0:
+            return 0.0
+        if count > cap:
+            raise ValueError(f"requested {count} events exceeds rolling window cap {cap}")
+
+        window_s = self.config.window_s
+        rate = self.config.checks_per_second
+        with self._thread_lock:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.state_path, os.O_RDWR | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fh.seek(0)
+                    raw = fh.read().strip()
+                    state: dict[str, Any] = {}
+                    if raw:
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, dict):
+                                state = parsed
+                        except ValueError:
+                            state = {}
+
+                    now = time.monotonic()
+                    cutoff = now - window_s * 2.0
+                    raw_ts = state.get("timestamps")
+                    timestamps: list[float] = []
+                    if isinstance(raw_ts, list):
+                        for item in raw_ts:
+                            if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+                                ts_f = float(item)
+                                # Ignore stale timestamps from a prior host boot or expired windows.
+                                if cutoff < ts_f <= now + 3600.0:
+                                    timestamps.append(ts_f)
+                    timestamps.sort()
+
+                    raw_next = state.get("next_free_at", 0.0)
+                    next_free_at = (
+                        float(raw_next)
+                        if isinstance(raw_next, (int, float))
+                        and not isinstance(raw_next, bool)
+                        and math.isfinite(raw_next)
+                        and float(raw_next) <= now + 3600.0
+                        else 0.0
+                    )
+
+                    last_ts = timestamps[-1] if timestamps else 0.0
+                    t_rate = max(now, next_free_at, last_ts)
+
+                    keep_allowance = cap - count
+                    if len(timestamps) > keep_allowance:
+                        evict_idx = len(timestamps) - keep_allowance - 1
+                        t_win = timestamps[evict_idx] + window_s
+                    else:
+                        t_win = now
+
+                    t_sched = max(t_rate, t_win)
+                    wait_s = max(0.0, t_sched - now)
+                    if deadline is not None and t_sched >= deadline:
+                        raise TimeoutError(
+                            f"White Circle rate-limit wait ({wait_s:.2f}s) exceeds remaining episode budget"
+                        )
+
+                    timestamps.extend([t_sched] * count)
+                    new_next_free = t_sched + (count / rate)
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(json.dumps({"next_free_at": new_next_free, "timestamps": timestamps}))
+                    fh.flush()
+                    return wait_s
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    async def acquire(self, count: int, *, deadline: float | None = None) -> float:
+        """Acquire ``count`` event slots asynchronously, sleeping until the reserved departure time."""
+        wait_s = self.reserve(count, deadline=deadline)
+        if wait_s > 0.0:
+            await asyncio.sleep(wait_s)
+        return wait_s
+
+
+def is_rate_limit_event_result(result: Any) -> bool:
+    """True when a per-event White Circle result indicates a rate-limit failure (never matches other errors)."""
+    if getattr(result, "status", None) != "failed":
+        return False
+    note = getattr(result, "note", None)
+    if not isinstance(note, str) or not note:
+        return False
+    return _RATE_LIMIT_NOTE_RE.search(note) is not None
+
+
+def is_retryable_status_error(exc: Exception) -> bool:
+    """True for HTTP 429 (Too Many Requests) and 503 (Service Unavailable) APIStatusErrors."""
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS_CODES
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+class PacedWhiteCircleScorer(WhiteCircleScorer):
+    """Drop-in ``WhiteCircleScorer`` subclass adding chunking, cross-process pacing, and rate-limit backoff."""
+
+    term_type = WhiteCircleTerm
+
+    def __init__(self, term: WhiteCircleTerm, *, pacing: WhiteCirclePacingConfig | None = None):
+        super().__init__(term)
+        self.pacing = pacing if pacing is not None else WhiteCirclePacingConfig.from_env()
+        self._limiter = CrossProcessRateLimiter(self.pacing, scope_key=_api_key())
+
+    def _connect(self) -> AsyncWhiteCircle:
+        if self._client is None:
+            wc = require_whitecircle()
+            # Disable internal SDK retries so HTTP 429/503 retries obey the shared cross-process rate budget.
+            self._client = wc.AsyncWhiteCircle(
+                api_key=_api_key(),
+                environment_id=self.term.environment_id,
+                region=self.term.region,
+                timeout=self.term.request_timeout,
+                max_retries=0,
+            )
+        return self._client
+
+    def _backoff_delay(self, attempt: int, *, retry_after: float | None = None) -> float:
+        base = min(self.pacing.max_backoff_s, self.pacing.initial_backoff_s * (2**attempt))
+        jittered = base * (0.5 + random.random() * 0.5)
+        if retry_after is not None:
+            return min(self.pacing.max_backoff_s, max(jittered, retry_after))
+        return jittered
+
+    async def score_one(self, sample: ScoringSample) -> ScoreResult:
+        session = uuid.uuid4().hex
+        results: dict[str, EventResult] = {}
+        try:
+            events, policy_ids = conversation_events(sample, self.term.view)
+            if not policy_ids:
+                return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
+            wc = require_whitecircle()
+            client = self._connect()
+            episode_deadline = time.monotonic() + self.pacing.retry_budget_s
+            chunk_size = self.pacing.max_events_per_request
+            policy_id_set = frozenset(policy_ids)
+            policy_failed = False
+
+            for start in range(0, len(events), chunk_size):
+                if policy_failed:
+                    break
+                pending: list[Event] = list(events[start : start + chunk_size])
+                attempt = 0
+                while pending:
+                    await self._limiter.acquire(len(pending), deadline=episode_deadline)
+                    remaining = episode_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"POST /api/events exhausted {self.pacing.retry_budget_s:g} s rate-limit retry budget"
+                        )
+                    req_timeout = min(self.term.request_timeout, remaining)
+                    try:
+                        async with asyncio.timeout(req_timeout):
+                            batch = await client.events.check_many(pending, external_session_id=session)
+                    except TimeoutError:
+                        if time.monotonic() >= episode_deadline:
+                            raise TimeoutError(
+                                f"POST /api/events exhausted {self.pacing.retry_budget_s:g} s retry budget"
+                            ) from None
+                        raise TimeoutError(f"POST /api/events exceeded its {req_timeout:g} s deadline") from None
+                    except wc.APIStatusError as e:
+                        if is_retryable_status_error(e):
+                            delay = self._backoff_delay(attempt, retry_after=_retry_after_seconds(e))
+                            rem_after = episode_deadline - time.monotonic()
+                            if rem_after <= 0 or delay >= rem_after:
+                                raise RuntimeError(
+                                    f"POST /api/events answered {e.status_code} after exhausting "
+                                    f"{self.pacing.retry_budget_s:g} s retry budget: "
+                                    f"{e.message[:_ERROR_BODY_CHARS]}"
+                                ) from None
+                            logger.warning(
+                                "%s: White Circle HTTP %d on %d event(s); retrying after %.2fs (attempt %d)",
+                                self.term.owner,
+                                e.status_code,
+                                len(pending),
+                                delay,
+                                attempt + 1,
+                            )
+                            await asyncio.sleep(delay)
+                            attempt += 1
+                            continue
+                        raise RuntimeError(
+                            f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
+                        ) from None
+
+                    by_id = {result.event_id: result for result in batch.results}
+                    retry_events: list[Event] = []
+                    for ev in pending:
+                        res = by_id.get(ev.event_id)
+                        if res is None:
+                            continue
+                        if is_rate_limit_event_result(res):
+                            retry_events.append(ev)
+                        else:
+                            results[res.event_id] = res
+                            if res.event_id in policy_id_set and (res.status != "completed" or res.flagged is None):
+                                policy_failed = True
+
+                    if policy_failed or not retry_events:
+                        break
+
+                    delay = self._backoff_delay(attempt)
+                    rem_after = episode_deadline - time.monotonic()
+                    if rem_after <= 0 or delay >= rem_after:
+                        first_note = getattr(by_id.get(retry_events[0].event_id), "note", "Rate limit exceeded")
+                        raise RuntimeError(
+                            f"POST /api/events rate-limited on {len(retry_events)} event(s) after exhausting "
+                            f"{self.pacing.retry_budget_s:g} s retry budget: {first_note}"
+                        )
+                    logger.warning(
+                        "%s: White Circle rate-limited %d/%d event(s); retrying failed subset after %.2fs (attempt %d)",
+                        self.term.owner,
+                        len(retry_events),
+                        len(pending),
+                        delay,
+                        attempt + 1,
+                    )
+                    await asyncio.sleep(delay)
+                    pending = retry_events
+                    attempt += 1
+
+            return self._verdict([results.get(event_id) for event_id in policy_ids])
+        except Exception as e:
+            return ScoreResult(None, error=self._failed("check", e))
+
+
+def install_paced_whitecircle_scorer(pacing: WhiteCirclePacingConfig | None = None) -> None:
+    """Register :class:`PacedWhiteCircleScorer` for ``WhiteCircleTerm`` in Halo's scorer map (zero ``halo/`` edits)."""
+    if pacing is None:
+        reward_composer.SCORERS[WhiteCircleTerm] = PacedWhiteCircleScorer
+        return
+
+    class _ConfiguredPacedWhiteCircleScorer(PacedWhiteCircleScorer):
+        def __init__(self, term: WhiteCircleTerm):
+            super().__init__(term, pacing=pacing)
+
+    reward_composer.SCORERS[WhiteCircleTerm] = _ConfiguredPacedWhiteCircleScorer
+
+
+def attach_paced_whitecircle_composer(
+    composer: reward_composer.RewardComposer,
+    pacing: WhiteCirclePacingConfig,
+) -> None:
+    """Bind per-environment paced White Circle scorer construction onto a ``RewardComposer`` instance.
+
+    Runs inside ``ShieldSweEnvironment.__init__`` so every Ray ``EnvironmentActor`` (including restarted actors)
+    and the driver launch probe use the exact YAML ``environment_kwargs`` pacing knobs without relying on global state.
+    """
+
+    def _build_paced_scorers() -> dict[str, Scorer]:
+        if composer._scorers is None:
+            built: dict[str, Scorer] = {}
+            for term in composer.external_terms:
+                if isinstance(term, WhiteCircleTerm):
+                    built[term.name] = PacedWhiteCircleScorer(term, pacing=pacing)
+                else:
+                    built[term.name] = reward_composer.build_scorer(term)
+            composer._scorers = built
+        return composer._scorers
+
+    composer.build_scorers = _build_paced_scorers  # type: ignore[method-assign]
