@@ -151,14 +151,21 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
     if not _is_number(run.get("minutes")) or float(run["minutes"]) <= 0:
         errors.append(f"run.minutes must be a positive number, got {run.get('minutes')!r}")
 
+    is_final = bool(require_final_ready or data.get("final_review") is True)
+
     # 4. `result` section checks.
     res = data.get("result") if isinstance(data.get("result"), Mapping) else {}
     for field in ("metric", "unit"):
         if not _is_non_empty_str(res.get(field)):
             errors.append(f"result.{field} must be non-empty")
-    for field in ("baseline", "value"):
-        if not _is_number(res.get(field)):
-            errors.append(f"result.{field} must be an unquoted number, got {res.get(field)!r}")
+    if not _is_number(res.get("baseline")):
+        errors.append(f"result.baseline must be an unquoted number, got {res.get('baseline')!r}")
+    val = res.get("value")
+    if is_final:
+        if not _is_number(val):
+            errors.append(f"result.value must be an unquoted number, got {val!r}")
+    elif val is not None and not _is_number(val):
+        errors.append(f"result.value must be null (draft) or an unquoted number, got {val!r}")
     repeats = res.get("repeats")
     if not (isinstance(repeats, int) and not isinstance(repeats, bool) and repeats >= 3):
         errors.append(f"result.repeats must be an integer >= 3, got {repeats!r}")
@@ -174,10 +181,15 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
             errors.append("optimization.dataset must be non-empty")
     elif isinstance(track, str) and track.startswith("ft-"):
         ft = data.get("finetune") if isinstance(data.get("finetune"), Mapping) else {}
-        for field in ("checkpoint", "recipe", "command", "dataset", "eval_command", "eval_data"):
+        required_ft = (
+            ("checkpoint", "recipe", "command", "dataset", "eval_command", "eval_data")
+            if is_final
+            else ("recipe", "command", "dataset", "eval_command", "eval_data")
+        )
+        for field in required_ft:
             if not _is_non_empty_str(ft.get(field)):
                 errors.append(f"finetune.{field} must be non-empty for post-training track {track}")
-        if (require_final_ready or data.get("final_review") is True) and (
+        if is_final and (
             not _is_non_empty_str(ft.get("post")) or not str(ft.get("post")).startswith("https://x.com/")
         ):
             errors.append("finetune.post must be an https://x.com/... post URL for final submission")
@@ -190,7 +202,7 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
     if partner_tracks and not _is_non_empty_str(partner.get("used")):
         errors.append("partner.used must describe each platform listed in partner_tracks")
 
-    if (require_final_ready or data.get("final_review") is True) and not _is_non_empty_str(data.get("writeup")):
+    if is_final and not _is_non_empty_str(data.get("writeup")):
         errors.append("writeup URL is required when final_review is true")
 
     # 7. `extra` values must all be strings (`submission.yaml:164`).

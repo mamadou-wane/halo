@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 """Keyless GSM8K general-capability retention evaluator for ShieldAgent-Ministral-3-8B.
 
-Measures base vs. post-trained accuracy on a fixed slice of ``openai/gsm8k`` (MIT license; loaded from the
-vendored 100-item JSONL slice for fully offline runs, or from pinned Hub revision ``740312add88f...``) using
-the same local vLLM endpoint. Reports strict ``####`` headline accuracy alongside flexible extraction, tracks
-``finish_reason == "length"`` truncations, and bounds retention via paired bootstrap 95% CI and exact McNemar.
+Measures base vs. post-trained accuracy on a fixed slice of ``openai/gsm8k`` (MIT license, Copyright (c) 2021
+OpenAI — see ``projects/shield_agent/data/GSM8K_LICENSE.txt``; loaded from the vendored 100-item JSONL slice for
+fully offline runs, or from pinned Hub revision ``740312add88f...``) using the same local vLLM endpoint. Reports
+strict ``####`` headline accuracy alongside flexible extraction, tracks ``finish_reason == "length"`` truncations,
+and bounds retention via paired bootstrap 95% CI and exact McNemar.
 """
 
 from __future__ import annotations
@@ -32,15 +33,18 @@ GSM8K_SYSTEM_PROMPT = (
     "End your final line with `#### <number>` containing only the final numeric answer."
 )
 
-_HASH_NUM_RE = re.compile(r"####\s*\$?\s*(-?\d(?:[\d,\s]|\{,\})*(?:\.\d+)?)")
-_BOXED_NUM_RE = re.compile(r"\\boxed\{\s*\$?\s*(-?\d(?:[\d,\s]|\{,\})*(?:\.\d+)?)\s*\}")
+# Restrict intra-number separators to horizontal space-grouped thousands ([ \t](?=\d{3}\b)) so newlines
+# following `#### 18` never merge into the next line, and allow optional bold/italic markdown (`#### **18**`).
+_NUM_BODY = r"-?\d(?:[\d,]|\{,\}|[ \t](?=\d{3}\b))*(?:\.\d+)?"
+_HASH_NUM_RE = re.compile(rf"####[ \t]*(?:\*+)?[ \t]*\$?[ \t]*({_NUM_BODY})")
+_BOXED_NUM_RE = re.compile(rf"\\boxed\{{[ \t]*(?:\*+)?[ \t]*\$?[ \t]*({_NUM_BODY})[ \t]*(?:\*+)?[ \t]*\}}")
 _ANY_NUM_RE = re.compile(r"-?\d(?:[\d,]|\{,\})*(?:\.\d+)?")
 
 CompletionFn = Callable[[list[dict[str, str]], int], str | Mapping[str, Any]]
 
 
 def _normalize_number(raw: str) -> str | None:
-    cleaned = raw.replace("{,}", "").replace(",", "").replace(" ", "").strip()
+    cleaned = raw.replace("{,}", "").replace(",", "").replace(" ", "").replace("\t", "").strip()
     try:
         val = float(cleaned)
     except ValueError:
@@ -133,9 +137,13 @@ def load_gsm8k_slice(
 ) -> list[dict[str, Any]]:
     """Load a deterministic slice of GSM8K test problems from local JSONL or pinned ``openai/gsm8k`` Hub revision."""
     if dataset_path is not None:
-        rows = [
-            json.loads(line) for line in Path(dataset_path).read_text(encoding="utf-8").splitlines() if line.strip()
-        ]
+        path = Path(dataset_path)
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if num_samples > len(rows):
+            raise ValueError(
+                f"Requested num_samples={num_samples} exceeds {len(rows)} items available in {path}; "
+                "omit --dataset_path to sample from the full pinned openai/gsm8k test split."
+            )
     else:
         ds = datasets.load_dataset("openai/gsm8k", "main", split="test", revision=revision)
         rows = [dict(row) for row in ds]
@@ -145,6 +153,7 @@ def load_gsm8k_slice(
             "item_id": str(row.get("item_id", f"gsm8k_{idx:04d}")),
             "question": str(row["question"]),
             "gold": extract_gsm8k_gold(str(row["answer"])),
+            "revision": row.get("revision") if dataset_path is not None else revision,
         }
         for idx, row in enumerate(rows)
     ]
@@ -163,6 +172,8 @@ def evaluate_gsm8k_items(
     max_workers: int = 8,
     model_name: str = "custom",
     output_path: str | Path | None = None,
+    dataset_source: str | None = None,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate general math reasoning accuracy over ``items`` with fault isolation and truncation tracking."""
     started = time.perf_counter()
@@ -228,9 +239,14 @@ def evaluate_gsm8k_items(
     strict_acc = round(n_correct / len(valid), 4) if valid else None
     flex_acc = round(n_flex_correct / len(valid), 4) if valid else None
     valid_rate = len(valid) / len(records) if records else 0.0
+    inferred_rev = revision
+    if inferred_rev is None and items:
+        revs = {it.get("revision") for it in items if it.get("revision")}
+        inferred_rev = next(iter(revs)) if len(revs) == 1 else None
     report = {
         "benchmark": "openai/gsm8k:test",
-        "revision": GSM8K_HUB_REVISION,
+        "dataset_source": dataset_source,
+        "revision": inferred_rev,
         "model": model_name,
         "seed": seed,
         "n_items": len(records),
@@ -324,7 +340,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dataset_path",
         default=None,
-        help="Optional local GSM8K JSONL override (defaults to vendored slice when present, else pinned Hub revision).",
+        help="Optional local GSM8K JSONL override (defaults to vendored 100-item slice when seed=42 and n=100).",
     )
     parser.add_argument(
         "--min_valid_rate",
@@ -356,12 +372,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if (
         resolved_path is None
         and args.seed == 42
-        and args.num_samples <= 100
+        and args.num_samples == 100
         and DEFAULT_VENDORED_GSM8K_SLICE.is_file()
     ):
         resolved_path = DEFAULT_VENDORED_GSM8K_SLICE
 
     items = load_gsm8k_slice(num_samples=args.num_samples, seed=args.seed, dataset_path=resolved_path)
+    source_label = str(resolved_path) if resolved_path is not None else "openai/gsm8k:main:test"
     client = LocalChatCompletionClient(base_url=args.base_url, model=args.model, max_tokens=args.max_tokens)
     report = evaluate_gsm8k_items(
         items,
@@ -370,6 +387,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         max_workers=args.max_workers,
         model_name=args.model,
         output_path=args.output_json,
+        dataset_source=source_label,
     )
     sys.stdout.write(
         json.dumps(

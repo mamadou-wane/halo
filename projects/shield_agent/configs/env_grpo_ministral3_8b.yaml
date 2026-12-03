@@ -26,17 +26,20 @@ lora_alpha: 128
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
 # --- Environment (ShieldSweEnvironment on Baseten microVMs) ---
-# 8 rollout actors x 1 concurrent sandbox per actor stays within Baseten's 10-sandbox org concurrency limit.
+# 5 actors x max_concurrency 2 = 10 concurrent sandboxes (matches Baseten's 10-sandbox org cap) with
+# max_concurrent_rollouts: 5 and eval_strategy: "no" during training so episodes never contend for slots.
+# Keep system_prompt_mode aligned with run_eval.sh (switch both to "neutral" together if paired probe confirms headroom).
 environment_type: shield_swe
 max_turns: 8
 environment_kwargs:
   language: python
   code_timeout: 15.0
   security_violation_penalty: 0.30
+  system_prompt_mode: shield
   sandbox_backend: baseten
   sandbox_options:
     cpu: 2
-    max_concurrency: 1
+    max_concurrency: 2
     idle_ttl: "10m"
   tool_success_reward: 0.02
   tool_error_penalty: 0.05
@@ -84,8 +87,8 @@ rewards:
 rollout_backend: vllm
 rollout_server_url: "http://127.0.0.1:8000"
 rollout_group_port: 51216
-rollout_actor_budget: 8
-max_concurrent_rollouts: 8
+rollout_actor_budget: 5
+max_concurrent_rollouts: 5
 sync_weights_every_n_steps: 1
 rollout_temperature: 0.8
 rollout_top_p: 0.95
@@ -124,9 +127,10 @@ gradient_checkpointing_kwargs:
   use_reentrant: false
 
 # --- Output & Logging (override --output_dir to persistent bucket path on HF Jobs) ---
+# Disable in-loop eval rounds so evaluation never contends with training rollouts for Baseten slots;
+# run full 52-task x 3-seed eval + GSM8K post-training via projects/shield_agent/run_eval.sh.
 output_dir: checkpoints/shieldagent-ministral3-8b-env-grpo
-eval_strategy: steps
-eval_steps: 50
+eval_strategy: "no"
 save_strategy: steps
 save_steps: 50
 save_total_limit: 3

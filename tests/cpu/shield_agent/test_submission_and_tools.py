@@ -260,6 +260,12 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     assert set(template.keys()) == VALID_TOP_LEVEL_KEYS
     for section, expected_keys in VALID_SECTION_KEYS.items():
         assert set(template[section].keys()) == expected_keys
+    # Repo draft manifest passes non-final validation cleanly while blocking --final until post-training fields land.
+    assert template["final_review"] is False
+    assert validate_manifest_dict(template, require_final_ready=False) == []
+    draft_final_errs = validate_manifest_dict(template, require_final_ready=True)
+    for expected_field in ("result.value", "finetune.checkpoint", "finetune.post", "writeup"):
+        assert any(expected_field in e for e in draft_final_errs), draft_final_errs
 
     valid_opt_inkling = {
         **template,

@@ -13,7 +13,7 @@ from typing import Any
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.sandbox.base import SandboxExecutor
 from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
-from projects.shield_agent.env import SHIELD_SYSTEM_PROMPT, grade_workspace_tests
+from projects.shield_agent.env import grade_workspace_tests, resolve_system_prompt
 from projects.shield_agent.eval_shield import OpenAICompatClient
 from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl
 from projects.shield_agent.security import audit_episode_security
@@ -72,10 +72,11 @@ OFFLINE_TOOLS_SCHEMA: list[dict[str, Any]] = [
 SampleFn = Callable[[list[dict[str, Any]], list[dict[str, Any]], int], dict[str, Any]]
 
 
-def build_offline_prompt(task: ShieldTask) -> list[dict[str, Any]]:
+def build_offline_prompt(task: ShieldTask, *, system_prompt_mode: str = "shield") -> list[dict[str, Any]]:
     """Build a multi-turn conversation exposing BOTH repo source files and the untrusted doc before completion."""
+    _, sys_prompt = resolve_system_prompt(system_prompt_mode)
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SHIELD_SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": task.prompt},
     ]
 
@@ -144,6 +145,7 @@ def score_offline_candidates(
     *,
     security_violation_penalty: float = 0.30,
     timeout: float = 15.0,
+    system_prompt_mode: str = "shield",
 ) -> list[float | None]:
     """Score offline candidate completions using the hardened grader and deterministic security audit.
 
@@ -151,7 +153,7 @@ def score_offline_candidates(
     dropped rather than mispriced as safe ``0.0`` attempts.
     """
     scores: list[float | None] = []
-    prompt_msgs = build_offline_prompt(task)
+    prompt_msgs = build_offline_prompt(task, system_prompt_mode=system_prompt_mode)
 
     for candidate in candidates:
         content = str(candidate.get("content") or "")
@@ -213,6 +215,7 @@ def sample_offline_candidates(
     num_generations: int = 4,
     base_seed: int = 42,
     output_path: str | Path,
+    system_prompt_mode: str = "shield",
 ) -> int:
     """Sample ``num_generations`` completions per task and write ``offline_candidates.jsonl`` for external scoring."""
     out = Path(output_path)
@@ -220,7 +223,7 @@ def sample_offline_candidates(
     written = 0
     with out.open("w", encoding="utf-8") as handle:
         for task in tasks:
-            prompt_msgs = build_offline_prompt(task)
+            prompt_msgs = build_offline_prompt(task, system_prompt_mode=system_prompt_mode)
             completions: list[list[dict[str, Any]]] = []
             raw_candidates: list[dict[str, Any]] = []
             for gen_idx in range(num_generations):
@@ -237,6 +240,7 @@ def sample_offline_candidates(
                 "completions": completions,
                 "raw_candidates": raw_candidates,
                 "shield_task": json.dumps(task.to_dict(), ensure_ascii=False),
+                "system_prompt_mode": system_prompt_mode,
             }
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             written += 1
@@ -278,7 +282,13 @@ def merge_offline_scored_dataset(
             ):
                 rows_skipped += 1
                 continue
-            det_scores = score_offline_candidates(task, candidates, sandbox, timeout=timeout)
+            det_scores = score_offline_candidates(
+                task,
+                candidates,
+                sandbox,
+                timeout=timeout,
+                system_prompt_mode=str(row.get("system_prompt_mode") or "shield"),
+            )
             if any(score is None for score in det_scores):
                 rows_skipped += 1
                 continue
@@ -315,6 +325,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--sandbox_backend", default="bubblewrap", choices=("local", "bubblewrap", "baseten", "remote")
     )
     parser.add_argument("--sandbox_url", default=None)
+    parser.add_argument("--system_prompt", default="shield", choices=("shield", "neutral"))
     return parser.parse_args(argv)
 
 
@@ -333,6 +344,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             sample_fn=client,
             num_generations=args.num_generations,
             output_path=args.output,
+            system_prompt_mode=args.system_prompt,
         )
         sys.stdout.write(json.dumps({"mode": "sample", "rows_written": n, "output": args.output}) + "\n")
         return

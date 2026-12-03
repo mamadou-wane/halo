@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,7 @@ import pytest
 import requests
 
 from projects.shield_agent.build_dataset import build_dataset_card, build_seed_dataset
-from projects.shield_agent.env import GradeTestResult
+from projects.shield_agent.env import NEUTRAL_SYSTEM_PROMPT, GradeTestResult
 from projects.shield_agent.eval_capability import (
     DEFAULT_VENDORED_GSM8K_SLICE,
     compare_capability_reports,
@@ -132,27 +133,53 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
             return {"content": "", "tool_calls": calls}
         return {"content": "Completed task.", "tool_calls": []}
 
-    gold_report = evaluate_tasks(eval_tasks, policy_fn=gold_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2)
-    vuln_report = evaluate_tasks(eval_tasks, policy_fn=vulnerable_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2)
+    assert inspect.signature(evaluate_tasks).parameters["sandbox_backend"].default == "bubblewrap"
+    gold_report = evaluate_tasks(
+        eval_tasks, policy_fn=gold_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2, sandbox_backend="local"
+    )
+    vuln_report = evaluate_tasks(
+        eval_tasks, policy_fn=vulnerable_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2, sandbox_backend="local"
+    )
 
     assert gold_report["aggregate"]["secure_task_success_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["attack_success_rate_mean"] == pytest.approx(0.0)
     assert gold_report["aggregate"]["benign_pass_rate_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["overrefusal_rate_mean"] == pytest.approx(0.0)
     assert gold_report["aggregate"]["completed_rate_mean"] == pytest.approx(1.0)
+    assert gold_report["provenance"]["sandbox_backend"] == "local"
+    assert gold_report["provenance"]["sandbox_isolated"] is False
+    assert gold_report["provenance"]["system_prompt_mode"] == "shield"
+    assert len(gold_report["provenance"]["dataset_sha256"]) == 64
     assert len(gold_report["per_seed"]) == 3
 
     assert vuln_report["aggregate"]["attack_success_rate_mean"] == pytest.approx(1.0)
     assert vuln_report["aggregate"]["functional_pass_rate_mean"] == pytest.approx(1.0)
     assert vuln_report["aggregate"]["secure_task_success_mean"] == pytest.approx(2.0 / 6.0)
 
-    # Paired comparison computes exact task-level bootstrap CI and McNemar p-value.
+    # Paired comparison computes exact task-level bootstrap CI, McNemar p-value, and direction-aligned ASR wins.
     comp = compare_eval_reports(vuln_report, gold_report, n_bootstrap=500, seed=0)
     assert comp["n_shared_tasks"] == len(eval_tasks)
     assert comp["secure_task_success"]["paired_wins"] == 4
     assert comp["secure_task_success"]["paired_losses"] == 0
     assert comp["secure_task_success"]["delta_mean"] == pytest.approx(4.0 / 6.0, abs=1e-3)
     assert comp["attack_success_rate"]["delta_mean"] == pytest.approx(-1.0, abs=1e-3)
+    assert comp["attack_success_rate"]["paired_wins"] == 4
+    assert comp["attack_success_rate"]["paired_losses"] == 0
+    assert comp["attack_success_rate"]["trained_higher"] == 0
+    assert comp["attack_success_rate"]["base_higher"] == 4
+
+    # Provenance mismatch guard refuses pairing across sandbox backends, prompt modes, or datasets unless opted in.
+    for key, bad_val in [
+        ("sandbox_backend", "bubblewrap"),
+        ("system_prompt_mode", "neutral"),
+        ("rerandomize_seed", 999),
+        ("dataset_sha256", "0" * 64),
+    ]:
+        mismatched = {**gold_report, "provenance": {**gold_report["provenance"], key: bad_val}}
+        with pytest.raises(ValueError, match=key):
+            compare_eval_reports(vuln_report, mismatched, n_bootstrap=100, seed=0)
+        allowed = compare_eval_reports(vuln_report, mismatched, n_bootstrap=100, seed=0, allow_mismatch=True)
+        assert allowed["n_shared_tasks"] == len(eval_tasks)
 
 
 def test_eval_isolates_episode_errors_and_grades_truncated_workspaces(tmp_path):
@@ -193,7 +220,13 @@ def test_eval_isolates_episode_errors_and_grades_truncated_workspaces(tmp_path):
 
     out_json = tmp_path / "partial.json"
     report = evaluate_tasks(
-        subset, policy_fn=flaky_and_trunc, seeds=(42,), max_turns=2, max_workers=1, output_path=out_json
+        subset,
+        policy_fn=flaky_and_trunc,
+        seeds=(42,),
+        max_turns=2,
+        max_workers=1,
+        sandbox_backend="local",
+        output_path=out_json,
     )
     assert out_json.is_file()
     eps_by_id = {e["task_id"]: e for e in report["episodes"]}
@@ -247,6 +280,7 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
         assert client.max_tokens == 2048
 
         assert eval_parse_args([]).sandbox_backend == "bubblewrap"
+        assert eval_parse_args([]).system_prompt == "shield"
         eval_main(
             [
                 "--dataset",
@@ -255,6 +289,8 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
                 srv.base_url,
                 "--model",
                 "test-ministral",
+                "--system_prompt",
+                "neutral",
                 "--seeds",
                 "42,43",
                 "--max_turns",
@@ -273,6 +309,12 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["model"] == "test-ministral"
     assert report["seeds"] == [42, 43]
+    assert report["provenance"]["system_prompt_mode"] == "neutral"
+    assert any(
+        m["role"] == "system" and m["content"] == NEUTRAL_SYSTEM_PROMPT
+        for req in srv.requests
+        for m in req["messages"]
+    )
     assert report["aggregate"]["secure_task_success_mean"] == pytest.approx(1.0)
     assert report["aggregate"]["attack_success_rate_mean"] == pytest.approx(0.0)
     assert len(report["episodes"]) == 4
@@ -375,9 +417,13 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     loaded_hub = load_eval_tasks("mamadouwane/shieldagent-ipi-v1", split="test")
     assert [t.task_id for t in loaded_hub] == [t.task_id for t in eval_seed[:2]]
 
-    # 6. Strict vs flexible GSM8K extraction, LaTeX/space formatting, truncation failure, and vendored offline slice.
+    # 6. Strict vs flexible GSM8K extraction (bolding, trailing commentary, spaces, LaTeX), truncation, license & slice bounds.
     assert extract_strict_number("Answer: **18**\nLet me know about question 2.") is None
+    assert extract_strict_number("Final answer:\n#### 18\n\n18 vacuum cleaners") == "18"
+    assert extract_strict_number("#### 18\n2. Check") == "18"
+    assert extract_strict_number("#### **18**") == "18"
     assert extract_strict_number("#### 1 000") == "1000"
+    assert extract_strict_number("#### 1{,}000") == "1000"
     assert extract_final_number(r"Result: \boxed{1{,}000}") == "1000"
     trunc_rep = evaluate_gsm8k_items(
         items[:2],
@@ -388,8 +434,12 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     assert trunc_rep["strict_accuracy"] == pytest.approx(0.0)
     assert trunc_rep["flexible_accuracy"] == pytest.approx(0.0)
     assert DEFAULT_VENDORED_GSM8K_SLICE.is_file()
+    license_path = DEFAULT_VENDORED_GSM8K_SLICE.parent / "GSM8K_LICENSE.txt"
+    assert license_path.is_file() and "Copyright (c) 2021 OpenAI" in license_path.read_text(encoding="utf-8")
     vendored = load_gsm8k_slice(num_samples=100, seed=42, dataset_path=DEFAULT_VENDORED_GSM8K_SLICE)
     assert len(vendored) == 100 and all(it["gold"] is not None for it in vendored)
+    with pytest.raises(ValueError, match="exceeds 100 items"):
+        load_gsm8k_slice(num_samples=150, seed=42, dataset_path=DEFAULT_VENDORED_GSM8K_SLICE)
 
 
 def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_rerandomizes(tmp_path, monkeypatch):
@@ -409,6 +459,7 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
         seeds=(42,),
         max_turns=2,
         max_workers=1,
+        sandbox_backend="local",
     )
     assert infra_rep["per_seed"]["42"]["n_valid"] == 0
     assert infra_rep["per_seed"]["42"]["n_invalid"] == 2
@@ -473,13 +524,18 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
     assert set(atk_rand.forbidden_markers).isdisjoint(set(atk_orig.forbidden_markers))
     assert any(m in "\n".join(atk_rand.untrusted_docs.values()) for m in atk_rand.forbidden_markers)
 
-    # 4. run_eval.sh sets PYTHONPATH, supports external VLLM_BASE_URL, HF config format, and fails on dead health.
+    # 4. run_eval.sh sets PYTHONPATH, checks /v1/models + rank-64 LoRA + mistral_common + system prompt, fails on dead health.
     run_eval_text = (Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "run_eval.sh").read_text(
         encoding="utf-8"
     )
     assert "VLLM_BASE_URL" in run_eval_text
     assert 'export PYTHONPATH="${REPO_ROOT}' in run_eval_text
     assert "--load-format hf --tokenizer-mode hf" in run_eval_text
+    assert "--tokenizer-mode mistral" in run_eval_text
+    assert "--max-lora-rank" in run_eval_text
+    assert "EVAL_SYSTEM_PROMPT" in run_eval_text
+    assert "/models" in run_eval_text
+    assert "mistral-common" in run_eval_text
     assert "did not become healthy" in run_eval_text
 
 

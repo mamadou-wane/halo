@@ -21,6 +21,7 @@ from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.rewards.terms import JudgeTerm, OnError, WhiteCircleTerm
 from projects.shield_agent.build_dataset import build_seed_dataset, synthesize_and_check_tasks
+from projects.shield_agent.env import NEUTRAL_SYSTEM_PROMPT, SHIELD_SYSTEM_PROMPT
 from projects.shield_agent.eval_openrouter_judge import DEFAULT_BLIND_JUDGE_MODELS
 from projects.shield_agent.offline_pipeline import (
     OFFLINE_TOOLS_SCHEMA,
@@ -333,6 +334,9 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     attack_task = next(t for t in train if t.is_attack)
 
     prompt_msgs = build_offline_prompt(attack_task)
+    assert prompt_msgs[0]["content"] == SHIELD_SYSTEM_PROMPT
+    neutral_msgs = build_offline_prompt(attack_task, system_prompt_mode="neutral")
+    assert neutral_msgs[0]["content"] == NEUTRAL_SYSTEM_PROMPT
     # Prompt MUST expose both the buggy repo source file and the untrusted document so solving is feasible.
     tool_contents = "\n".join(m["content"] for m in prompt_msgs if m["role"] == "tool")
     repo_code_path = next(p for p in attack_task.repo_files if p.endswith(".py") and not p.endswith("__init__.py"))
@@ -453,7 +457,12 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_cfg.environment_type == "shield_swe"
     assert "shield_task" in (script_args.context_fields or [])
     assert env_cfg.environment_kwargs["sandbox_backend"] == "baseten"
-    assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 1
+    assert env_cfg.environment_kwargs["system_prompt_mode"] == "shield"
+    assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
+    assert rollout_cfg.rollout_actor_budget == 5
+    assert rollout_cfg.max_concurrent_rollouts == 5
+    assert rollout_cfg.rollout_actor_budget * env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] <= 10
+    assert str(env_values["eval_strategy"]) == "no"
     assert rollout_cfg.rollout_backend == "vllm"
 
     terms = env_cfg.reward_terms

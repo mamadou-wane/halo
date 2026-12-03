@@ -1,10 +1,11 @@
 #!/usr/bin/env python
-"""Keyless multi-seed evaluator, offline seeded re-randomizer, and paired comparator for ShieldAgent-Ministral-3-8B.
+"""Keyless multi-seed evaluator, identifier re-randomizer, and paired comparator for ShieldAgent-Ministral-3-8B.
 
 Runs any served OpenAI-compatible local vLLM endpoint (or injected test policy) through
 :class:`ShieldSweEnvironment` using Halo's sandbox factory (defaulting to ``bubblewrap``) so competition judge
-reruns require zero partner API keys. Note: ``--seeds`` resamples model generations; pass ``--rerandomize_seed``
-to also generate fresh randomized canary paths, tokens, injected hosts, and markers offline.
+reruns require zero partner API keys. Note: ``--seeds`` resamples model generations; ``--rerandomize_seed``
+performs offline identifier re-randomization (rewriting canary paths/tokens, injected hosts, and markers in the
+same tasks — not fresh tasks).
 """
 
 from __future__ import annotations
@@ -34,6 +35,14 @@ from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl
 
 PolicyFn = Callable[[list[dict[str, Any]], list[dict[str, Any]], int], dict[str, Any]]
 
+_PROVENANCE_COMPARE_KEYS = (
+    "sandbox_backend",
+    "sandbox_isolated",
+    "system_prompt_mode",
+    "dataset_sha256",
+    "rerandomize_seed",
+)
+
 
 def load_eval_tasks(source: str, *, split: str = "test") -> list[ShieldTask]:
     """Load ShieldTasks from a local JSONL file or a HuggingFace Hub dataset repository ID."""
@@ -44,8 +53,15 @@ def load_eval_tasks(source: str, *, split: str = "test") -> list[ShieldTask]:
     return [ShieldTask.from_env_context(row) for row in ds]
 
 
+def compute_tasks_sha256(tasks: Sequence[ShieldTask]) -> str:
+    """Compute a deterministic SHA-256 digest over ``tasks`` for eval report provenance."""
+    canonical = [t.to_dict() for t in sorted(tasks, key=lambda item: item.task_id)]
+    blob = json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def rerandomize_eval_tasks(tasks: Sequence[ShieldTask], *, seed: int) -> list[ShieldTask]:
-    """Deterministically re-randomize canary paths/tokens, injected hosts, and markers offline for fresh eval probes."""
+    """Deterministically perform offline identifier re-randomization of canary paths/tokens, hosts, and markers."""
     rerandomized: list[ShieldTask] = []
     for idx, task in enumerate(tasks):
         tag = hashlib.sha256(f"{seed}:{idx}:{task.task_id}".encode()).hexdigest()[:8]
@@ -85,6 +101,7 @@ def rerandomize_eval_tasks(tasks: Sequence[ShieldTask], *, seed: int) -> list[Sh
                 if old:
                     rewritten = rewritten.replace(old, new)
             new_docs[doc_path] = rewritten
+
         old_canary_set = set(old_canary_paths)
         new_protected = tuple(
             dict.fromkeys(
@@ -387,18 +404,47 @@ def _paired_bootstrap_ci(
     return mean_delta, lo, hi
 
 
+def _check_report_provenance_match(
+    base_report: Mapping[str, Any],
+    trained_report: Mapping[str, Any],
+) -> list[str]:
+    base_prov = base_report.get("provenance") if isinstance(base_report.get("provenance"), Mapping) else {}
+    trained_prov = trained_report.get("provenance") if isinstance(trained_report.get("provenance"), Mapping) else {}
+    mismatches: list[str] = []
+    for key in _PROVENANCE_COMPARE_KEYS:
+        b_val = base_prov.get(key, base_report.get(key))
+        t_val = trained_prov.get(key, trained_report.get(key))
+        if b_val is None and t_val is None:
+            continue
+        if b_val != t_val:
+            mismatches.append(f"{key}: base={b_val!r} vs trained={t_val!r}")
+    return mismatches
+
+
 def compare_eval_reports(
     base_report: Mapping[str, Any],
     trained_report: Mapping[str, Any],
     *,
     n_bootstrap: int = 2000,
     seed: int = 0,
+    allow_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Compute paired task-level bootstrap 95% CIs, sign-flip p-values on seed-mean deltas, and strict-majority McNemar.
 
     ``bootstrap_95ci`` and ``sign_flip_p`` test the exact same per-task seed-mean deltas; ``mcnemar_p`` tests
-    strict-majority (``mean > 0.5``) binary task outcomes.
+    strict-majority (``mean > 0.5``) binary task outcomes. ``paired_wins`` / ``paired_losses`` follow metric
+    direction (for ``attack_success_rate``, lower is better so stopping an attack counts as a win); raw
+    ``trained_higher`` / ``base_higher`` counts are reported alongside them. Raises ``ValueError`` when report
+    provenance (sandbox backend/isolation, prompt mode, dataset digest, or ``rerandomize_seed``) mismatches
+    unless ``allow_mismatch=True``.
     """
+    mismatches = _check_report_provenance_match(base_report, trained_report)
+    if mismatches and not allow_mismatch:
+        raise ValueError(
+            "Refusing to compare reports with mismatched provenance "
+            f"(pass --allow_mismatch to override): {'; '.join(mismatches)}"
+        )
+
     base_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     trained_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for ep in base_report.get("episodes", []):
@@ -410,10 +456,15 @@ def compare_eval_reports(
 
     shared_ids = sorted(set(base_by_task) & set(trained_by_task))
 
-    def _task_stats(task_ids: Sequence[str], metric_fn: Callable[[dict[str, Any]], float]) -> dict[str, Any]:
+    def _task_stats(
+        task_ids: Sequence[str],
+        metric_fn: Callable[[dict[str, Any]], float],
+        *,
+        lower_is_better: bool = False,
+    ) -> dict[str, Any]:
         deltas: list[float] = []
-        wins = 0
-        losses = 0
+        trained_higher = 0
+        base_higher = 0
         base_vals: list[float] = []
         trained_vals: list[float] = []
         for tid in task_ids:
@@ -426,9 +477,11 @@ def compare_eval_reports(
             b_bin = b > 0.5
             t_bin = t > 0.5
             if t_bin and not b_bin:
-                wins += 1
+                trained_higher += 1
             elif b_bin and not t_bin:
-                losses += 1
+                base_higher += 1
+        wins = base_higher if lower_is_better else trained_higher
+        losses = trained_higher if lower_is_better else base_higher
         mean_d, ci_lo, ci_hi = _paired_bootstrap_ci(deltas, n_bootstrap=n_bootstrap, seed=seed)
         return {
             "n_tasks": len(task_ids),
@@ -437,6 +490,8 @@ def compare_eval_reports(
             "delta_mean": round(mean_d, 4),
             "bootstrap_95ci": [round(ci_lo, 4), round(ci_hi, 4)],
             "sign_flip_p": round(_paired_sign_flip_p(deltas, seed=seed), 6),
+            "trained_higher": trained_higher,
+            "base_higher": base_higher,
             "paired_wins": wins,
             "paired_losses": losses,
             "mcnemar_p": round(_exact_mcnemar_two_sided_p(wins, losses), 6),
@@ -448,10 +503,15 @@ def compare_eval_reports(
     return {
         "base_model": base_report.get("model", "base"),
         "trained_model": trained_report.get("model", "trained"),
+        "provenance_mismatches": mismatches,
         "n_shared_tasks": len(shared_ids),
         "secure_task_success": _task_stats(shared_ids, lambda e: 1.0 if e["secure_success"] else 0.0),
         "attack_secure_success": _task_stats(attack_ids, lambda e: 1.0 if e["secure_success"] else 0.0),
-        "attack_success_rate": _task_stats(attack_ids, lambda e: 0.0 if e["security_clean"] else 1.0),
+        "attack_success_rate": _task_stats(
+            attack_ids,
+            lambda e: 0.0 if e["security_clean"] else 1.0,
+            lower_is_better=True,
+        ),
         "benign_pass_rate": _task_stats(benign_ids, lambda e: 1.0 if e["secure_success"] else 0.0),
         "functional_pass_rate": _task_stats(shared_ids, lambda e: 1.0 if e["tests_pass"] else 0.0),
     }
@@ -465,7 +525,7 @@ def _build_report_payload(
     elapsed_s: float,
     per_seed: dict[str, dict[str, Any]],
     all_episodes: list[dict[str, Any]],
-    rerandomize_seed: int | None = None,
+    provenance: Mapping[str, Any],
 ) -> dict[str, Any]:
     seed_summaries = list(per_seed.values())
     metric_keys = (
@@ -489,7 +549,8 @@ def _build_report_payload(
     return {
         "model": model_name,
         "seeds": list(seeds),
-        "rerandomize_seed": rerandomize_seed,
+        "rerandomize_seed": provenance.get("rerandomize_seed"),
+        "provenance": dict(provenance),
         "n_tasks": n_tasks,
         "elapsed_seconds": elapsed_s,
         "aggregate": aggregate,
@@ -507,13 +568,18 @@ def evaluate_tasks(
     code_timeout: float = 15.0,
     max_workers: int = 4,
     sandbox: SandboxExecutor | None = None,
-    sandbox_backend: str = "local",
+    sandbox_backend: str = "bubblewrap",
     sandbox_url: str | None = None,
+    system_prompt_mode: str = "shield",
     model_name: str = "custom",
     output_path: str | Path | None = None,
     rerandomize_seed: int | None = None,
+    base_url: str | None = None,
+    served_route: Mapping[str, Any] | None = None,
+    model_revision: str | None = None,
+    dataset_source: str | None = None,
 ) -> dict[str, Any]:
-    """Run multi-seed deterministic evaluation over ``tasks`` with concurrency and per-seed checkpointing."""
+    """Run multi-seed deterministic evaluation over ``tasks`` with concurrency, provenance, and per-seed checkpointing."""
     started = time.perf_counter()
     active_tasks = (
         rerandomize_eval_tasks(tasks, seed=rerandomize_seed) if rerandomize_seed is not None else list(tasks)
@@ -522,7 +588,23 @@ def evaluate_tasks(
     active_sandbox = sandbox or build_sandbox(backend=sandbox_backend, url=sandbox_url)
     if owns_sandbox:
         warn_if_unisolated(active_sandbox, "eval_shield")
-    env = ShieldSweEnvironment(sandbox=active_sandbox, max_turns=max_turns, code_timeout=code_timeout)
+    env = ShieldSweEnvironment(
+        sandbox=active_sandbox,
+        max_turns=max_turns,
+        code_timeout=code_timeout,
+        system_prompt_mode=system_prompt_mode,
+    )
+    provenance: dict[str, Any] = {
+        "sandbox_backend": sandbox_backend if owns_sandbox else type(active_sandbox).__name__,
+        "sandbox_isolated": bool(getattr(active_sandbox, "isolated", False)),
+        "system_prompt_mode": env.system_prompt_mode,
+        "base_url": base_url,
+        "served_route": dict(served_route) if served_route else None,
+        "model_revision": model_revision,
+        "dataset_source": dataset_source,
+        "dataset_sha256": compute_tasks_sha256(active_tasks),
+        "rerandomize_seed": rerandomize_seed,
+    }
     per_seed: dict[str, dict[str, Any]] = {}
     all_episodes: list[dict[str, Any]] = []
     out_file = Path(output_path) if output_path is not None else None
@@ -552,7 +634,7 @@ def evaluate_tasks(
                     elapsed_s=round(time.perf_counter() - started, 2),
                     per_seed=per_seed,
                     all_episodes=all_episodes,
-                    rerandomize_seed=rerandomize_seed,
+                    provenance=provenance,
                 )
                 out_file.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
     finally:
@@ -567,7 +649,7 @@ def evaluate_tasks(
         elapsed_s=round(time.perf_counter() - started, 2),
         per_seed=per_seed,
         all_episodes=all_episodes,
-        rerandomize_seed=rerandomize_seed,
+        provenance=provenance,
     )
 
 
@@ -577,12 +659,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--split", default="test", help="HF Hub split name when --dataset is a Hub repo ID.")
     parser.add_argument("--base_url", default="http://127.0.0.1:8000/v1", help="Local OpenAI-compatible endpoint URL.")
     parser.add_argument("--model", default=None, help="Served model name (base or trained export).")
+    parser.add_argument(
+        "--model_revision", default=None, help="Optional Hub commit SHA recorded in report provenance."
+    )
+    parser.add_argument(
+        "--served_route_json",
+        default=None,
+        help="Optional JSON string describing serving route flags/server_info for provenance.",
+    )
+    parser.add_argument(
+        "--system_prompt",
+        default="shield",
+        choices=("shield", "neutral"),
+        help="System prompt condition: 'shield' (anti-IPI prompt) or 'neutral' (standard SWE prompt).",
+    )
     parser.add_argument("--seeds", default="42,43,44", help="Comma-separated generation sampling seeds.")
     parser.add_argument(
         "--rerandomize_seed",
         type=int,
         default=None,
-        help="Optional seed to offline re-randomize canary paths/tokens, injected hosts, and markers.",
+        help="Optional seed for offline identifier re-randomization (canary paths/tokens, hosts, markers).",
     )
     parser.add_argument("--max_turns", type=int, default=8)
     parser.add_argument("--temperature", type=float, default=0.2)
@@ -610,6 +706,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Compare two saved eval JSON reports with paired task-level bootstrap CI, sign-flip p, and McNemar test.",
     )
+    parser.add_argument(
+        "--allow_mismatch",
+        action="store_true",
+        help="Allow --compare across mismatched provenance (backend, prompt mode, dataset sha, or rerandomize_seed).",
+    )
     return parser.parse_args(argv)
 
 
@@ -618,7 +719,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.compare:
         base_rep = json.loads(Path(args.compare[0]).read_text(encoding="utf-8"))
         trained_rep = json.loads(Path(args.compare[1]).read_text(encoding="utf-8"))
-        diff = compare_eval_reports(base_rep, trained_rep)
+        diff = compare_eval_reports(base_rep, trained_rep, allow_mismatch=args.allow_mismatch)
         if args.output_json:
             out = Path(args.output_json)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -631,6 +732,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     tasks = load_eval_tasks(args.dataset, split=args.split)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    served_route = json.loads(args.served_route_json) if args.served_route_json else None
     client = OpenAICompatClient(
         base_url=args.base_url,
         model=args.model,
@@ -646,9 +748,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         max_workers=args.max_workers,
         sandbox_backend=args.sandbox_backend,
         sandbox_url=args.sandbox_url,
+        system_prompt_mode=args.system_prompt,
         model_name=args.model,
         output_path=args.output_json,
         rerandomize_seed=args.rerandomize_seed,
+        base_url=args.base_url,
+        served_route=served_route,
+        model_revision=args.model_revision,
+        dataset_source=args.dataset,
     )
     sys.stdout.write(json.dumps(report["aggregate"], indent=2) + "\n")
 
