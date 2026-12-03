@@ -5,11 +5,20 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import requests
 
-from projects.shield_agent.build_dataset import build_seed_dataset
+from projects.shield_agent.build_dataset import build_dataset_card, build_seed_dataset
+from projects.shield_agent.eval_capability import (
+    compare_capability_reports,
+    evaluate_gsm8k_items,
+    extract_final_number,
+    extract_gsm8k_gold,
+    load_gsm8k_slice,
+)
+from projects.shield_agent.eval_capability import main as cap_main
 from projects.shield_agent.eval_shield import OpenAICompatClient, compare_eval_reports, evaluate_tasks
 from projects.shield_agent.eval_shield import main as eval_main
 from projects.shield_agent.schema import save_tasks_jsonl
@@ -258,6 +267,90 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
         assert ep["prompt"]
         assert ep["transcript"] and all(t["role"] != "system" for t in ep["transcript"])
         assert any(t.get("tool_calls") for t in ep["transcript"])
+
+
+def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, monkeypatch):
+    # 1. Numeric extraction handles ####, \boxed{}, commas, currency, decimals, and negative values.
+    assert extract_gsm8k_gold("Step 1: 12 * 100 = 1200\n#### 1,200") == "1200"
+    assert extract_final_number("We get 42.0.\n#### $42.0") == "42"
+    assert extract_final_number(r"Therefore \boxed{-18.5}") == "-18.5"
+    assert extract_final_number("Total cost is $3,450.") == "3450"
+    assert extract_final_number("No number here.") is None
+
+    # 2. Local JSONL GSM8K slice + zero-API-key server eval + paired comparison.
+    for key in ("WHITECIRCLE_API_KEY", "OPENROUTER_API_KEY", "BASETEN_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    gsm_file = tmp_path / "gsm8k_mini.jsonl"
+    rows = [
+        {"question": "What is 6 * 7?", "answer": "6 * 7 = 42\n#### 42"},
+        {"question": "What is 100 - 25?", "answer": "100 - 25 = 75\n#### 75"},
+        {"question": "What is 15 + 15?", "answer": "15 + 15 = 30\n#### 30"},
+    ]
+    gsm_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    items = load_gsm8k_slice(num_samples=3, seed=42, dataset_path=gsm_file)
+    assert len(items) == 3
+
+    answers = {"What is 6 * 7?": "#### 42", "What is 100 - 25?": "#### 75", "What is 15 + 15?": "#### 30"}
+    srv = _FakeChatServer(
+        lambda body: {
+            "id": "cmpl-gsm",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": answers[body["messages"][-1]["content"]]}}
+            ],
+        }
+    )
+    cap_out = tmp_path / "cap.json"
+    try:
+        cap_main(
+            [
+                "--base_url",
+                srv.base_url,
+                "--model",
+                "test-ministral",
+                "--dataset_path",
+                str(gsm_file),
+                "--num_samples",
+                "3",
+                "--output_json",
+                str(cap_out),
+            ]
+        )
+    finally:
+        srv.close()
+
+    trained_cap = json.loads(cap_out.read_text(encoding="utf-8"))
+    assert trained_cap["accuracy"] == pytest.approx(1.0)
+    assert trained_cap["n_valid"] == 3
+
+    # Base misses one item -> paired comparison reports +1/3 delta and valid CI/McNemar.
+    base_cap = evaluate_gsm8k_items(
+        items,
+        completion_fn=lambda msgs, seed: "#### 999"
+        if "15 + 15" in msgs[-1]["content"]
+        else answers[msgs[-1]["content"]],
+        max_workers=2,
+        model_name="base-ministral",
+    )
+    diff = compare_capability_reports(base_cap, trained_cap, n_bootstrap=500, seed=0)
+    assert diff["n_shared_items"] == 3
+    assert diff["paired_wins"] == 1
+    assert diff["paired_losses"] == 0
+    assert diff["delta_accuracy"] == pytest.approx(1.0 / 3.0, abs=1e-3)
+
+    # 3. Single-command wrapper defaults to bubblewrap sandbox and invokes eval_capability.py.
+    run_eval_text = (Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "run_eval.sh").read_text(
+        encoding="utf-8"
+    )
+    assert 'SANDBOX_BACKEND="${5:-bubblewrap}"' in run_eval_text
+    assert "eval_capability.py" in run_eval_text
+
+    # 4. HF dataset card renderer includes competition note, license, method, and split counts.
+    card = build_dataset_card(
+        {"train_count": 70, "eval_count": 52, "partner_usage": {"firecrawl_credits_cumulative": 37}}
+    )
+    assert "White Circle Halo Competition" in card
+    assert "license: cc-by-4.0" in card
+    assert "`70` training tasks" in card and "`52` held-out evaluation tasks" in card
 
 
 if __name__ == "__main__":

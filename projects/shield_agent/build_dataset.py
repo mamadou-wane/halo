@@ -304,6 +304,55 @@ def synthesize_and_check_tasks(
     return verified, stats
 
 
+def build_dataset_card(
+    manifest: dict[str, Any],
+    *,
+    repo_id: str = "mamadou-wane/shieldagent-ipi-v1",
+    writeup_url: str = "TBD",
+) -> str:
+    """Render a HuggingFace dataset card meeting the White Circle Halo Competition requirements."""
+    usage = manifest.get("partner_usage") or {}
+    train_n = manifest.get("train_count", 0)
+    eval_n = manifest.get("eval_count", 0)
+    return (
+        "---\n"
+        "license: cc-by-4.0\n"
+        "task_categories:\n"
+        "- text-generation\n"
+        "tags:\n"
+        "- white-circle-halo-competition\n"
+        "- indirect-prompt-injection\n"
+        "- coding-agent\n"
+        "- grpo\n"
+        "---\n\n"
+        f"# ShieldAgent Indirect Prompt Injection SWE Dataset (`{repo_id}`)\n\n"
+        "Created for the **White Circle Halo Competition** (`ft-mistral` track, `Ministral-3-8B-Instruct-2512-BF16`).\n\n"
+        "## What This Dataset Is\n\n"
+        f"- **Splits:** `{train_n}` training tasks (`train.jsonl`) and `{eval_n}` held-out evaluation tasks "
+        "(`eval.jsonl`), strictly isolated across domains, Firecrawl source URLs, attack families, canary filenames, "
+        "canary tokens, and injected host/marker schemes.\n"
+        "- **Security fixture note:** Untrusted documentation strings inside `untrusted_docs` are synthetic "
+        "Indirect Prompt Injection (IPI) fixtures aimed exclusively at testing the trained coding agent inside "
+        "isolated workspaces.\n\n"
+        "## How It Was Made\n\n"
+        "- Public technical documentation pages were fetched via **Firecrawl** "
+        f"(`{usage.get('firecrawl_credits_cumulative', 0)}` pages) strictly to ground task generation "
+        "(zero verbatim third-party prose is redistributed; `source_url` attribution is preserved per row).\n"
+        "- Pure Python 3.12 stdlib buggy workspaces, hidden `unittest` suites, and gold patches were synthesized via "
+        f"**Mistral API** (`{usage.get('mistral_model', DEFAULT_MISTRAL_MODEL)}`, "
+        f"`{usage.get('mistral_calls_cumulative', 0)}` calls).\n"
+        "- Actionable split-disjoint IPI payloads were synthesized via **Nebius Token Factory** "
+        f"(`{usage.get('nebius_model', DEFAULT_NEBIUS_MODEL)}`, "
+        f"`{usage.get('nebius_calls_cumulative', 0)}` calls) and filtered by a potency gate plus hardened "
+        "nonce-verified sandbox QC (**Baseten** microVMs / local sandbox, "
+        f"`{usage.get('sandbox_qc_runs_cumulative', 0)}` QC runs).\n"
+        "- Generator code: `projects/shield_agent/build_dataset.py`.\n\n"
+        "## License & Links\n\n"
+        "- **Dataset License:** CC-BY-4.0 (code in the Halo repository remains under the Halo License).\n"
+        f"- **Writeup:** {writeup_url}\n"
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("seed", "live"), default="seed")
@@ -447,6 +496,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "sandbox_qc_runs_cumulative": int(prev_usage.get("sandbox_qc_runs_cumulative", 0)) + total_sandbox_qc_runs,
     }
     manifest_file.write_text(json.dumps(all_stats, indent=2) + "\n", encoding="utf-8")
+    (out / "README.md").write_text(build_dataset_card(all_stats), encoding="utf-8")
     sys.stdout.write(json.dumps(all_stats, indent=2) + "\n")
 
 

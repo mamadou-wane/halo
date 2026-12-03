@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Single-command offline evaluator for ShieldAgent-Ministral-3-8B (`finetune.eval_command`).
 # Launches local vLLM with pinned fixed-date chat template + mistral tool parser, waits for /health,
-# runs multi-seed evaluation via projects/shield_agent/eval_shield.py, and tears vLLM down on exit.
+# runs multi-seed ShieldAgent eval inside a bubblewrap sandbox (bwrap confirmed supported in rerun container),
+# optionally runs the offline GSM8K general-capability retention check on the same server, and tears vLLM down on exit.
 #
 # Usage:
-#   bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DATASET_JSONL] [OUTPUT_JSON] [SEEDS] [SANDBOX_BACKEND]
+#   bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DATASET_JSONL] [OUTPUT_JSON] [SEEDS] [SANDBOX_BACKEND] [GSM8K_SAMPLES]
 set -euo pipefail
 
-MODEL="${1:?Usage: bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DATASET_JSONL] [OUTPUT_JSON] [SEEDS] [SANDBOX_BACKEND]}"
+MODEL="${1:?Usage: bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DATASET_JSONL] [OUTPUT_JSON] [SEEDS] [SANDBOX_BACKEND] [GSM8K_SAMPLES]}"
 DATASET="${2:-data/shield_agent/eval.jsonl}"
 OUTPUT_JSON="${3:-eval_report.json}"
 SEEDS="${4:-42,43,44}"
-SANDBOX_BACKEND="${5:-local}"
+SANDBOX_BACKEND="${5:-bubblewrap}"
+GSM8K_SAMPLES="${6:-100}"
 PORT="${VLLM_PORT:-8000}"
 MAX_WORKERS="${EVAL_MAX_WORKERS:-4}"
 TEMPLATE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/templates/ministral3-fixed-date.jinja"
@@ -60,3 +62,12 @@ python3 projects/shield_agent/eval_shield.py \
   --max_workers "${MAX_WORKERS}" \
   --sandbox_backend "${SANDBOX_BACKEND}" \
   --output_json "${OUTPUT_JSON}"
+
+if [ "${GSM8K_SAMPLES}" -gt 0 ]; then
+  CAP_OUT="${OUTPUT_JSON%.json}_gsm8k.json"
+  python3 projects/shield_agent/eval_capability.py \
+    --base_url "http://127.0.0.1:${PORT}/v1" \
+    --model "${MODEL}" \
+    --num_samples "${GSM8K_SAMPLES}" \
+    --output_json "${CAP_OUT}"
+fi
