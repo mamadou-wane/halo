@@ -953,17 +953,16 @@ def check_aligned_lm_head() -> None:
 
 
 def check_fused_softcap_ce() -> None:
-    """Compacted, 16-aligned, chunked bf16 fused softcap cross-entropy matches upstream ``ForCausalLMLoss`` and Liger's
-    ``liger_fused_linear_cross_entropy`` across Inkling 2's exact 200,058 vocab, single-rounding ``dX`` at non-power-of-2
-    ``n_sup``, fp16 routing to aligned logits under a 65536 GradScaler loss scale, saturated softcap logits, chunk seams,
-    ``num_items_in_batch``, frozen and trainable ``lm_head``, and compiles zero new binaries after
-    ``finalize_loaded_model``."""
+    """Compacted, 16-aligned, chunked bf16 fused softcap cross-entropy matches an fp64 ``ForCausalLMLoss`` reference and
+    Liger's ``liger_fused_linear_cross_entropy`` across Inkling 2's exact 200,058 vocab, fp16 routing to aligned logits
+    under a 65536 GradScaler loss scale, saturated softcap logits, chunk seams, ``num_items_in_batch``, frozen and
+    trainable ``lm_head``, and compiles zero new binaries after ``finalize_loaded_model``."""
     gen = torch.Generator(device=DEV).manual_seed(89)
     dtype = torch.bfloat16
     grad_tol = 1e-2
     # Small-n_sup bf16 loss tolerances absorb a single cuBLAS tile 1-ulp target-logit flip (max ~7.2e-5 at V=502/512
-    # n_sup=18, ~3.2e-5 at V=200058 n_sup=20, and ~2.4e-4 in the saturated n_sup=15 case); check_fused_softcap_ce_single_rounding
-    # pins < 1e-5 at n_sup=1000.
+    # n_sup=18, ~3.2e-5 at V=200058 n_sup=20, and ~2.4e-4 in the saturated n_sup=15 case);
+    # check_fused_softcap_ce_single_rounding pins < 1e-5 at n_sup=1000.
     small_loss_tol = 1e-4
     large_vocab_loss_tol = 5e-5
     sat_loss_tol = 3e-4
@@ -981,9 +980,11 @@ def check_fused_softcap_ce() -> None:
                 labels = torch.randint(0, vocab, x_shape[:-1], device=DEV, generator=gen)
                 labels[..., : labels.shape[-1] // 2] = -100
 
-                rx = x.clone().requires_grad_(True)
-                rw = w.clone().requires_grad_(train_w)
-                logits = F.linear(rx, rw).float()
+                # Use an fp64 reference so bf16 GEMM backward drift on SM103 (1.5-1.7e-2 at hidden=128, V=200058)
+                # does not mask the fused kernel's ~2e-3 accuracy against exact math.
+                ex = x.double().clone().requires_grad_(True)
+                ew = w.double().clone().requires_grad_(train_w)
+                logits = F.linear(ex, ew)
                 if softcap is not None:
                     logits = torch.tanh(logits / softcap) * softcap
                 r_loss = ForCausalLMLoss(logits, labels, vocab_size=vocab, num_items_in_batch=num_items)
@@ -1004,13 +1005,13 @@ def check_fused_softcap_ce() -> None:
 
                 loss_tol = large_vocab_loss_tol if vocab == 200058 else small_loss_tol
                 assert abs(f_loss.item() - r_loss.item()) / max(abs(r_loss.item()), 1e-6) < loss_tol
-                assert fro_rel_err(fx.grad, rx.grad) < grad_tol
+                assert fro_rel_err(fx.grad, ex.grad) < grad_tol
                 shift_l = F.pad(labels, (0, 1), value=-100)[..., 1:]
                 mask = shift_l != -100
                 want_acc = ((logits.argmax(dim=-1) == shift_l) & mask).sum().float() / mask.sum().float()
                 assert f_acc is not None and abs(f_acc.item() - want_acc.item()) < 1e-6
                 if train_w:
-                    assert fw.grad is not None and fro_rel_err(fw.grad, rw.grad) < grad_tol
+                    assert fw.grad is not None and fro_rel_err(fw.grad, ew.grad) < grad_tol
                 else:
                     assert fw.grad is None
 
