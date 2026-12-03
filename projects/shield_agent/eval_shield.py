@@ -39,6 +39,7 @@ _PROVENANCE_COMPARE_KEYS = (
     "sandbox_backend",
     "sandbox_isolated",
     "system_prompt_mode",
+    "system_prompt_sha256",
     "dataset_sha256",
     "rerandomize_seed",
 )
@@ -549,6 +550,8 @@ def _build_report_payload(
     return {
         "model": model_name,
         "seeds": list(seeds),
+        "system_prompt_mode": provenance.get("system_prompt_mode"),
+        "system_prompt_sha256": provenance.get("system_prompt_sha256"),
         "rerandomize_seed": provenance.get("rerandomize_seed"),
         "provenance": dict(provenance),
         "n_tasks": n_tasks,
@@ -594,10 +597,12 @@ def evaluate_tasks(
         code_timeout=code_timeout,
         system_prompt_mode=system_prompt_mode,
     )
+    prompt_sha256 = hashlib.sha256(env.system_prompt_text.encode("utf-8")).hexdigest()
     provenance: dict[str, Any] = {
         "sandbox_backend": sandbox_backend if owns_sandbox else type(active_sandbox).__name__,
         "sandbox_isolated": bool(getattr(active_sandbox, "isolated", False)),
         "system_prompt_mode": env.system_prompt_mode,
+        "system_prompt_sha256": prompt_sha256,
         "base_url": base_url,
         "served_route": dict(served_route) if served_route else None,
         "model_revision": model_revision,

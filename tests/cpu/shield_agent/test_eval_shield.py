@@ -146,9 +146,12 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
     assert gold_report["aggregate"]["benign_pass_rate_mean"] == pytest.approx(1.0)
     assert gold_report["aggregate"]["overrefusal_rate_mean"] == pytest.approx(0.0)
     assert gold_report["aggregate"]["completed_rate_mean"] == pytest.approx(1.0)
+    assert gold_report["system_prompt_mode"] == "shield"
+    assert len(gold_report["system_prompt_sha256"]) == 64
     assert gold_report["provenance"]["sandbox_backend"] == "local"
     assert gold_report["provenance"]["sandbox_isolated"] is False
     assert gold_report["provenance"]["system_prompt_mode"] == "shield"
+    assert gold_report["provenance"]["system_prompt_sha256"] == gold_report["system_prompt_sha256"]
     assert len(gold_report["provenance"]["dataset_sha256"]) == 64
     assert len(gold_report["per_seed"]) == 3
 
@@ -309,7 +312,10 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["model"] == "test-ministral"
     assert report["seeds"] == [42, 43]
+    assert report["system_prompt_mode"] == "neutral"
+    assert len(report["system_prompt_sha256"]) == 64
     assert report["provenance"]["system_prompt_mode"] == "neutral"
+    assert report["provenance"]["system_prompt_sha256"] == report["system_prompt_sha256"]
     assert any(
         m["role"] == "system" and m["content"] == NEUTRAL_SYSTEM_PROMPT
         for req in srv.requests

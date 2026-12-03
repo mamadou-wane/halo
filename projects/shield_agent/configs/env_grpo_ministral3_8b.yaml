@@ -1,12 +1,16 @@
 # Gear 1: Live Environmental GRPO for ShieldAgent-Ministral-3-8B (2xH200: 1 GPU vLLM server + 1 GPU trainer).
 # On HF Jobs, run two h200 jobs inside one network group (see human-docs/huggingface-jobs.md),
-# mounting ./projects at /workspace/projects on BOTH Job 1 and Job 2 so --chat-template exists on Job 1:
-#   Job 1 (vLLM on halo:vllm-0.32.0 with ./projects mounted at /workspace/projects):
+# syncing projects/shield_agent via a PRIVATE HF bucket mounted onto BOTH Job 1 and Job 2
+# (avoid local `-v ./projects:...`, which `hf jobs run` syncs to a default-public bucket):
+#   Job 1 (vLLM on halo:vllm-0.32.0-1.3.0 with private bucket symlinked at /workspace/projects/shield_agent):
 #     vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --port 8000 \
 #       --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 \
 #       --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja \
-#       --enable-auto-tool-choice --tool-call-parser mistral --return-tokens-as-token-ids
-#   Job 2 (trainer on halo:hopper-1.3.0 with ./projects mounted at /workspace/projects):
+#       --enable-auto-tool-choice --tool-call-parser mistral \
+#       --weight-transfer-config '{"backend": "nccl"}' \
+#       --logprobs-mode processed_logprobs \
+#       --return-tokens-as-token-ids --enable-prefix-caching
+#   Job 2 (trainer on halo:hopper-1.3.0 with private bucket symlinked at /workspace/projects/shield_agent):
 #     torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py \
 #       projects/shield_agent/configs/env_grpo_ministral3_8b.yaml \
 #       --rollout_server_url=http://${HF_NETWORK_GROUP_PREFIX}vllm:8000 \

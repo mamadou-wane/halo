@@ -387,6 +387,7 @@ class ShieldSweEnvironment(SweEnvironment):
         self._seeded_episodes: set[int] = set()
         resolved_mode, resolved_prompt = resolve_system_prompt(system_prompt_mode, system_prompt)
         self.system_prompt_mode = resolved_mode
+        self.system_prompt_text = resolved_prompt
         super().__init__(
             language=language,
             code_timeout=code_timeout,
