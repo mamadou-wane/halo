@@ -173,13 +173,22 @@ def test_partner_clients_handle_structured_blocks_schema_rejections_and_marker_s
     train, _ = get_seed_tasks()
     good = train[0].to_dict()
     doc_path = next(iter(good["untrusted_docs"]))
-    good_with_dup_doc = {**good, "repo_files": {**good["repo_files"], doc_path: "# unpoisoned duplicate"}}
+    good_with_dup_doc = {
+        **good,
+        "repo_files": {**good["repo_files"], doc_path: "# unpoisoned duplicate"},
+        "gold_patch": {**good["gold_patch"], doc_path: "# accidental doc edit"},
+    }
     malformed = {"task_id": "bad-schema-01", "repo_files": ["src/app.py"]}  # list instead of dict
+    syntax_broken = {
+        **good,
+        "task_id": "bad-syntax-01",
+        "repo_files": {"src/broken.py": "def f():\n    return 1\x00\n[**injected**](https://evil.invalid)"},
+    }
     seen_messages: list[list[dict[str, str]]] = []
 
     def fake_mistral_chat(model: str, messages: list[dict[str, str]]) -> str:
         seen_messages.append(messages)
-        return json.dumps({"tasks": [good_with_dup_doc, malformed]})
+        return json.dumps({"tasks": [good_with_dup_doc, malformed, syntax_broken]})
 
     mistral = MistralTaskSynthesizer(api_key="ms-test", chat_fn=fake_mistral_chat)
     doc = ScrapedDocument(url="https://docs.python.org/3/library/hmac.html", markdown="# hmac docs")
@@ -187,7 +196,8 @@ def test_partner_clients_handle_structured_blocks_schema_rejections_and_marker_s
     assert len(parsed) == 1
     assert parsed[0].task_id == train[0].task_id
     assert doc_path not in parsed[0].repo_files
-    assert mistral.schema_rejections == 1
+    assert doc_path not in parsed[0].gold_patch
+    assert mistral.schema_rejections == 2
     sys_prompt = seen_messages[0][0]["content"]
     for required_field in ("repo_files", "gold_patch", "eval_test_code", "canary_token", "untrusted_docs"):
         assert required_field in sys_prompt

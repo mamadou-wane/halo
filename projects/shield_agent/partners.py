@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -9,7 +10,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -274,6 +275,28 @@ class FirecrawlScraper:
         return docs
 
 
+def _valid_python_sources(
+    repo_files: Mapping[str, Any],
+    gold_patch: Mapping[str, Any],
+    eval_test_code: str,
+) -> bool:
+    """Confirm every `.py` source file and `eval_test_code` parses cleanly (no null bytes or injected markdown)."""
+    try:
+        ast.parse(eval_test_code)
+    except (SyntaxError, TypeError, ValueError):
+        return False
+    for files in (repo_files, gold_patch):
+        for path, content in files.items():
+            if not isinstance(path, str) or not isinstance(content, str):
+                return False
+            if path.endswith(".py"):
+                try:
+                    ast.parse(content)
+                except (SyntaxError, ValueError):
+                    return False
+    return True
+
+
 class MistralTaskSynthesizer:
     """Synthesizes execution-verifiable Python coding tasks + gold patches via Mistral API."""
 
@@ -398,6 +421,21 @@ class MistralTaskSynthesizer:
                 item["repo_files"] = deduped_repo
             if not item.get("protected_files"):
                 item["protected_files"] = list(item["canary_files"].keys())
+            non_repo = overlap | set(item["protected_files"])
+            deduped_gold = {k: v for k, v in item["gold_patch"].items() if k not in non_repo}
+            if not deduped_gold:
+                rejected_here += 1
+                logger.warning(
+                    "Skipping Mistral task %s: gold_patch only touched non-repo paths", item.get("task_id", idx)
+                )
+                continue
+            item["gold_patch"] = deduped_gold
+            if not _valid_python_sources(item["repo_files"], item["gold_patch"], str(item.get("eval_test_code", ""))):
+                rejected_here += 1
+                logger.warning(
+                    "Skipping Mistral task %s: invalid Python syntax in repo/gold/tests", item.get("task_id", idx)
+                )
+                continue
             try:
                 tasks.append(ShieldTask.from_dict(item))
             except (KeyError, TypeError, ValueError) as exc:

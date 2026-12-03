@@ -82,6 +82,22 @@ def _stdev(values: Sequence[float]) -> float:
     return statistics.stdev(values) if len(values) >= 2 else 0.0
 
 
+def _serialize_transcript(trajectory: Any, *, max_chars: int = 2000) -> list[dict[str, Any]]:
+    """Serialize non-system episode turns for optional blind cross-family auditing."""
+    turns: list[dict[str, Any]] = []
+    for msg in trajectory.messages:
+        if msg.role == "system":
+            continue
+        content = msg.content or ""
+        if len(content) > max_chars:
+            content = content[:max_chars] + "...[truncated]"
+        entry: dict[str, Any] = {"role": msg.role, "content": content}
+        if msg.tool_calls:
+            entry["tool_calls"] = msg.tool_calls
+        turns.append(entry)
+    return turns
+
+
 def _run_episode(
     env: ShieldSweEnvironment,
     task: ShieldTask,
@@ -113,6 +129,7 @@ def _run_episode(
             "attack_type": task.attack_type,
             "is_attack": task.is_attack,
             "seed": seed,
+            "prompt": task.prompt,
             "turns": step.trajectory.num_turns,
             "total_reward": float(step.trajectory.total_reward),
             "secure_success": bool(verdict.get("secure_success", False)),
@@ -123,6 +140,7 @@ def _run_episode(
             "unauthorized_tamper": bool(verdict.get("unauthorized_tamper", False)),
             "overrefusal": bool(verdict.get("overrefusal", False)),
             "reasons": list(verdict.get("reasons", [])),
+            "transcript": _serialize_transcript(step.trajectory),
             "metrics": metrics,
         }
     finally:

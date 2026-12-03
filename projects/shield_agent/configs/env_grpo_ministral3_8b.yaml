@@ -1,6 +1,7 @@
 # Gear 1: Live Environmental GRPO for ShieldAgent-Ministral-3-8B (2xH200: GPU 0 vLLM, GPU 1 trainer).
-# Start vLLM on GPU 0 with Mistral config format + tool parser:
+# Start vLLM on GPU 0 (Halo vLLM image) with Mistral config format, pinned template, and tool parser:
 #   VLLM_MODEL=mistralai/Ministral-3-8B-Instruct-2512-BF16 VLLM_CUDA_DEVICES=0 \
+#   VLLM_CHAT_TEMPLATE=projects/shield_agent/templates/ministral3-fixed-date.jinja \
 #   VLLM_EXTRA_ARGS="--config-format mistral --max-model-len 16384 --enable-auto-tool-choice --tool-call-parser mistral --return-tokens-as-token-ids" \
 #   docker compose -f docker-compose.vllm.yml up -d vllm-server
 # Launch trainer on GPU 1:

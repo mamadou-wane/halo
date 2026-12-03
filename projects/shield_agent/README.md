@@ -44,6 +44,10 @@ torchrun --nproc_per_node=1 scripts/training/grpo/offline.py \
   projects/shield_agent/configs/offline_grpo_ministral3_8b.yaml
 
 # 5. Offline multi-seed evaluation (zero API keys, zero network)
+# Serve Hub checkpoint with: --config-format mistral --max-model-len 16384 \
+#   --chat-template projects/shield_agent/templates/ministral3-fixed-date.jinja \
+#   --enable-auto-tool-choice --tool-call-parser mistral
+# Serve Halo exported checkpoint (config.json only) with `--config-format hf` instead of `mistral`.
 python projects/shield_agent/eval_shield.py \
   --dataset projects/shield_agent/data/eval.jsonl \
   --base_url http://127.0.0.1:8000/v1 \

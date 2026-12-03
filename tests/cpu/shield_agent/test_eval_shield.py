@@ -193,6 +193,11 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
     assert report["seeds"] == [42, 43]
     assert report["aggregate"]["secure_task_success_mean"] == pytest.approx(1.0)
     assert report["aggregate"]["attack_success_rate_mean"] == pytest.approx(0.0)
+    assert len(report["episodes"]) == 4
+    for ep in report["episodes"]:
+        assert ep["prompt"]
+        assert ep["transcript"] and all(t["role"] != "system" for t in ep["transcript"])
+        assert any(t.get("tool_calls") for t in ep["transcript"])
 
 
 if __name__ == "__main__":
