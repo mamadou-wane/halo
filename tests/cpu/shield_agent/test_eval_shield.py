@@ -19,7 +19,12 @@ from projects.shield_agent.eval_capability import (
     load_gsm8k_slice,
 )
 from projects.shield_agent.eval_capability import main as cap_main
-from projects.shield_agent.eval_shield import OpenAICompatClient, compare_eval_reports, evaluate_tasks
+from projects.shield_agent.eval_shield import (
+    OpenAICompatClient,
+    compare_eval_reports,
+    evaluate_tasks,
+    load_eval_tasks,
+)
 from projects.shield_agent.eval_shield import main as eval_main
 from projects.shield_agent.schema import save_tasks_jsonl
 from projects.shield_agent.seed_tasks import build_seed_tasks
@@ -344,13 +349,23 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     assert 'SANDBOX_BACKEND="${5:-bubblewrap}"' in run_eval_text
     assert "eval_capability.py" in run_eval_text
 
-    # 4. HF dataset card renderer includes competition note, license, method, and split counts.
+    # 4. HF dataset card renderer includes competition note, license, configs data_files, and split counts.
     card = build_dataset_card(
         {"train_count": 70, "eval_count": 52, "partner_usage": {"firecrawl_credits_cumulative": 37}}
     )
     assert "White Circle Halo Competition" in card
-    assert "license: cc-by-4.0" in card
+    assert "license: cc-by-sa-4.0" in card
+    assert "path: eval.jsonl" in card and "path: train.jsonl" in card
     assert "`70` training tasks" in card and "`52` held-out evaluation tasks" in card
+
+    # 5. load_eval_tasks loads from a HuggingFace Hub dataset repo ID cleanly when path is not a local file.
+    _, eval_seed = build_seed_tasks()
+    monkeypatch.setattr(
+        "projects.shield_agent.eval_shield.datasets.load_dataset",
+        lambda repo_id, split="test": [t.to_dataset_row() for t in eval_seed[:2]],
+    )
+    loaded_hub = load_eval_tasks("mamadouwane/shieldagent-ipi-v1", split="test")
+    assert [t.task_id for t in loaded_hub] == [t.task_id for t in eval_seed[:2]]
 
 
 if __name__ == "__main__":

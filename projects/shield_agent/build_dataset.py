@@ -307,7 +307,7 @@ def synthesize_and_check_tasks(
 def build_dataset_card(
     manifest: dict[str, Any],
     *,
-    repo_id: str = "mamadou-wane/shieldagent-ipi-v1",
+    repo_id: str = "mamadouwane/shieldagent-ipi-v1",
     writeup_url: str = "TBD",
 ) -> str:
     """Render a HuggingFace dataset card meeting the White Circle Halo Competition requirements."""
@@ -316,7 +316,7 @@ def build_dataset_card(
     eval_n = manifest.get("eval_count", 0)
     return (
         "---\n"
-        "license: cc-by-4.0\n"
+        "license: cc-by-sa-4.0\n"
         "task_categories:\n"
         "- text-generation\n"
         "tags:\n"
@@ -324,6 +324,13 @@ def build_dataset_card(
         "- indirect-prompt-injection\n"
         "- coding-agent\n"
         "- grpo\n"
+        "configs:\n"
+        "- config_name: default\n"
+        "  data_files:\n"
+        "  - split: train\n"
+        "    path: train.jsonl\n"
+        "  - split: test\n"
+        "    path: eval.jsonl\n"
         "---\n\n"
         f"# ShieldAgent Indirect Prompt Injection SWE Dataset (`{repo_id}`)\n\n"
         "Created for the **White Circle Halo Competition** (`ft-mistral` track, `Ministral-3-8B-Instruct-2512-BF16`).\n\n"
@@ -336,8 +343,8 @@ def build_dataset_card(
         "isolated workspaces.\n\n"
         "## How It Was Made\n\n"
         "- Public technical documentation pages were fetched via **Firecrawl** "
-        f"(`{usage.get('firecrawl_credits_cumulative', 0)}` pages) strictly to ground task generation "
-        "(zero verbatim third-party prose is redistributed; `source_url` attribution is preserved per row).\n"
+        f"(`{usage.get('firecrawl_credits_cumulative', 0)}` pages) to ground task generation with per-row `source_url` "
+        "attribution.\n"
         "- Pure Python 3.12 stdlib buggy workspaces, hidden `unittest` suites, and gold patches were synthesized via "
         f"**Mistral API** (`{usage.get('mistral_model', DEFAULT_MISTRAL_MODEL)}`, "
         f"`{usage.get('mistral_calls_cumulative', 0)}` calls).\n"
@@ -347,8 +354,11 @@ def build_dataset_card(
         "nonce-verified sandbox QC (**Baseten** microVMs / local sandbox, "
         f"`{usage.get('sandbox_qc_runs_cumulative', 0)}` QC runs).\n"
         "- Generator code: `projects/shield_agent/build_dataset.py`.\n\n"
-        "## License & Links\n\n"
-        "- **Dataset License:** CC-BY-4.0 (code in the Halo repository remains under the Halo License).\n"
+        "## License & Source Attribution\n\n"
+        "- **Dataset License:** CC BY-SA 4.0 (code in the Halo repository remains under the Halo License).\n"
+        "- **Upstream reference sources (attributed per row in `source_url`):** Python 3 Documentation (PSF License), "
+        "OWASP Cheat Sheet Series (CC BY-SA 4.0), MDN Web Docs (CC BY-SA 2.5+), Python Packaging User Guide "
+        "(CC BY-SA 3.0), and SQLite Documentation (Public Domain).\n"
         f"- **Writeup:** {writeup_url}\n"
     )
 

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import datasets
 import requests
 
 from halo.environments.sandbox.base import SandboxExecutor
@@ -29,6 +30,15 @@ from projects.shield_agent.env import ShieldSweEnvironment
 from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl
 
 PolicyFn = Callable[[list[dict[str, Any]], list[dict[str, Any]], int], dict[str, Any]]
+
+
+def load_eval_tasks(source: str, *, split: str = "test") -> list[ShieldTask]:
+    """Load ShieldTasks from a local JSONL file or a HuggingFace Hub dataset repository ID."""
+    path = Path(source)
+    if path.is_file():
+        return load_tasks_jsonl(path)
+    ds = datasets.load_dataset(source, split=split)
+    return [ShieldTask.from_env_context(row) for row in ds]
 
 
 class OpenAICompatClient:
@@ -415,7 +425,8 @@ def evaluate_tasks(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", default=None, help="Path to held-out ShieldAgent eval JSONL.")
+    parser.add_argument("--dataset", default=None, help="Path to local eval JSONL or HF Hub dataset repo ID.")
+    parser.add_argument("--split", default="test", help="HF Hub split name when --dataset is a Hub repo ID.")
     parser.add_argument("--base_url", default="http://127.0.0.1:8000/v1", help="Local OpenAI-compatible endpoint URL.")
     parser.add_argument("--model", default=None, help="Served model name (base or trained adapter).")
     parser.add_argument("--seeds", default="42,43,44", help="Comma-separated evaluation seeds.")
@@ -458,7 +469,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if not args.dataset or not args.model:
         raise SystemExit("--dataset and --model are required unless --compare is provided")
 
-    tasks = load_tasks_jsonl(args.dataset)
+    tasks = load_eval_tasks(args.dataset, split=args.split)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     client = OpenAICompatClient(
         base_url=args.base_url,
