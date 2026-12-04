@@ -11,10 +11,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+from liger_kernel.transformers.model import gemma4 as liger_gemma4
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -23,6 +25,10 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_UPSTREAM_GEMMA4_CAUSAL_LM_LOSS = liger_gemma4.LigerForCausalLMLoss
+
+# Target token count per FLCE chunk for Gemma 4's 262,144-token vocab (1.00 GiB max bf16 transient logits buffer).
+DEFAULT_GEMMA4_FLCE_CHUNK_TOKENS = 2048
 
 
 @functools.lru_cache(maxsize=1)
@@ -90,6 +96,79 @@ _LOSS_UTILS_NN = _AttributeOverride(
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+
+
+def flce_chunk_mem_const(
+    num_tokens: int,
+    hidden_size: int,
+    vocab_size: int,
+    target_chunk_tokens: int,
+) -> int:
+    """Largest ``chunk_mem_const`` whose Liger FLCE chunk size stays within ``target_chunk_tokens``.
+
+    Liger sizes chunks as ``min(next_power_of_2(cdiv(BT, cdiv(V, C * H))), BT)``. On Gemma 4's
+    ``V=262,144`` / ``H=2,816`` head (``V/H ≈ 94``), the default ``C=1`` splits every sequence length into
+    64 tiny chunks (32 tokens/chunk at 2k, 256 at 16k), re-reading and re-writing the 1.48 GB head weight
+    64 times per step. Targeting ``target_chunk_tokens`` (default 2,048) collapses 2k to 1 chunk and 16k to
+    8 chunks while capping transient bf16 ``logits_storage`` at ``target_chunk_tokens * V * 2`` bytes
+    (1.00 GiB at 2,048 tokens across all sequence lengths).
+    """
+    if num_tokens <= 0 or hidden_size <= 0 or vocab_size <= 0 or target_chunk_tokens <= 0:
+        return 1
+    if num_tokens <= target_chunk_tokens:
+        return max(1, (vocab_size + hidden_size - 1) // hidden_size)
+    # Past target_chunk_tokens, Liger rounds cdiv(BT, inc_factor) up to next_power_of_2, so floor the budget
+    # to a power of two to guarantee chunk_size <= target_chunk_tokens.
+    eff_target = 1 << (target_chunk_tokens.bit_length() - 1)
+    min_chunks = (num_tokens + eff_target - 1) // eff_target
+    if min_chunks <= 1:
+        return max(1, (vocab_size + hidden_size - 1) // hidden_size)
+    return max(1, (vocab_size - 1) // ((min_chunks - 1) * hidden_size))
+
+
+@functools.wraps(_UPSTREAM_GEMMA4_CAUSAL_LM_LOSS)
+def _gemma4_causal_lm_loss(
+    hidden_states,
+    lm_head_weight,
+    labels,
+    hidden_size: int,
+    *args,
+    **kwargs,
+):
+    if "chunk_mem_const" not in kwargs:
+        target_tokens = env_non_negative_int("HALO_GEMMA4_FLCE_CHUNK_TOKENS", DEFAULT_GEMMA4_FLCE_CHUNK_TOKENS)
+        if (
+            target_tokens > 0
+            and hidden_size > 0
+            and isinstance(hidden_states, torch.Tensor)
+            and isinstance(lm_head_weight, torch.Tensor)
+            and lm_head_weight.ndim >= 1
+        ):
+            num_tokens = hidden_states.numel() // hidden_size
+            kwargs["chunk_mem_const"] = flce_chunk_mem_const(
+                num_tokens,
+                hidden_size,
+                lm_head_weight.shape[0],
+                target_tokens,
+            )
+    return _UPSTREAM_GEMMA4_CAUSAL_LM_LOSS(
+        hidden_states,
+        lm_head_weight,
+        labels,
+        hidden_size,
+        *args,
+        **kwargs,
+    )
+
+
+def patch_gemma4_flce_chunk_budget() -> None:
+    """Route ``liger_kernel.transformers.model.gemma4``'s FLCE loss through the bounded chunk-size wrapper.
+
+    Scoped to Gemma 4's Liger module so other families keep Liger's default ``chunk_mem_const=1`` and so
+    TRL's instance-level ``apply_liger_kernel_to_gemma4(model=model, ...)`` reapplication cannot undo it.
+    Idempotent.
+    """
+    liger_gemma4.LigerForCausalLMLoss = _gemma4_causal_lm_loss
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
