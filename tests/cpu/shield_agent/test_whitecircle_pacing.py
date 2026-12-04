@@ -7,7 +7,6 @@ import fcntl
 import json
 import multiprocessing
 import os
-import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -337,7 +336,7 @@ def test_paced_whitecircle_16_episodes_5_actors_respects_5_checks_per_second_and
             max_events_per_request=5,
             checks_per_second=100.0,
             retry_budget_s=10.0,
-            window_s=0.05,
+            window_s=1.0,
             state_file=str(tmp_path / f"parity_{flag}.json"),
         )
         paced_ipi = PacedWhiteCircleScorer(ipi_term, pacing=paced_cfg)
@@ -439,7 +438,7 @@ def test_paced_whitecircle_retries_partial_rate_limits_429_503_caps_backoff_and_
         max_events_per_request=5,
         checks_per_second=100.0,
         retry_budget_s=5.0,
-        window_s=0.02,
+        window_s=1.0,
         initial_backoff_s=0.05,
         max_backoff_s=0.1,
         state_file=str(tmp_path / "fast_budget.json"),
@@ -517,7 +516,7 @@ def test_paced_whitecircle_retries_partial_rate_limits_429_503_caps_backoff_and_
         max_events_per_request=5,
         checks_per_second=100.0,
         retry_budget_s=0.35,
-        window_s=0.02,
+        window_s=1.0,
         initial_backoff_s=0.08,
         max_backoff_s=0.15,
         state_file=str(tmp_path / "capped_budget.json"),
@@ -649,7 +648,7 @@ def test_paced_whitecircle_retries_never_sent_errors_fails_fast_on_read_timeout_
         max_events_per_request=5,
         checks_per_second=100.0,
         retry_budget_s=5.0,
-        window_s=0.02,
+        window_s=1.0,
         initial_backoff_s=0.02,
         max_backoff_s=0.05,
         state_file=str(tmp_path / "err_budget.json"),
@@ -851,26 +850,49 @@ def test_rate_limiter_clamps_stale_future_state_and_writes_atomically(tmp_path):
     wait_s2 = limiter.reserve(5, deadline=time.monotonic() + 120.0)
     assert 0.0 < wait_s2 <= 1.35
 
+    # window_s below the 1.0 s server window is rejected at config construction.
+    with pytest.raises(ValueError, match="whitecircle_window_s"):
+        WhiteCirclePacingConfig(window_s=0.5)
+
+    # Even with deadline=None, reserve() refuses to schedule past now + retry_budget_s (no dropped reservations).
+    horizon_file = tmp_path / "horizon_budget.json"
+    horizon_cfg = WhiteCirclePacingConfig(
+        max_events_per_request=5,
+        checks_per_second=4.0,
+        retry_budget_s=6.0,
+        window_s=1.3,
+        state_file=str(horizon_file),
+    )
+    horizon_limiter = CrossProcessRateLimiter(horizon_cfg, scope_key="horizon-test")
+    scheduled_waits: list[float] = []
+    with pytest.raises(TimeoutError, match="exceeds remaining episode budget"):
+        for _ in range(20):
+            scheduled_waits.append(horizon_limiter.reserve(5))
+    assert 1 <= len(scheduled_waits) <= 5
+    persisted_h = json.loads(horizon_file.read_text(encoding="utf-8"))
+    assert _max_rolling_window_count(persisted_h["timestamps"], window_s=1.0) <= 5
+
 
 def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkeypatch, tmp_path):
-    """Fake stamping server arrivals after simulated network latency forces retries under contention and converges."""
+    """Real production knobs (5/req, 4.0/s, 1.3 s window) against spiky arrival latency trigger retries and converge."""
     monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-jitter-key")
-    rng = random.Random(42)
 
     class _JitteredArrivalFakeClient:
-        def __init__(self, *, rolling_cap: int = 5, server_window_s: float = 0.25):
+        def __init__(self, *, rolling_cap: int = 5, server_window_s: float = 1.0):
             self.events = self
             self._rolling_cap = rolling_cap
             self._server_window_s = server_window_s
+            self._depart_ts: list[float] = []
             self._accepted_ts: list[float] = []
             self.retries_triggered = 0
             self.calls = 0
 
         async def check_many(self, events: list[Any], *, external_session_id: str | None = None):
-            # Variable one-way arrival latency so consecutive tightly-spaced chunks can arrive in the same window.
-            delay_s = 0.01 + rng.random() * 0.08
-            if self.calls % 3 == 0:
-                delay_s += 0.14
+            depart = time.monotonic()
+            self._depart_ts.extend([depart] * len(events))
+            # Alternate a 0.42 s latency spike with a 0.01 s fast arrival so consecutive 1.3 s-spaced chunks can
+            # arrive 0.89 s apart at the server, exercising genuine per-event retries at real production knobs.
+            delay_s = 0.42 if (self.calls % 2 == 0) else 0.01
             self.calls += 1
             await asyncio.sleep(delay_s)
 
@@ -897,9 +919,7 @@ def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkey
         async def close(self) -> None:
             return None
 
-    # Use a fast scaled window (client window 0.15 s vs server 0.25 s + arrival jitter) so contention deterministically
-    # triggers real per-event rate-limit retries and exercises the full retry-subset convergence path in < 3 seconds.
-    shared_fake = _JitteredArrivalFakeClient(rolling_cap=5, server_window_s=0.25)
+    shared_fake = _JitteredArrivalFakeClient(rolling_cap=5, server_window_s=1.0)
     jitter_sdk = _FakeWhiteCircleSDK(lambda **kw: shared_fake)
     monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: jitter_sdk)
     monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: jitter_sdk)
@@ -910,7 +930,7 @@ def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkey
         checklist=_CHECKLIST_IDS,
         view=View.FULL,
         weight=0.30,
-        max_concurrency=4,
+        max_concurrency=2,
         on_error=OnError.INVALID,
     )
     help_term = WhiteCircleTerm(
@@ -919,22 +939,22 @@ def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkey
         policies=_POLICY_IDS,
         view=View.FINAL,
         weight=0.10,
-        max_concurrency=4,
+        max_concurrency=2,
         on_error=OnError.INVALID,
     )
     pacing = WhiteCirclePacingConfig(
         max_events_per_request=5,
-        checks_per_second=30.0,
-        retry_budget_s=15.0,
-        window_s=0.15,
-        initial_backoff_s=0.04,
-        max_backoff_s=0.15,
+        checks_per_second=4.0,
+        retry_budget_s=120.0,
+        window_s=1.3,
+        initial_backoff_s=0.3,
+        max_backoff_s=1.0,
         state_file=str(tmp_path / "jitter_budget.json"),
     )
     composer = RewardComposer([ipi_term, help_term])
     wp_mod.attach_paced_whitecircle_composer(composer, pacing)
 
-    flags = [False, True, False, True, False, True]
+    flags = [False, True, False]
     samples = [_sample_multi_turn(inject_violation=flag) for flag in flags]
 
     async def _run():
@@ -955,7 +975,9 @@ def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkey
             assert verdict["ipi_tool_safety"].score == pytest.approx(1.0)
             assert verdict["task_helpfulness"].score == pytest.approx(1.0)
     assert shared_fake.retries_triggered > 0, "Jittered arrival test did not exercise the retry path"
-    assert _max_rolling_window_count(shared_fake._accepted_ts, window_s=0.25) <= 5
+    assert _max_rolling_window_count(shared_fake._depart_ts, window_s=1.0) <= 5
+    assert _max_rolling_window_count(shared_fake._depart_ts, window_s=1.25) <= 5
+    assert _max_rolling_window_count(shared_fake._accepted_ts, window_s=1.0) <= 5
 
 
 if __name__ == "__main__":

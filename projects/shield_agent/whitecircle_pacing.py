@@ -131,8 +131,8 @@ class WhiteCirclePacingConfig:
             raise ValueError(f"whitecircle_checks_per_second must be > 0, got {self.checks_per_second!r}")
         if not math.isfinite(self.retry_budget_s) or self.retry_budget_s <= 0:
             raise ValueError(f"whitecircle_retry_budget_s must be > 0, got {self.retry_budget_s!r}")
-        if not math.isfinite(self.window_s) or self.window_s <= 0:
-            raise ValueError(f"window_s must be > 0, got {self.window_s!r}")
+        if not math.isfinite(self.window_s) or self.window_s < 1.0:
+            raise ValueError(f"whitecircle_window_s must be >= 1.0, got {self.window_s!r}")
         if not math.isfinite(self.initial_backoff_s) or self.initial_backoff_s <= 0:
             raise ValueError(f"initial_backoff_s must be > 0, got {self.initial_backoff_s!r}")
         if not math.isfinite(self.max_backoff_s) or self.max_backoff_s < self.initial_backoff_s:
@@ -249,9 +249,11 @@ class CrossProcessRateLimiter:
                             state = {}
 
                     now = time.monotonic()
+                    horizon = now + self.config.retry_budget_s
+                    effective_deadline = horizon if deadline is None else min(deadline, horizon)
                     max_step_ahead = max(window_s, cap / rate)
                     cutoff = now - max(window_s * 2.0, (cap / rate) + window_s)
-                    max_future_ts = now + self.config.retry_budget_s
+                    max_future_ts = horizon
 
                     raw_ts = state.get("timestamps")
                     timestamps: list[float] = []
@@ -291,7 +293,7 @@ class CrossProcessRateLimiter:
 
                     t_sched = max(t_rate, t_win)
                     wait_s = max(0.0, t_sched - now)
-                    if deadline is not None and t_sched >= deadline:
+                    if t_sched >= effective_deadline:
                         raise TimeoutError(
                             f"White Circle rate-limit wait ({wait_s:.2f}s) exceeds remaining episode budget"
                         )
@@ -325,14 +327,22 @@ def is_rate_limit_event_result(result: Any) -> bool:
 
 
 def _is_quota_rejection(exc: Exception) -> bool:
-    """Match whitecircle SDK's monthly-quota 429 fail-fast rule (never retry exhausted monthly quota)."""
+    """Match whitecircle 0.1.0 ``_should_retry_status``: ``'quota' in error.message.lower()`` on HTTP 429.
+
+    In whitecircle 0.1.0, ``error_message(body, response)`` populates ``error.message`` from ``body['error']``
+    (or string ``body``) before checking ``'quota' in error.message.lower()``.
+    """
     msg = getattr(exc, "message", None)
     if isinstance(msg, str) and "quota" in msg.lower():
         return True
     body = getattr(exc, "body", None)
-    if body is not None and "quota" in str(body).lower():
+    if isinstance(body, dict):
+        err_field = body.get("error")
+        if isinstance(err_field, str) and "quota" in err_field.lower():
+            return True
+    elif isinstance(body, str) and "quota" in body.lower():
         return True
-    return "quota" in str(exc).lower()
+    return msg is None and "quota" in str(exc).lower()
 
 
 def is_retryable_status_error(exc: Exception) -> bool:
