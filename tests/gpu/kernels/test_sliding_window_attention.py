@@ -70,14 +70,23 @@ def _sliding_mask(seq: int, window: int = WINDOW, batch: int = 1) -> torch.Tenso
 
 
 def _fp64_reference(q, k, v, upstream, window=WINDOW, trained="qkv", scale=SCALE):
-    inputs = [t.detach().double().requires_grad_(name in trained) for t, name in zip((q, k, v), "qkv", strict=True)]
     group = q.shape[1] // k.shape[1]
-    keys, values = (t.repeat_interleave(group, 1) for t in inputs[1:])
     mask = _sliding_mask(q.shape[2], window)[0, 0]
-    scores = (inputs[0] @ keys.transpose(-1, -2) * scale).masked_fill(~mask, float("-inf"))
-    out = (torch.softmax(scores, -1) @ values).transpose(1, 2).contiguous()
-    out.backward(upstream.double())
-    return out.detach(), *(t.grad for t in inputs)
+    parts = []
+    # One KV head at a time keeps the fp64 scores at 8,192 tokens to a few GiB.
+    for kv in range(k.shape[1]):
+        heads = slice(kv * group, (kv + 1) * group)
+        slices = (q[:, heads], k[:, kv : kv + 1], v[:, kv : kv + 1])
+        inputs = [t.detach().double().requires_grad_(name in trained) for t, name in zip(slices, "qkv", strict=True)]
+        keys, values = (t.repeat_interleave(group, 1) for t in inputs[1:])
+        scores = (inputs[0] @ keys.transpose(-1, -2) * scale).masked_fill(~mask, float("-inf"))
+        out = (torch.softmax(scores, -1) @ values).transpose(1, 2).contiguous()
+        out.backward(upstream[:, :, heads].double())
+        parts.append((out.detach(), *(t.grad for t in inputs)))
+    return tuple(
+        None if pieces[0] is None else torch.cat(pieces, dim)
+        for pieces, dim in zip(zip(*parts, strict=True), (2, 1, 1, 1), strict=True)
+    )
 
 
 def _run(attention, q, k, v, upstream, trained="qkv"):
@@ -109,7 +118,7 @@ def _mem_efficient_sdpa(q, k, v, window=WINDOW, scale=SCALE):
 
 
 def test_gemma4_sliding_call_matches_fp64_and_is_deterministic():
-    for seq in (1024, 2048):
+    for seq in (1024, 2048, 4096, 8192):
         q, k, v, upstream = _gemma4_inputs(seq=seq)
         reference = _fp64_reference(q, k, v, upstream, window=WINDOW)
         got1 = _run(lambda *t: sliding_window_attention(*t, WINDOW, SCALE), q, k, v, upstream)
@@ -122,6 +131,8 @@ def test_gemma4_sliding_call_matches_fp64_and_is_deterministic():
         for name, error in kernel.items():
             assert error <= FP64_REL_TOL, f"seq={seq} {name}: {error:.2e}"
             assert error <= SDPA_ERROR_RATIO * sdpa[name], f"seq={seq} {name}: {error:.2e} vs SDPA {sdpa[name]:.2e}"
+        del q, k, v, upstream, reference, got1, got2
+        torch.cuda.empty_cache()
 
 
 def test_tails_batch2_scales_and_partial_gradients_match_fp64():
