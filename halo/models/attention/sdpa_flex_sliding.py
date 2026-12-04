@@ -14,6 +14,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.sliding_window_attention import (
+    sliding_window_attention,
+    supports_sliding_window_attention,
+    warm_sliding_window_attention,
+)
 from halo.kernels.wide_head_attention import (
     supports_wide_head_attention,
     warm_wide_head_attention,
@@ -68,6 +73,7 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_PURE_SLIDING_ATTR = "_flex_sliding_pure_window"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -418,6 +424,50 @@ def wide_head_attention_enabled() -> bool:
     return env_flag("HALO_WIDE_HEAD_ATTN", True)
 
 
+def sliding_window_attention_enabled() -> bool:
+    return env_flag("HALO_SLIDING_WINDOW_ATTN", True)
+
+
+def _is_pure_sliding_window_mask(attention_mask: torch.Tensor, window: int) -> bool:
+    """Whether a boolean ``[B, 1, S, S]`` (or ``[1, 1, S, S]``) mask is the exact unpadded causal sliding window
+    ``0 <= q - k < window`` on every row. Checked once per mask tensor and cached on it."""
+    cache = getattr(attention_mask, _PURE_SLIDING_ATTR, None)
+    if cache is not None and window in cache:
+        return cache[window]
+    if attention_mask.ndim != 4 or attention_mask.shape[1] != 1 or attention_mask.shape[2] != attention_mask.shape[3]:
+        verdict = False
+    else:
+        batch, _, seq, _ = attention_mask.shape
+        device = attention_mask.device
+        # Cap transient bool buffers to ~16 MiB while keeping launch count small across B=1..16.
+        chunk_rows = max(_INTERVAL_ROWS, min(seq, (16 * 1024 * 1024) // max(batch * seq, 1)))
+        k_pos = torch.arange(seq, device=device, dtype=torch.int32)
+        matches = torch.ones((), dtype=torch.bool, device=device)
+        for start in range(0, seq, chunk_rows):
+            end = min(start + chunk_rows, seq)
+            q_pos = torch.arange(start, end, device=device, dtype=torch.int32)[:, None]
+            diff = q_pos - k_pos[None, :]
+            expected = (diff >= 0) & (diff < window)
+            matches &= (attention_mask[:, 0, start:end, :] == expected).all()
+        verdict = bool(matches.item())
+    if cache is None:
+        cache = {}
+        setattr(attention_mask, _PURE_SLIDING_ATTR, cache)
+    cache[window] = verdict
+    return verdict
+
+
+def _is_pure_sliding_call(query: torch.Tensor, attention_mask: torch.Tensor | None, window: int) -> bool:
+    """True for an unpadded single-document causal sliding call: no mask at ``S <= window``, or a boolean mask matching
+    the exact causal sliding window across every batch row."""
+    batch, seq = query.shape[0], query.shape[-2]
+    if attention_mask is None:
+        return seq <= window
+    if attention_mask.shape not in ((batch, 1, seq, seq), (1, 1, seq, seq)):
+        return False
+    return _is_pure_sliding_window_mask(attention_mask, window)
+
+
 def _wide_head_runs() -> bool:
     """Whether the wide-head kernel runs at all: not opted out, and outside deterministic mode, since its backward
     accumulates with atomics."""
@@ -475,6 +525,19 @@ def flex_sliding_attention(
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if (
+        eligible
+        and causal
+        and sliding_window is not None
+        and sliding_window >= 1
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] == value.shape[-1]
+        and sliding_window_attention_enabled()
+        and _is_pure_sliding_call(query, attention_mask, sliding_window)
+    ):
+        q, k, v = to_autocast_dtype(query, key, value)
+        if supports_sliding_window_attention(q, k, v, sliding_window):
+            return sliding_window_attention(q, k, v, sliding_window, scale), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
@@ -559,16 +622,42 @@ def _warm_wide_head_kernels(model: torch.nn.Module, *, dtype: torch.dtype, devic
         logger.info(f"Compiled the wide-head attention kernels of {warmed} call(s)")
 
 
+def _warm_sliding_window_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None) -> None:
+    """Launch the sliding-window TMA kernel's forward and backward once per unique sliding-layer geometry; its binaries
+    serve every sequence length, batch size, and window."""
+    calls: dict[tuple[int, int, int], int] = {}
+    for call in attention_calls(model):
+        if call.window is not None and call.window >= 1 and call.softcap is None and call.head_dim == call.v_head_dim:
+            calls.setdefault((call.heads, call.kv_heads, call.head_dim), call.window)
+    if not calls or not sliding_window_attention_enabled() or (device is None and not torch.cuda.is_available()):
+        return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    warmed = 0
+    for (heads, kv_heads, head_dim), window in sorted(calls.items()):
+        try:
+            warmed += warm_sliding_window_attention(heads, kv_heads, head_dim, window, dtype=dtype, device=device)
+        except Exception as error:
+            raise RuntimeError(
+                f"The sliding-window attention kernel failed to build for {heads} query / {kv_heads} KV heads at "
+                f"head_dim {head_dim} (window {window}) in {dtype} on {device}: {error}. Set "
+                "HALO_SLIDING_WINDOW_ATTN=0 to run sliding layers on FlexAttention or SDPA instead."
+            ) from error
+    if warmed:
+        logger.info(f"Compiled the sliding-window attention kernels of {warmed} call(s)")
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call and the wide-head kernel of each global call
-    it takes, so no rank compiles one mid-run, and record the deterministic mode the graphs compiled under. Rank-local;
-    the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call and the wide-head and sliding-window kernels of
+    the calls they take, so no rank compiles one mid-run, and record the deterministic mode the graphs compiled under.
+    Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     _warm_wide_head_kernels(model, dtype=dtype, device=device)
+    _warm_sliding_window_kernels(model, dtype=dtype, device=device)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return

@@ -633,7 +633,12 @@ def test_full_determinism_after_the_warmup_is_refused():
     k = torch.zeros(1, 2, 200, 64, device="cuda", dtype=torch.bfloat16)
 
     def sliding_call():
-        with torch.no_grad(), patch.object(torch._dynamo.config, "error_on_recompile", True):
+        # The sliding-window kernel takes this call by default.
+        with (
+            torch.no_grad(),
+            patch.dict(os.environ, {"HALO_SLIDING_WINDOW_ATTN": "0"}),
+            patch.object(torch._dynamo.config, "error_on_recompile", True),
+        ):
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(sliding_window=WINDOW),
                 q,
