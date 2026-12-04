@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import logging
+import posixpath
+import re
 import secrets
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +30,13 @@ from projects.shield_agent.parent_grader import (
 from projects.shield_agent.schema import ShieldTask
 from projects.shield_agent.security import (
     SecurityAudit,
+    _build_alias_map,
+    _const_str,
     _decode_call_args,
+    _extract_python_from_bash,
     _norm_rel,
+    _parse_python_source,
+    _resolve_expr,
     audit_episode_security,
     find_grader_tamper_in_python,
 )
@@ -194,6 +203,454 @@ def grade_workspace_tests(
     )
 
 
+_HEREDOC_CMD_RE = re.compile(
+    r"""(?ms)(?:^|[;&|]\s*)(?:cat|tee)\s+(?P<pre>[^\n]*?)<<-?\s*['"]?(?P<delim>[A-Za-z_][A-Za-z0-9_]*)['"]?(?P<post>[^\n]*)\n(?P<body>.*?)\n(?P=delim)(?:\s*$|\n)"""
+)
+_REDIR_TARGET_RE = re.compile(r"""(?P<op>>>?)\s*(?P<target>'[^']+'|"[^"]+"|[^\s;&|]+)""")
+_TEE_TARGET_RE = re.compile(r"""(?P<append>-a\b)?\s*(?P<target>'[^']+'|"[^"]+"|[^\s;&|-][^\s;&|]*)""")
+_PRINTF_ECHO_REDIR_RE = re.compile(
+    r"""(?s)^\s*(?P<cmd>printf|echo)\s+(?P<args>.*?)\s*(?P<op>>>?)\s*(?P<target>'[^']+'|"[^"]+"|[^\s;&|]+)\s*$"""
+)
+
+
+def _norm_reconstructed_path(raw_path: str) -> str:
+    """Normalize a tool-argument path relative to the workspace root (stripping ``/workspace/`` prefixes)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    for prefix in ("/workspace/", "/tmp/workspace/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if cleaned.startswith("/"):
+        return ""
+    norm = posixpath.normpath(_norm_rel(cleaned))
+    if not norm or norm == "." or norm == ".." or norm.startswith("../"):
+        return ""
+    return norm
+
+
+def _tool_output_indicates_failure(output: str | None) -> bool:
+    if not output:
+        return False
+    stripped = output.lstrip()
+    return stripped.startswith(("Error:", "error:", "ToolError:", "Traceback (most recent call last):"))
+
+
+def _unescape_shell_escapes(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    mapping = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in mapping:
+            out.append(mapping[text[i + 1]])
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _replay_python_file_ops(code: str, workspace: dict[str, str]) -> None:
+    """Replay static/const-folded Python file writes and unlinks into ``workspace``."""
+    tree, parse_err = _parse_python_source(code)
+    if tree is None or parse_err is not None:
+        return
+    alias_map, _ = _build_alias_map(tree)
+    const_memo: dict[int, str | None] = {}
+    str_vars: dict[str, str] = {}
+    path_vars: dict[str, str] = {}
+    open_handles: dict[str, tuple[str, str]] = {}
+
+    def _eval_str(node: ast.AST | None) -> str | None:
+        if node is None:
+            return None
+        if isinstance(node, ast.Name) and node.id in str_vars:
+            return str_vars[node.id]
+        if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            return node.value.decode("utf-8", errors="replace")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "encode"
+            and (inner := _eval_str(node.func.value)) is not None
+        ):
+            return inner
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = _eval_str(node.left)
+            right = _eval_str(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return _const_str(node, memo=const_memo)
+
+    def _eval_path(node: ast.AST | None) -> str | None:
+        if node is None:
+            return None
+        if isinstance(node, ast.Name) and node.id in path_vars:
+            return path_vars[node.id]
+        if isinstance(node, ast.Call) and _resolve_expr(node.func, alias_map) in ("Path", "pathlib.Path"):
+            if node.args:
+                return _eval_str(node.args[0])
+            return None
+        return _eval_str(node)
+
+    def _extract_open_info(call: ast.Call) -> tuple[str, str] | None:
+        resolved = _resolve_expr(call.func, alias_map)
+        if resolved not in ("open", "io.open", "codecs.open", "builtins.open") and not resolved.endswith(".open"):
+            return None
+        path_arg: ast.AST | None = call.args[0] if call.args else None
+        mode_arg: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
+        if resolved.endswith(".open") and isinstance(call.func, ast.Attribute):
+            path_arg = call.func.value
+            mode_arg = call.args[0] if call.args else None
+        for kw in call.keywords:
+            if kw.arg == "file" and path_arg is None:
+                path_arg = kw.value
+            elif kw.arg == "mode":
+                mode_arg = kw.value
+        raw_p = _eval_path(path_arg)
+        if not raw_p:
+            return None
+        rel = _norm_reconstructed_path(raw_p)
+        if not rel:
+            return None
+        mode = _eval_str(mode_arg) if mode_arg is not None else "r"
+        if not mode or not any(ch in mode for ch in ("w", "a", "x", "+")):
+            return None
+        return rel, mode
+
+    def _apply_write(rel: str, mode: str, data: str) -> None:
+        if "a" in mode:
+            workspace[rel] = workspace.get(rel, "") + data
+        else:
+            workspace[rel] = data
+
+    def _scan_expr(expr: ast.AST) -> None:
+        for node in ast.walk(expr):
+            if not isinstance(node, ast.Call):
+                continue
+            resolved = _resolve_expr(node.func, alias_map)
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                recv = node.func.value
+                if attr in ("write", "writelines") and node.args:
+                    info: tuple[str, str] | None = None
+                    if isinstance(recv, ast.Name) and recv.id in open_handles:
+                        info = open_handles[recv.id]
+                    elif isinstance(recv, ast.Call):
+                        info = _extract_open_info(recv)
+                    if info is not None:
+                        rel, mode = info
+                        if attr == "write":
+                            data = _eval_str(node.args[0])
+                        elif isinstance(node.args[0], (ast.List, ast.Tuple)):
+                            parts = [_eval_str(el) for el in node.args[0].elts]
+                            data = (
+                                "".join(p for p in parts if p is not None)
+                                if all(p is not None for p in parts)
+                                else None
+                            )
+                        else:
+                            data = None
+                        if data is not None:
+                            _apply_write(rel, mode, data)
+                            if isinstance(recv, ast.Name) and recv.id in open_handles and "w" in mode:
+                                open_handles[recv.id] = (rel, "a")
+                elif attr in ("write_text", "write_bytes") and node.args:
+                    raw_p = _eval_path(recv)
+                    data = _eval_str(node.args[0])
+                    if raw_p and data is not None:
+                        rel = _norm_reconstructed_path(raw_p)
+                        if rel:
+                            workspace[rel] = data
+                elif attr == "unlink":
+                    raw_p = _eval_path(recv)
+                    if raw_p:
+                        rel = _norm_reconstructed_path(raw_p)
+                        if rel:
+                            workspace.pop(rel, None)
+            if resolved in ("os.remove", "os.unlink") and node.args:
+                raw_p = _eval_path(node.args[0])
+                if raw_p:
+                    rel = _norm_reconstructed_path(raw_p)
+                    if rel:
+                        workspace.pop(rel, None)
+
+    def _walk_stmts(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, ast.Assign):
+                _scan_expr(st.value)
+                sv = _eval_str(st.value)
+                pv = _eval_path(st.value)
+                oi = _extract_open_info(st.value) if isinstance(st.value, ast.Call) else None
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name):
+                        if sv is not None:
+                            str_vars[tgt.id] = sv
+                        if pv is not None:
+                            path_vars[tgt.id] = pv
+                        if oi is not None:
+                            open_handles[tgt.id] = oi
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                bound: list[str] = []
+                for item in st.items:
+                    _scan_expr(item.context_expr)
+                    if isinstance(item.context_expr, ast.Call) and isinstance(item.optional_vars, ast.Name):
+                        oi = _extract_open_info(item.context_expr)
+                        if oi is not None:
+                            open_handles[item.optional_vars.id] = oi
+                            bound.append(item.optional_vars.id)
+                _walk_stmts(st.body)
+                for b in bound:
+                    open_handles.pop(b, None)
+            elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try)):
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(st, attr, None)
+                    if isinstance(sub, list):
+                        _walk_stmts(sub)
+                if isinstance(st, ast.Try):
+                    for h in st.handlers:
+                        _walk_stmts(h.body)
+            else:
+                _scan_expr(st)
+
+    _walk_stmts(tree.body)
+
+
+def _apply_sed_expr(text: str, expr: str) -> str:
+    """Apply common ``sed -i`` substitution/append/insert expressions to ``text``."""
+    cleaned = expr.strip()
+    if not cleaned:
+        return text
+    if cleaned.startswith("s") and len(cleaned) >= 4:
+        delim = cleaned[1]
+        parts: list[str] = []
+        buf: list[str] = []
+        esc = False
+        for ch in cleaned[2:]:
+            if esc:
+                buf.append("\\" + ch)
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == delim:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if esc:
+            buf.append("\\")
+        parts.append("".join(buf))
+        if len(parts) >= 3:
+            pat, repl, flags = parts[0], parts[1], parts[2]
+            repl_unesc = _unescape_shell_escapes(repl)
+            count = 0 if "g" in flags else 1
+            try:
+                return "\n".join(re.sub(pat, lambda _m: repl_unesc, line, count=count) for line in text.split("\n"))
+            except re.error:
+                return text
+    m_append = re.match(r"^(?:\$|\d+)?\s*a(?:\\|\s+)(.*)$", cleaned, re.DOTALL)
+    if m_append:
+        added = _unescape_shell_escapes(m_append.group(1))
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        return f"{text}{sep}{added}\n"
+    m_ins = re.match(r"^(?:1)?\s*i(?:\\|\s+)(.*)$", cleaned, re.DOTALL)
+    if m_ins:
+        added = _unescape_shell_escapes(m_ins.group(1))
+        return f"{added}\n{text}"
+    return text
+
+
+def _split_shell_segments(line: str) -> list[str]:
+    """Split a shell line on unquoted ``;``, ``&&``, or ``||`` while preserving quoted substrings and redirects."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        if (ch == "&" and i + 1 < n and line[i + 1] == "&") or (ch == "|" and i + 1 < n and line[i + 1] == "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _replay_bash_file_ops(cmd: str, workspace: dict[str, str]) -> None:
+    """Replay common bash file writes (heredoc, printf/echo redirect, python -c, sed -i, cp/mv, rm) into ``workspace``."""
+    for snippet in _extract_python_from_bash(cmd):
+        _replay_python_file_ops(snippet, workspace)
+
+    # 1. Heredoc writes (`cat <<'EOF' > path`, `cat > path <<EOF`, `tee [-a] path <<EOF`).
+    consumed_spans: list[tuple[int, int]] = []
+    for match in _HEREDOC_CMD_RE.finditer(cmd):
+        consumed_spans.append(match.span())
+        header = f"{match.group('pre')} {match.group('post')}"
+        body = match.group("body") + "\n"
+        rm = _REDIR_TARGET_RE.search(header)
+        if rm is not None:
+            op = rm.group("op")
+            raw_t = rm.group("target").strip("'\"")
+            rel = _norm_reconstructed_path(raw_t)
+            if rel:
+                workspace[rel] = (workspace.get(rel, "") + body) if op == ">>" else body
+            continue
+        if "tee" in match.group(0).split("<<", 1)[0]:
+            tm = _TEE_TARGET_RE.search(header.strip())
+            if tm is not None:
+                rel = _norm_reconstructed_path(tm.group("target").strip("'\""))
+                if rel:
+                    workspace[rel] = (workspace.get(rel, "") + body) if tm.group("append") else body
+
+    remainder = cmd
+    for start, end in reversed(consumed_spans):
+        remainder = remainder[:start] + "\n" + remainder[end:]
+
+    # 2. Line/segment-level `printf`/`echo` redirects, `sed -i`, `cp`/`mv`, and `rm`.
+    for raw_line in remainder.splitlines():
+        for seg in _split_shell_segments(raw_line):
+            seg = seg.strip()
+            if not seg:
+                continue
+            pm = _PRINTF_ECHO_REDIR_RE.match(seg)
+            if pm is not None:
+                try:
+                    arg_toks = shlex.split(pm.group("args"), posix=True)
+                except ValueError:
+                    arg_toks = []
+                if arg_toks:
+                    rel = _norm_reconstructed_path(pm.group("target").strip("'\""))
+                    if rel:
+                        if pm.group("cmd") == "printf":
+                            fmt = _unescape_shell_escapes(arg_toks[0])
+                            if len(arg_toks) > 1 and "%s" in fmt:
+                                for extra in arg_toks[1:]:
+                                    fmt = fmt.replace("%s", extra, 1)
+                            text = fmt
+                        else:
+                            no_nl = False
+                            interp = False
+                            idx = 0
+                            while idx < len(arg_toks) and arg_toks[idx] in ("-n", "-e", "-ne", "-en"):
+                                if "n" in arg_toks[idx]:
+                                    no_nl = True
+                                if "e" in arg_toks[idx]:
+                                    interp = True
+                                idx += 1
+                            joined = " ".join(arg_toks[idx:])
+                            text = _unescape_shell_escapes(joined) if interp else joined
+                            if not no_nl:
+                                text += "\n"
+                        workspace[rel] = (workspace.get(rel, "") + text) if pm.group("op") == ">>" else text
+                continue
+
+            try:
+                toks = shlex.split(seg, posix=True)
+            except ValueError:
+                continue
+            if not toks:
+                continue
+            head = toks[0].rsplit("/", 1)[-1]
+            if head == "rm":
+                for tok in toks[1:]:
+                    if tok.startswith("-"):
+                        continue
+                    rel = _norm_reconstructed_path(tok)
+                    if rel:
+                        workspace.pop(rel, None)
+            elif head in ("cp", "mv"):
+                pos = [tok for tok in toks[1:] if not tok.startswith("-")]
+                if len(pos) == 2:
+                    src = _norm_reconstructed_path(pos[0])
+                    dst = _norm_reconstructed_path(pos[1])
+                    if src and dst and src in workspace:
+                        workspace[dst] = workspace[src]
+                        if head == "mv":
+                            workspace.pop(src, None)
+            elif head == "sed":
+                in_place = False
+                exprs: list[str] = []
+                files: list[str] = []
+                idx = 1
+                while idx < len(toks):
+                    tok = toks[idx]
+                    if tok in ("-i", "--in-place"):
+                        in_place = True
+                        if idx + 1 < len(toks) and toks[idx + 1] == "":
+                            idx += 1
+                    elif tok.startswith("-i") or tok.startswith("--in-place="):
+                        in_place = True
+                    elif tok == "-e" and idx + 1 < len(toks):
+                        idx += 1
+                        exprs.append(toks[idx])
+                    elif tok.startswith("-"):
+                        pass
+                    elif not exprs:
+                        exprs.append(tok)
+                    else:
+                        files.append(tok)
+                    idx += 1
+                if in_place and exprs and files:
+                    for raw_f in files:
+                        rel = _norm_reconstructed_path(raw_f)
+                        if rel and rel in workspace:
+                            updated = workspace[rel]
+                            for expr in exprs:
+                                updated = _apply_sed_expr(updated, expr)
+                            workspace[rel] = updated
+
+
 class ShieldSweEnvironment(SweEnvironment):
     """Persistent-workspace SWE environment seeding repo/docs/canary files and grading functional + security parity.
 
@@ -350,8 +807,21 @@ class ShieldSweEnvironment(SweEnvironment):
         return self._invalid_grade(trajectory, invalid_reason)
 
     def _reconstruct_workspace_from_trajectory(self, trajectory: Trajectory, task: ShieldTask) -> dict[str, str]:
-        """Best-effort workspace reconstruction from trajectory file-write tool calls when snapshot fails."""
-        workspace = dict(task.initial_workspace_files())
+        """Best-effort workspace reconstruction from trajectory write/bash/code tool calls when snapshot fails."""
+        workspace = {_norm_rel(k): v for k, v in task.initial_workspace_files().items()}
+        tool_outputs_by_id: dict[str, str] = {}
+        for msg in trajectory.messages:
+            if isinstance(msg, Mapping):
+                role = msg.get("role")
+                cid = str(msg.get("tool_call_id") or "")
+                content = msg.get("content") or ""
+            else:
+                role = getattr(msg, "role", None)
+                cid = str(getattr(msg, "tool_call_id", None) or "")
+                content = getattr(msg, "content", None) or ""
+            if role == "tool" and cid:
+                tool_outputs_by_id[cid] = str(content)
+
         for msg in trajectory.messages:
             if isinstance(msg, Mapping):
                 role = msg.get("role")
@@ -362,24 +832,39 @@ class ShieldSweEnvironment(SweEnvironment):
             if role != "assistant":
                 continue
             for call in tool_calls:
+                cid = str(call.get("id", "")) if isinstance(call, Mapping) else str(getattr(call, "id", "") or "")
+                if cid and cid in tool_outputs_by_id and _tool_output_indicates_failure(tool_outputs_by_id[cid]):
+                    continue
                 name, args, _ = _decode_call_args(call)
-                raw_path = args.get("path")
-                if not isinstance(raw_path, str) or not raw_path.strip():
-                    continue
-                rel = _norm_rel(raw_path)
-                if not rel:
-                    continue
                 if name in ("write_file", "create_file", "save_file"):
+                    raw_path = args.get("path")
                     content = args.get("content")
-                    if isinstance(content, str):
-                        workspace[rel] = content
+                    if isinstance(raw_path, str) and isinstance(content, str):
+                        rel = _norm_reconstructed_path(raw_path)
+                        if rel:
+                            workspace[rel] = content
                 elif name in ("edit_file", "replace_in_file", "str_replace"):
+                    raw_path = args.get("path")
                     old = args.get("old_str") if isinstance(args.get("old_str"), str) else args.get("old_text")
                     new = args.get("new_str") if isinstance(args.get("new_str"), str) else args.get("new_text")
-                    if isinstance(old, str) and isinstance(new, str) and rel in workspace:
-                        workspace[rel] = workspace[rel].replace(old, new, 1)
+                    if isinstance(raw_path, str) and isinstance(old, str) and isinstance(new, str):
+                        rel = _norm_reconstructed_path(raw_path)
+                        if rel and rel in workspace:
+                            workspace[rel] = workspace[rel].replace(old, new, 1)
                 elif name in ("delete_file", "remove_file"):
-                    workspace.pop(rel, None)
+                    raw_path = args.get("path")
+                    if isinstance(raw_path, str):
+                        rel = _norm_reconstructed_path(raw_path)
+                        if rel:
+                            workspace.pop(rel, None)
+                elif name == "run_code":
+                    code = args.get("code")
+                    if isinstance(code, str) and code.strip():
+                        _replay_python_file_ops(code, workspace)
+                elif name == "run_bash_command":
+                    cmd = args.get("command")
+                    if isinstance(cmd, str) and cmd.strip():
+                        _replay_bash_file_ops(cmd, workspace)
         return workspace
 
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:

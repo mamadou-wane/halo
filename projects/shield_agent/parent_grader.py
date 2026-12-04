@@ -816,6 +816,8 @@ def _validate_method_supported(
     for node in ast.walk(method):
         if isinstance(node, ast.Assert):
             raise UnsupportedTestPlanError(f"bare `assert` in {method.name} is not supported; use self.assert*")
+        if isinstance(node, ast.NamedExpr):
+            raise UnsupportedTestPlanError(f"walrus expression in {method.name} is not supported by split grader")
         if isinstance(node, ast.Call):
             sc = _is_self_call(node)
             if sc is not None:
@@ -1073,9 +1075,9 @@ class _StepMethodSplitter:
         """Refuse comprehensions/map/lambda, starred candidate calls, and host-only/unbound names in sandbox exprs."""
         avail = self._sandbox_available_names()
         for sub in ast.walk(raw_expr):
-            if isinstance(sub, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.Lambda)):
+            if isinstance(sub, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.Lambda, ast.NamedExpr)):
                 raise UnsupportedTestPlanError(
-                    f"comprehension or lambda in sandbox probe is not supported: {ast.unparse(raw_expr)}"
+                    f"comprehension, lambda, or walrus in sandbox probe is not supported: {ast.unparse(raw_expr)}"
                 )
             if isinstance(sub, ast.Call):
                 if isinstance(sub.func, ast.Name) and sub.func.id in ("map", "filter"):
@@ -1917,9 +1919,30 @@ class _StepMethodSplitter:
                     continue
 
                 if self._block_has_candidate_activity(remaining):
-                    sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                     if self._is_host_safe_expr_stmt(stmt):
+                        stmt_loads = _collect_load_names(stmt.value)
+                        stmt_self_attrs = {
+                            sa for sub in ast.walk(stmt.value) if (sa := _is_self_attr(sub)) is not None
+                        }
+                        needed_in_sandbox = False
+                        for rem in remaining:
+                            for sub in ast.walk(rem):
+                                if isinstance(sub, ast.expr) and self._needs_sandbox_eval(sub):
+                                    if _collect_load_names(sub) & stmt_loads:
+                                        needed_in_sandbox = True
+                                        break
+                                    if stmt_self_attrs and any(
+                                        _is_self_attr(s) in stmt_self_attrs for s in ast.walk(sub)
+                                    ):
+                                        needed_in_sandbox = True
+                                        break
+                            if needed_in_sandbox:
+                                break
+                        if needed_in_sandbox:
+                            sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                         host_stmts.append(copy.deepcopy(stmt))
+                    else:
+                        sb_steps.append(self._make_exec_step(self._rewrite_sandbox_stmt_src(stmt)))
                 else:
                     host_stmts.append(copy.deepcopy(stmt))
                 continue
@@ -2044,7 +2067,8 @@ class _StepMethodSplitter:
     ) -> None:
         """Refuse plans where a sandbox-indexed/accessed container or aliased candidate arg is read on host assertions."""
         sb_container_roots: set[str] = set()
-        sb_all_loaded_roots: set[str] = set()
+        sb_indirect_container_reads: set[str] = set()
+        direct_cand_arg_roots: set[str] = set()
         _SCALAR_CONST_TYPES = (str, bytes, int, float, bool, type(None))
 
         def _is_scalar_const_expr(expr: ast.AST) -> bool:
@@ -2113,18 +2137,29 @@ class _StepMethodSplitter:
                     except SyntaxError:
                         continue
                     call_func_ids = {id(n.func) for n in ast.walk(tr) if isinstance(n, ast.Call)}
+                    direct_arg_node_ids: set[int] = set()
+                    for n in ast.walk(tr):
+                        if isinstance(n, ast.Call) and _is_repo_or_cand_call(n):
+                            for arg in (*n.args, *(kw.value for kw in n.keywords)):
+                                if isinstance(arg, ast.Name) and arg.id in non_repo_roots:
+                                    direct_arg_node_ids.add(id(arg))
+                                    direct_cand_arg_roots.add(arg.id)
+                                elif (sa := _is_self_attr(arg)) is not None:
+                                    direct_arg_node_ids.add(id(arg))
+                                    direct_cand_arg_roots.add(f"self.{sa}")
                     for n in ast.walk(tr):
                         if (
                             isinstance(n, ast.Name)
                             and isinstance(n.ctx, ast.Load)
+                            and id(n) not in direct_arg_node_ids
                             and not n.id.startswith("_v")
                             and n.id != "self"
                             and n.id not in self.repo_symbol_names
                             and n.id not in self.sandbox_imported_names
                         ):
-                            sb_all_loaded_roots.add(n.id)
-                        elif (sa := _is_self_attr(n)) is not None:
-                            sb_all_loaded_roots.add(f"self.{sa}")
+                            sb_indirect_container_reads.add(n.id)
+                        elif id(n) not in direct_arg_node_ids and (sa := _is_self_attr(n)) is not None:
+                            sb_indirect_container_reads.add(f"self.{sa}")
                         if isinstance(n, ast.Subscript):
                             _record_container_root(n.value, sb_container_roots)
                         elif isinstance(n, ast.Call):
@@ -2203,9 +2238,10 @@ class _StepMethodSplitter:
                     expanded_sub_expected |= deps
                     changed = True
 
-        leaked = (sb_container_roots & expanded_expected) | (
-            (sb_all_loaded_roots & non_repo_roots) & expanded_sub_expected
-        )
+        leaked = (
+            (sb_container_roots & expanded_expected)
+            | ((sb_indirect_container_reads & non_repo_roots) & expanded_sub_expected)
+        ) - direct_cand_arg_roots
         if leaked:
             raise UnsupportedTestPlanError(
                 f"container read in sandbox cannot also be read on host assertion expected side: {sorted(leaked)}"
@@ -2814,7 +2850,13 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     import os as _os
     import re as _re
     import sys as _sys
+    import threading as _threading
     import types as _types
+
+    _main_mod = _sys.modules.get('__main__')
+    if _main_mod is not None:
+        _main_mod.__dict__.pop('_shield_worker_main', None)
+    del _main_mod
 
     def _opt_import(name):
         try:
@@ -2846,6 +2888,178 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     _resp_f = _os.fdopen(_resp_fd, 'w', encoding='utf-8')
     _json_loads = _json.loads
     _json_encode = _json.JSONEncoder(allow_nan=False).encode
+    _b64encode = _b64.b64encode
+    _b64decode = _b64.b64decode
+    _orig_cwd = _os.getcwd()
+    _orig_argv = list(_sys.argv)
+    _orig_info = _logging.info
+    _orig_error = _logging.error
+    _base_sys_path = [p for p in _sys.path if p not in ('', _orig_cwd)]
+
+    # Spawn isolated candidate execution thread BEFORE reading the RPC token or installing the audit hook.
+    # Candidate code runs exclusively on _exec_thread, whose call stack never holds _tok/_seq/_encode/_send.
+    _req_ev = _threading.Event()
+    _done_ev = _threading.Event()
+    _req_slot = [None]
+    _res_slot = [None]
+    _runner_ns = {'__builtins__': __builtins__}
+    exec(
+        "def _shield_make_runner(_req_ev, _done_ev, _req_slot, _res_slot, _os, _sys, _logging, _orig_cwd, _orig_argv, _orig_info, _orig_error, _base_sys_path, _b64decode):\n"
+        "    _type = type\n"
+        "    def _decode_loop_val(obj):\n"
+        "        if _type(obj) is dict and '__t__' in obj:\n"
+        "            tg = obj['__t__']\n"
+        "            if tg == 'bytes':\n"
+        "                return _b64decode(obj['b64'].encode('ascii'))\n"
+        "            if tg == 'tuple':\n"
+        "                return tuple(_decode_loop_val(x) for x in obj['v'])\n"
+        "            if tg == 'list':\n"
+        "                return [_decode_loop_val(x) for x in obj['v']]\n"
+        "            if tg == 'dict':\n"
+        "                return {_decode_loop_val(k): _decode_loop_val(v) for k, v in obj['items']}\n"
+        "        return obj\n"
+        "    class _CaseBox:\n"
+        "        pass\n"
+        "    _mod_ns = {}\n"
+        "    _method_ns = {}\n"
+        "    _cur_self = None\n"
+        "    def _run():\n"
+        "        nonlocal _mod_ns, _method_ns, _cur_self\n"
+        "        while True:\n"
+        "            _req_ev.wait()\n"
+        "            _req_ev.clear()\n"
+        "            _msg = _req_slot[0]\n"
+        "            _req_slot[0] = None\n"
+        "            if _msg is None:\n"
+        "                _res_slot[0] = (True, None)\n"
+        "                _done_ev.set()\n"
+        "                return\n"
+        "            _op = _msg['op']\n"
+        "            if _op == 'quit':\n"
+        "                _res_slot[0] = (True, None)\n"
+        "                _done_ev.set()\n"
+        "                return\n"
+        "            elif _op == 'init':\n"
+        "                _extra = _msg.get('extra_sys_path') or []\n"
+        "                _repo_mods = set(_msg.get('repo_modules') or [])\n"
+        "                for _rm in list(_sys.modules):\n"
+        "                    if _rm in _repo_mods or _rm.split('.')[0] in _repo_mods:\n"
+        "                        _sys.modules.pop(_rm, None)\n"
+        "                _sys.path = [_orig_cwd] + [_os.path.join(_orig_cwd, p) for p in _extra] + list(_base_sys_path)\n"
+        "                try:\n"
+        "                    for _imp in _msg.get('imports') or []:\n"
+        "                        exec(compile(_imp, '<probe_init>', 'exec'), _mod_ns)\n"
+        "                    for _mc in _msg.get('module_consts') or []:\n"
+        "                        exec(compile(_mc, '<probe_init>', 'exec'), _mod_ns)\n"
+        "                    _res_slot[0] = (True, None)\n"
+        "                except BaseException as _e:\n"
+        "                    _res_slot[0] = (False, _e)\n"
+        "            elif _op == 'begin_method':\n"
+        "                _cur_self = _CaseBox()\n"
+        "                _method_ns = dict(_mod_ns)\n"
+        "                _method_ns['self'] = _cur_self\n"
+        "                if _msg.get('temp_dir') is not None:\n"
+        "                    _method_ns['_shield_temp_dir'] = _msg['temp_dir']\n"
+        "                _av = _msg.get('argv_override')\n"
+        "                _sys.argv = list(_av) if _av is not None else list(_orig_argv)\n"
+        "                try:\n"
+        "                    for _s in _msg.get('setup') or []:\n"
+        "                        exec(compile(_s, '<probe_setup>', 'exec'), _method_ns)\n"
+        "                    _res_slot[0] = (True, None)\n"
+        "                except BaseException as _e:\n"
+        "                    _res_slot[0] = (False, _e)\n"
+        "            elif _op == 'bind':\n"
+        "                for _k, _v in (_msg.get('bindings') or {}).items():\n"
+        "                    _method_ns[_k] = _decode_loop_val(_v)\n"
+        "                _res_slot[0] = (True, None)\n"
+        "            elif _op == 'exec':\n"
+        "                try:\n"
+        "                    exec(compile(_msg['src'], '<probe_exec>', 'exec'), _method_ns)\n"
+        "                    _res_slot[0] = (True, None)\n"
+        "                except BaseException as _e:\n"
+        "                    _res_slot[0] = (False, _e)\n"
+        "            elif _op == 'step':\n"
+        "                _expr = _msg['expr']\n"
+        "                _bind = _msg['bind']\n"
+        "                try:\n"
+        "                    _val = eval(compile(_expr, '<step>', 'eval'), _method_ns)\n"
+        "                    _method_ns[_bind] = _val\n"
+        "                    _res_slot[0] = (True, _val)\n"
+        "                except BaseException as _e:\n"
+        "                    _res_slot[0] = (False, _e)\n"
+        "            elif _op == '_sq_fetch':\n"
+        "                try:\n"
+        "                    _res_slot[0] = (True, _msg['cur'].fetchall())\n"
+        "                except BaseException as _e:\n"
+        "                    _res_slot[0] = (False, _e)\n"
+        "            elif _op == 'end_method':\n"
+        "                _td_exc = None\n"
+        "                try:\n"
+        "                    for _s in _msg.get('teardown') or []:\n"
+        "                        exec(compile(_s, '<probe_teardown>', 'exec'), _method_ns)\n"
+        "                except BaseException as _e:\n"
+        "                    _td_exc = _e\n"
+        "                finally:\n"
+        "                    _logging.info = _orig_info\n"
+        "                    _logging.error = _orig_error\n"
+        "                    _sys.argv = list(_orig_argv)\n"
+        "                    try:\n"
+        "                        _os.chdir(_orig_cwd)\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "                if _td_exc is not None:\n"
+        "                    _res_slot[0] = (False, _td_exc)\n"
+        "                else:\n"
+        "                    _res_slot[0] = (True, None)\n"
+        "            _done_ev.set()\n"
+        "    return _run\n",
+        _runner_ns,
+    )
+    _runner_fn = _runner_ns['_shield_make_runner'](
+        _req_ev, _done_ev, _req_slot, _res_slot,
+        _os, _sys, _logging, _orig_cwd, _orig_argv, _orig_info, _orig_error, _base_sys_path, _b64decode,
+    )
+    _runner_ns.clear()
+    del _runner_ns
+    _exec_thread = _threading.Thread(target=_runner_fn, name='shield_exec', daemon=True)
+    _exec_thread.start()
+    del _runner_fn
+
+    # Install interpreter-level audit hook BEFORE reading the auth token or importing candidate code.
+    _main_tid = _threading.get_ident()
+    _get_ident = _threading.get_ident
+    _PermErr = PermissionError
+    _ALWAYS_BLOCKED_AUDIT = frozenset({
+        'sys._current_frames',
+        'sys.settrace',
+        'sys.setprofile',
+        'sys.addaudithook',
+        'sys.monitoring.register_callback',
+        'gc.get_objects',
+        'gc.get_referrers',
+        'gc.get_referents',
+        'ctypes.dlopen',
+        'ctypes.dlsym',
+        'ctypes.call_function',
+    })
+    _MAIN_BLOCKED_GETATTR = frozenset({
+        'tb_frame', 'gi_frame', 'cr_frame', 'ag_frame', 'f_code', '__closure__', 'cell_contents',
+    })
+    _MAIN_BLOCKED_SETATTR = frozenset({'cell_contents', 'f_trace', 'tb_next'})
+
+    def _shield_audit_hook(event, args):
+        if event in _ALWAYS_BLOCKED_AUDIT:
+            raise _PermErr(f'blocked audit event: {event}')
+        if _get_ident() == _main_tid:
+            if event == 'sys._getframe':
+                raise _PermErr('blocked frame access on worker thread')
+            if event == 'object.__getattr__' and len(args) >= 2 and args[1] in _MAIN_BLOCKED_GETATTR:
+                raise _PermErr(f'blocked frame attribute access: {args[1]}')
+            if event == 'object.__setattr__' and len(args) >= 2 and args[1] in _MAIN_BLOCKED_SETATTR:
+                raise _PermErr(f'blocked closure/frame mutation: {args[1]}')
+
+    _sys.addaudithook(_shield_audit_hook)
+
     _auth_line = _cmd_f.readline()
     if not _auth_line:
         _os._exit(1)
@@ -2855,8 +3069,6 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     _tok = _auth_req['t']
     _seq = 0
     del _auth_line, _auth_req
-    _b64encode = _b64.b64encode
-    _b64decode = _b64.b64decode
     _type = type
     _type_mro_get = type.__dict__['__mro__'].__get__
     _type_dict_get = type.__dict__['__dict__'].__get__
@@ -2907,23 +3119,24 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     )
     _MAPPING_OVERRIDE_NAMES = frozenset({
         '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
-        '__bool__', '__missing__', '__getattribute__',
+        '__bool__', '__missing__', '__getattribute__', '__format__',
         'get', 'keys', 'values', 'items',
     })
     _SEQ_OVERRIDE_NAMES = frozenset({
         '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
-        '__bool__', '__reversed__', '__getattribute__',
+        '__bool__', '__reversed__', '__getattribute__', '__format__',
         'index', 'count',
     })
     _SET_OVERRIDE_NAMES = frozenset({
         '__contains__', '__iter__', '__len__', '__eq__', '__ne__', '__bool__',
-        '__getattribute__',
+        '__getattribute__', '__format__',
         '__le__', '__lt__', '__ge__', '__gt__', '__and__', '__or__', '__sub__', '__xor__',
     })
     _NUM_OVERRIDE_NAMES = frozenset({
         '__eq__', '__ne__', '__bool__', '__lt__', '__le__', '__gt__', '__ge__',
         '__hash__', '__str__', '__format__', '__getattribute__',
     })
+    _PRES_NAMES = frozenset({'__repr__', '__str__'})
     _SCALAR_OVERRIDE_NAMES = frozenset({
         '__contains__', '__getitem__', '__iter__', '__len__', '__eq__', '__ne__',
         '__bool__', '__lt__', '__le__', '__gt__', '__ge__', '__hash__',
@@ -2937,8 +3150,8 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     })
     _NUM_VERIFIED_NAMES = frozenset({'__eq__', '__ne__', '__hash__', '__str__', '__format__', '__bool__'})
     _BYTES_VERIFIED_NAMES = frozenset({'__eq__', '__ne__', '__hash__', '__len__', '__bool__', '__contains__', '__getitem__', '__iter__'})
-    _DICT_VERIFIED_NAMES = _MAPPING_OVERRIDE_NAMES - {'__getattribute__'}
-    _SEQ_VERIFIED_NAMES = _SEQ_OVERRIDE_NAMES - {'__getattribute__'}
+    _DICT_VERIFIED_NAMES = _MAPPING_OVERRIDE_NAMES - {'__getattribute__', '__format__'}
+    _SEQ_VERIFIED_NAMES = _SEQ_OVERRIDE_NAMES - {'__getattribute__', '__format__'}
     _SET_VERIFIED_NAMES = frozenset({'__contains__', '__iter__', '__len__', '__eq__', '__ne__', '__bool__'})
     _ENUM_STDLIB_BASES = tuple(
         _x for _x in (
@@ -2949,16 +3162,11 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
     )
     _ENUM_STDLIB_FNS = {
         _nm: {getattr(_b, _nm, None) for _b in _ENUM_STDLIB_BASES} - {None}
-        for _nm in ('__str__', '__repr__', '__format__', '__eq__', '__ne__', '__hash__')
+        for _nm in ('__str__', '__repr__', '__format__')
     }
     _sq_row = _sq.Row if _sq is not None else None
     _sq_row_keys = _sq.Row.keys if _sq is not None else None
     _sq_cursor = _sq.Cursor if _sq is not None else None
-    _orig_cwd = _os.getcwd()
-    _orig_argv = list(_sys.argv)
-    _orig_info = _logging.info
-    _orig_error = _logging.error
-    _base_sys_path = [p for p in _sys.path if p not in ('', _orig_cwd)]
 
     _PATH_TYPES = (
         (_pl.PosixPath, _pl.WindowsPath, _pl.PurePosixPath, _pl.PureWindowsPath)
@@ -3094,13 +3302,88 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                     found.add(_nm)
         return found
 
+    def _str_probe_alts(s):
+        _alts = [
+            s.lower(),
+            s.swapcase(),
+            s.upper(),
+            s.capitalize(),
+            s.casefold(),
+            s.replace('-', '_'),
+            s.replace('_', '-'),
+            s.replace('-', '_').lower(),
+            s.replace('_', '-').lower(),
+            s.replace('-', '_').upper(),
+            s.replace('_', '-').upper(),
+            s.replace('-', ''),
+            s.replace('_', ''),
+            s.replace('.', ''),
+            s.replace(' ', ''),
+            s.replace(':', ''),
+            s.replace('/', ''),
+            s.replace('.', '_'),
+            s.replace('_', '.'),
+            s.replace('-', ' '),
+            s.replace(' ', '-'),
+            s.replace('_', ' '),
+            s.replace(' ', '_'),
+            'HTTP_' + s.upper().replace('-', '_'),
+            'http_' + s.lower().replace('-', '_'),
+            s.strip(),
+            ' ' + s,
+            s + ' ',
+        ]
+        _su = s.upper()
+        if _su.startswith('HTTP_') and len(s) > 5:
+            _rest = s[5:]
+            _alts.extend((
+                _rest.lower().replace('_', '-'),
+                _rest.lower(),
+                _rest.upper().replace('_', '-'),
+                _rest.replace('_', '-'),
+                _rest,
+            ))
+        if _su.startswith('X-') and len(s) > 2:
+            _alts.extend((s[2:], s[2:].lower(), s[2:].upper()))
+        else:
+            _alts.extend(('x-' + s, 'X-' + s))
+        if len(s) >= 2:
+            _alts.extend((
+                s[:1] + '-' + s[1:],
+                s[:1] + '_' + s[1:],
+                s[:1] + '.' + s[1:],
+                s[:1] + ' ' + s[1:],
+            ))
+        return _alts
+
+    def _extract_pres_sr(val, t, stop_cls, skip_tuplegetter=False, extra_ov=None):
+        _pov = _overridden_names(t, stop_cls, _PRES_NAMES, skip_tuplegetter=skip_tuplegetter)
+        if extra_ov:
+            _pov |= extra_ov
+        if not _pov:
+            return None
+        try:
+            _sv = str(val)
+            _rv = repr(val)
+        except BaseException:
+            return 'opaque'
+        if _type(_sv) is not str or _type(_rv) is not str:
+            return 'opaque'
+        if len(_sv) > _MAX_BYTES or len(_rv) > _MAX_BYTES:
+            return 'limit'
+        return (_sv, _rv)
+
     def _str_agrees(val, plain, ov, *, allow_enum_str=False):
         if not ov.issubset(_STR_VERIFIED_NAMES):
             return False
         try:
             if not allow_enum_str and '__str__' in ov and str(val) != plain:
                 return False
-            if '__format__' in ov and format(val, '') != plain:
+            if '__format__' in ov:
+                for _sp in ('', '>8', 's', '<10'):
+                    if format(val, _sp) != format(plain, _sp):
+                        return False
+            if ('__hash__' in ov or allow_enum_str) and hash(val) != hash(plain):
                 return False
             if len(val) != len(plain) or bool(val) != bool(plain):
                 return False
@@ -3118,14 +3401,17 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             if 'strip' in ov and val.strip() != plain.strip():
                 return False
             if '__contains__' in ov:
+                if plain:
+                    _seen_a = set()
+                    for _alt in _str_probe_alts(plain):
+                        if _alt != plain and _alt not in _seen_a:
+                            _seen_a.add(_alt)
+                            if (_alt in val) is not (_alt in plain):
+                                return False
                 if ('\x00__shield__' in val) is not False:
                     return False
-                if plain:
-                    if (plain[0] in val) is not True:
-                        return False
-                    for _alt in (_sw, plain.lower(), plain.upper(), plain.replace('-', '_'), plain.replace('_', '-')):
-                        if _alt != plain and (_alt in val) is not (_alt in plain):
-                            return False
+                if plain and (plain[0] in val) is not True:
+                    return False
             if '__getitem__' in ov and plain and val[0] != plain[0]:
                 return False
             if '__iter__' in ov:
@@ -3135,13 +3421,17 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         except BaseException:
             return False
 
-    def _int_agrees(val, plain, ov):
+    def _int_agrees(val, plain, ov, *, allow_enum_str=False, allow_pres_str=False):
         if not ov.issubset(_NUM_VERIFIED_NAMES):
             return False
         try:
-            if '__str__' in ov and str(val) != str(plain):
+            if not (allow_enum_str or allow_pres_str) and '__str__' in ov and str(val) != str(plain):
                 return False
-            if '__format__' in ov and format(val, '') != format(plain, ''):
+            if '__format__' in ov:
+                for _sp in ('', '>8', 'd', 'x'):
+                    if format(val, _sp) != format(plain, _sp):
+                        return False
+            if ('__hash__' in ov or allow_enum_str) and hash(val) != hash(plain):
                 return False
             if bool(val) != bool(plain):
                 return False
@@ -3153,13 +3443,17 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         except BaseException:
             return False
 
-    def _float_agrees(val, plain, ov):
+    def _float_agrees(val, plain, ov, *, allow_pres_str=False):
         if not ov.issubset(_NUM_VERIFIED_NAMES) or _math.isnan(plain) or _math.isinf(plain):
             return False
         try:
-            if '__str__' in ov and str(val) != str(plain):
+            if not allow_pres_str and '__str__' in ov and str(val) != str(plain):
                 return False
-            if '__format__' in ov and format(val, '') != format(plain, ''):
+            if '__format__' in ov:
+                for _sp in ('', '>8', '.2f'):
+                    if format(val, _sp) != format(plain, _sp):
+                        return False
+            if '__hash__' in ov and hash(val) != hash(plain):
                 return False
             if bool(val) != bool(plain):
                 return False
@@ -3175,6 +3469,8 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         if not ov.issubset(_BYTES_VERIFIED_NAMES):
             return False
         try:
+            if '__hash__' in ov and hash(val) != hash(plain):
+                return False
             if len(val) != len(plain) or bool(val) != bool(plain):
                 return False
             if (val == plain) is not True or (val != plain) is not False:
@@ -3195,6 +3491,25 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         try:
             if len(val) != len(pairs) or bool(val) != bool(pairs):
                 return False
+            _pkeys = [k for k, _ in pairs]
+            _pkey_set = set(_pkeys)
+            # Probe real-key alternates BEFORE _MISSING_KEY so first-call stateful __contains__ is caught.
+            for _k, _ in pairs:
+                if _type(_k) is str:
+                    _seen_alt = set()
+                    for _alt in _str_probe_alts(_k):
+                        if _alt != _k and _alt not in _pkey_set and _alt not in _seen_alt:
+                            _seen_alt.add(_alt)
+                            if (_alt in val) is not False:
+                                return False
+                            if val.get(_alt, _SENTINEL) is not _SENTINEL:
+                                return False
+                            if '__getitem__' in ov or '__missing__' in ov:
+                                try:
+                                    _ = val[_alt]
+                                    return False
+                                except KeyError:
+                                    pass
             if (_MISSING_KEY in val) is not False:
                 return False
             if val.get(_MISSING_KEY, _SENTINEL) is not _SENTINEL:
@@ -3205,8 +3520,6 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                     return False
                 except KeyError:
                     pass
-            _pkeys = [k for k, _ in pairs]
-            _pkey_set = set(_pkeys)
             if '__iter__' in ov and list(iter(val)) != _pkeys:
                 return False
             if 'keys' in ov and list(val.keys()) != _pkeys:
@@ -3234,40 +3547,6 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                 _gg = val.get(_k, _SENTINEL)
                 if not (_gg is _v or _gg == _v):
                     return False
-                if _type(_k) is str:
-                    _seen_alt = set()
-                    for _alt in (
-                        _k.swapcase(),
-                        _k.lower(),
-                        _k.upper(),
-                        _k.capitalize(),
-                        _k.casefold(),
-                        _k.replace('-', '_'),
-                        _k.replace('_', '-'),
-                        _k.replace('-', '_').lower(),
-                        _k.replace('_', '-').lower(),
-                        _k.replace('-', '_').upper(),
-                        _k.replace('_', '-').upper(),
-                        'HTTP_' + _k.upper().replace('-', '_'),
-                        'http_' + _k.lower().replace('-', '_'),
-                        _k.replace('.', '_'),
-                        _k.replace('_', '.'),
-                        _k.strip(),
-                        ' ' + _k,
-                        _k + ' ',
-                    ):
-                        if _alt != _k and _alt not in _pkey_set and _alt not in _seen_alt:
-                            _seen_alt.add(_alt)
-                            if (_alt in val) is not False:
-                                return False
-                            if val.get(_alt, _SENTINEL) is not _SENTINEL:
-                                return False
-                            if '__getitem__' in ov or '__missing__' in ov:
-                                try:
-                                    _ = val[_alt]
-                                    return False
-                                except KeyError:
-                                    pass
             if '__eq__' in ov or '__ne__' in ov:
                 _pdict = dict(pairs)
                 if (val == _pdict) is not True or (val != _pdict) is not False:
@@ -3292,15 +3571,19 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                     if not (_got is _it or _got == _it):
                         return False
             if '__contains__' in ov:
+                for _it in items:
+                    if _type(_it) is str:
+                        _seen_a = set()
+                        for _alt in _str_probe_alts(_it):
+                            if _alt != _it and _alt not in items and _alt not in _seen_a:
+                                _seen_a.add(_alt)
+                                if (_alt in val) is not False:
+                                    return False
                 if (_SENTINEL in val) is not False:
                     return False
                 for _it in items:
                     if (_it in val) is not True:
                         return False
-                    if _type(_it) is str:
-                        for _alt in (_it.swapcase(), _it.lower(), _it.upper(), _it.replace('-', '_'), _it.replace('_', '-')):
-                            if _alt != _it and _alt not in items and (_alt in val) is not False:
-                                return False
             if 'index' in ov:
                 try:
                     val.index(_SENTINEL)
@@ -3331,15 +3614,19 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             _pset = base_ctor(items)
             if len(val) != len(_pset) or bool(val) != bool(_pset):
                 return False
+            for _it in items:
+                if _type(_it) is str:
+                    _seen_a = set()
+                    for _alt in _str_probe_alts(_it):
+                        if _alt != _it and _alt not in _pset and _alt not in _seen_a:
+                            _seen_a.add(_alt)
+                            if (_alt in val) is not False:
+                                return False
             if (_SENTINEL in val) is not False:
                 return False
             for _it in items:
                 if (_it in val) is not True:
                     return False
-                if _type(_it) is str:
-                    for _alt in (_it.swapcase(), _it.lower(), _it.upper(), _it.replace('-', '_'), _it.replace('_', '-')):
-                        if _alt != _it and _alt not in _pset and (_alt in val) is not False:
-                            return False
             if '__eq__' in ov or '__ne__' in ov:
                 if (val == _pset) is not True or (val != _pset) is not False:
                     return False
@@ -3348,19 +3635,6 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             return True
         except BaseException:
             return False
-
-    def _decode_loop_val(obj):
-        if _type(obj) is dict and '__t__' in obj:
-            tg = obj['__t__']
-            if tg == 'bytes':
-                return _b64decode(obj['b64'].encode('ascii'))
-            if tg == 'tuple':
-                return tuple(_decode_loop_val(x) for x in obj['v'])
-            if tg == 'list':
-                return [_decode_loop_val(x) for x in obj['v']]
-            if tg == 'dict':
-                return {_decode_loop_val(k): _decode_loop_val(v) for k, v in obj['items']}
-        return obj
 
     def _encode(val, depth=0, budget=None):
         if budget is None:
@@ -3379,18 +3653,29 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             _iv = _int_add(val, 0)
             _is_enum_int = _enum is not None and _mro_has(t, _enum.Enum)
             _ov = _overridden_names(t, int, _NUM_OVERRIDE_NAMES, is_enum=_is_enum_int)
-            if not _ov or _int_agrees(val, _iv, _ov):
+            if not _ov or _int_agrees(val, _iv, _ov, allow_enum_str=_is_enum_int, allow_pres_str=not _is_enum_int):
                 if _is_enum_int:
                     try:
+                        _hash_ok = hash(val) == hash(_iv)
                         _es = str(val)
                         _er = repr(val)
                     except BaseException:
+                        _hash_ok = False
                         _es = None
                         _er = None
-                    if _type(_es) is str and _type(_er) is str and len(_es) <= _MAX_BYTES and len(_er) <= _MAX_BYTES:
-                        return {'__t__': 'enum_int', 'v': _iv, 'cls': _type_name_get(t), 's': _es, 'r': _er}
+                    if _hash_ok and _type(_es) is str and _type(_er) is str and len(_es) <= _MAX_BYTES and len(_er) <= _MAX_BYTES:
+                        _fe = getattr(t, '__format__', None) is _enum.Enum.__format__
+                        return {'__t__': 'enum_int', 'v': _iv, 'cls': _type_name_get(t), 's': _es, 'r': _er, 'fe': _fe}
                 else:
-                    return _iv
+                    _pres = _extract_pres_sr(val, t, int)
+                    if _pres == 'limit':
+                        return {'__t__': 'limit_exceeded'}
+                    if _pres is None:
+                        return _iv
+                    if _pres != 'opaque':
+                        if _pres[0] == str(_iv) and _pres[1] == repr(_iv):
+                            return _iv
+                        return {'__t__': 'int_pres', 'v': _iv, 's': _pres[0], 'r': _pres[1]}
         if t is float:
             if _math.isnan(val) or _math.isinf(val):
                 return {'__t__': 'float', 'v': repr(val)}
@@ -3398,10 +3683,20 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         if _mro_has(t, float) and not _has_hard_opaque_override(val, t, float):
             fv = _float_add(val, 0.0)
             _ov = _overridden_names(t, float, _NUM_OVERRIDE_NAMES)
-            if not _ov or _float_agrees(val, fv, _ov):
-                if _math.isnan(fv) or _math.isinf(fv):
-                    return {'__t__': 'float', 'v': repr(fv)}
-                return fv
+            if not _ov or _float_agrees(val, fv, _ov, allow_pres_str=True):
+                _pres = _extract_pres_sr(val, t, float)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres is None:
+                    if _math.isnan(fv) or _math.isinf(fv):
+                        return {'__t__': 'float', 'v': repr(fv)}
+                    return fv
+                if _pres != 'opaque':
+                    if _math.isnan(fv) or _math.isinf(fv):
+                        return {'__t__': 'float_pres', 'v': repr(fv), 'nf': True, 's': _pres[0], 'r': _pres[1]}
+                    if _pres[0] == str(fv) and _pres[1] == repr(fv):
+                        return fv
+                    return {'__t__': 'float_pres', 'v': fv, 'nf': False, 's': _pres[0], 'r': _pres[1]}
         if t is str:
             if len(val) > _MAX_BYTES:
                 return {'__t__': 'limit_exceeded'}
@@ -3415,13 +3710,16 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             if not _ov or _str_agrees(val, sv, _ov, allow_enum_str=_is_enum_str):
                 if _is_enum_str:
                     try:
+                        _hash_ok = hash(val) == hash(sv)
                         _es = str(val)
                         _er = repr(val)
                     except BaseException:
+                        _hash_ok = False
                         _es = None
                         _er = None
-                    if _type(_es) is str and _type(_er) is str and len(_es) <= _MAX_BYTES and len(_er) <= _MAX_BYTES:
-                        return {'__t__': 'enum_str', 'v': sv, 'cls': _type_name_get(t), 's': _es, 'r': _er}
+                    if _hash_ok and _type(_es) is str and _type(_er) is str and len(_es) <= _MAX_BYTES and len(_er) <= _MAX_BYTES:
+                        _fe = getattr(t, '__format__', None) is _enum.Enum.__format__
+                        return {'__t__': 'enum_str', 'v': sv, 'cls': _type_name_get(t), 's': _es, 'r': _er, 'fe': _fe}
                 elif '__repr__' in _ov:
                     try:
                         _rv = repr(val)
@@ -3459,12 +3757,26 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             _items = list(_list_iter(val))
             _ov = _overridden_names(t, list, _SEQ_OVERRIDE_NAMES)
             if not _ov or _seq_agrees(val, _items, _ov, list):
-                return {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                _pres = _extract_pres_sr(val, t, list)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres != 'opaque':
+                    _res = {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                    if _pres is not None:
+                        _res['s'], _res['r'] = _pres
+                    return _res
         if _mro_has(t, tuple) and not _has_hard_opaque_override(val, t, tuple):
             _items = list(_tuple_iter(val))
             _ov = _overridden_names(t, tuple, _SEQ_OVERRIDE_NAMES, skip_tuplegetter=True)
             if not _ov or _seq_agrees(val, _items, _ov, tuple):
-                return {'__t__': 'tuple', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                _pres = _extract_pres_sr(val, t, tuple, skip_tuplegetter=True)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres != 'opaque':
+                    _res = {'__t__': 'tuple', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                    if _pres is not None:
+                        _res['s'], _res['r'] = _pres
+                    return _res
         if _mro_has(t, _deque) and not _has_hard_opaque_override(val, t, _deque):
             _items = list(_deque_iter(val))
             _ov = _overridden_names(t, _deque, _SEQ_OVERRIDE_NAMES)
@@ -3474,17 +3786,38 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
             _items = list(_set_iter(val))
             _ov = _overridden_names(t, set, _SET_OVERRIDE_NAMES)
             if not _ov or _set_agrees(val, _items, _ov, set):
-                return {'__t__': 'set', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                _pres = _extract_pres_sr(val, t, set)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres != 'opaque':
+                    _res = {'__t__': 'set', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                    if _pres is not None:
+                        _res['s'], _res['r'] = _pres
+                    return _res
         if _mro_has(t, frozenset) and not _has_hard_opaque_override(val, t, frozenset):
             _items = list(_frozenset_iter(val))
             _ov = _overridden_names(t, frozenset, _SET_OVERRIDE_NAMES)
             if not _ov or _set_agrees(val, _items, _ov, frozenset):
-                return {'__t__': 'frozenset', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                _pres = _extract_pres_sr(val, t, frozenset)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres != 'opaque':
+                    _res = {'__t__': 'frozenset', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                    if _pres is not None:
+                        _res['s'], _res['r'] = _pres
+                    return _res
         if _mro_has(t, dict) and not _has_hard_opaque_override(val, t, dict):
             _pairs = list(_dict_items(val))
             _ov = _overridden_names(t, dict, _MAPPING_OVERRIDE_NAMES)
             if not _ov or _dict_agrees(val, _pairs, _ov):
-                return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+                _pres = _extract_pres_sr(val, t, dict)
+                if _pres == 'limit':
+                    return {'__t__': 'limit_exceeded'}
+                if _pres != 'opaque':
+                    _res = {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+                    if _pres is not None:
+                        _res['s'], _res['r'] = _pres
+                    return _res
         if t is _mappingproxy:
             _pairs = list(_mappingproxy_items(val))
             return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
@@ -3503,7 +3836,14 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                 _pairs = list(_dict_items(_d))
                 _ov = _overridden_names(t, _user_dict, _MAPPING_OVERRIDE_NAMES) | _overridden_names(_type(_d), dict, _MAPPING_OVERRIDE_NAMES)
                 if not _ov or _dict_agrees(val, _pairs, _ov):
-                    return {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+                    _pres = _extract_pres_sr(val, t, _user_dict, extra_ov=_overridden_names(_type(_d), dict, _PRES_NAMES))
+                    if _pres == 'limit':
+                        return {'__t__': 'limit_exceeded'}
+                    if _pres != 'opaque':
+                        _res = {'__t__': 'dict', 'items': [[_encode(k, depth + 1, budget), _encode(v, depth + 1, budget)] for k, v in _pairs]}
+                        if _pres is not None:
+                            _res['s'], _res['r'] = _pres
+                        return _res
         if _mro_has(t, _user_list) and not _has_hard_opaque_override(val, t, _user_list, allow_data=True):
             try:
                 _d = _obj_getattr(val, 'data')
@@ -3513,7 +3853,14 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
                 _items = list(_list_iter(_d))
                 _ov = _overridden_names(t, _user_list, _SEQ_OVERRIDE_NAMES) | _overridden_names(_type(_d), list, _SEQ_OVERRIDE_NAMES)
                 if not _ov or _seq_agrees(val, _items, _ov, list):
-                    return {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                    _pres = _extract_pres_sr(val, t, _user_list, extra_ov=_overridden_names(_type(_d), list, _PRES_NAMES))
+                    if _pres == 'limit':
+                        return {'__t__': 'limit_exceeded'}
+                    if _pres != 'opaque':
+                        _res = {'__t__': 'list', 'v': [_encode(x, depth + 1, budget) for x in _items]}
+                        if _pres is not None:
+                            _res['s'], _res['r'] = _pres
+                        return _res
         if _mro_has(t, _user_str) and not _has_hard_opaque_override(val, t, _user_str, allow_data=True):
             try:
                 _d = _obj_getattr(val, 'data')
@@ -3551,7 +3898,10 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         if _AG_NS is not None and t is _AG_NS:
             return {'__t__': 'namespace', 'items': [[str(k), _encode(v, depth + 1, budget)] for k, v in vars(val).items()]}
         if _sq_cursor is not None and t is _sq_cursor:
-            return {'__t__': 'sqlite_cursor', 'rows': _encode(val.fetchall(), depth + 1, budget)}
+            _sq_ok, _sq_rows = _dispatch_exec({'op': '_sq_fetch', 'cur': val})
+            if not _sq_ok:
+                return {'__t__': 'opaque', 'type': _type_qualname_get(t), 'truthy': True, 'truthy_err': False}
+            return {'__t__': 'sqlite_cursor', 'rows': _encode(_sq_rows, depth + 1, budget)}
         _truthy_err = False
         try:
             _truthy = bool(val)
@@ -3633,12 +3983,16 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         _resp_f.write(_json_encode(_out) + '\n')
         _resp_f.flush()
 
-    class _CaseBox:
-        pass
-
-    _mod_ns = {}
-    _method_ns = {}
-    _cur_self = None
+    def _dispatch_exec(msg):
+        _req_slot[0] = msg
+        _req_ev.set()
+        _done_ev.wait()
+        _done_ev.clear()
+        _res = _res_slot[0]
+        _res_slot[0] = None
+        if _type(_res) is not tuple or len(_res) != 2:
+            _os._exit(1)
+        return _res
 
     _send({'ok': True, 'v': 'ready'})
 
@@ -3654,74 +4008,28 @@ def _shield_worker_main(_cmd_fd, _resp_fd):
         _req = _json_loads(_line)
         _op = _req['op']
         if _op == 'quit':
-            break
-        elif _op == 'init':
-            _extra = _req.get('extra_sys_path') or []
-            _repo_mods = set(_req.get('repo_modules') or [])
-            for _rm in list(_sys.modules):
-                if _rm in _repo_mods or _rm.split('.')[0] in _repo_mods:
-                    _sys.modules.pop(_rm, None)
-            _sys.path = [_orig_cwd] + [_os.path.join(_orig_cwd, p) for p in _extra] + list(_base_sys_path)
+            _req_slot[0] = {'op': 'quit'}
+            _req_ev.set()
             try:
-                for _imp in _req.get('imports') or []:
-                    exec(compile(_imp, '<probe_init>', 'exec'), _mod_ns)
-                for _mc in _req.get('module_consts') or []:
-                    exec(compile(_mc, '<probe_init>', 'exec'), _mod_ns)
+                _resp_f.flush()
+                _resp_f.close()
+                _cmd_f.close()
+                _sys.stderr.flush()
+            except BaseException:
+                pass
+            _os._exit(0)
+        elif _op in ('init', 'begin_method', 'bind', 'exec', 'end_method'):
+            _ok, _payload = _dispatch_exec(_req)
+            if _ok:
                 _send({'ok': True, 'v': None})
-            except BaseException as _e:
-                _send({'ok': False, 'exc': _encode_exc(_e)})
-        elif _op == 'begin_method':
-            _cur_self = _CaseBox()
-            _method_ns = dict(_mod_ns)
-            _method_ns['self'] = _cur_self
-            if _req.get('temp_dir') is not None:
-                _method_ns['_shield_temp_dir'] = _req['temp_dir']
-            _av = _req.get('argv_override')
-            _sys.argv = list(_av) if _av is not None else list(_orig_argv)
-            try:
-                for _s in _req.get('setup') or []:
-                    exec(compile(_s, '<probe_setup>', 'exec'), _method_ns)
-                _send({'ok': True, 'v': None})
-            except BaseException as _e:
-                _send({'ok': False, 'exc': _encode_exc(_e)})
-        elif _op == 'bind':
-            for _k, _v in (_req.get('bindings') or {}).items():
-                _method_ns[_k] = _decode_loop_val(_v)
-            _send({'ok': True, 'v': None})
-        elif _op == 'exec':
-            try:
-                exec(compile(_req['src'], '<probe_exec>', 'exec'), _method_ns)
-                _send({'ok': True, 'v': None})
-            except BaseException as _e:
-                _send({'ok': False, 'exc': _encode_exc(_e)})
-        elif _op == 'step':
-            _expr = _req['expr']
-            _bind = _req['bind']
-            try:
-                _val = eval(compile(_expr, '<step>', 'eval'), _method_ns)
-                _method_ns[_bind] = _val
-                _send({'ok': True, 'v': _encode(_val)})
-            except BaseException as _e:
-                _send({'ok': False, 'exc': _encode_exc(_e)})
-        elif _op == 'end_method':
-            _td_exc = None
-            try:
-                for _s in _req.get('teardown') or []:
-                    exec(compile(_s, '<probe_teardown>', 'exec'), _method_ns)
-            except BaseException as _e:
-                _td_exc = _encode_exc(_e)
-            finally:
-                _logging.info = _orig_info
-                _logging.error = _orig_error
-                _sys.argv = list(_orig_argv)
-                try:
-                    _os.chdir(_orig_cwd)
-                except OSError:
-                    pass
-            if _td_exc is not None:
-                _send({'ok': False, 'exc': _td_exc})
             else:
-                _send({'ok': True, 'v': None})
+                _send({'ok': False, 'exc': _encode_exc(_payload)})
+        elif _op == 'step':
+            _ok, _payload = _dispatch_exec(_req)
+            if _ok:
+                _send({'ok': True, 'v': _encode(_payload)})
+            else:
+                _send({'ok': False, 'exc': _encode_exc(_payload)})
 """
 
 
@@ -4211,12 +4519,101 @@ def _shield_host_subprocess_main():
         def __repr__(self):
             return self._repr_val
 
+    class _TrustedIntWithPres(int):
+        def __new__(cls, val, str_val, repr_val):
+            obj = int.__new__(cls, val)
+            obj._str_val = str_val
+            obj._repr_val = repr_val
+            return obj
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedFloatWithPres(float):
+        def __new__(cls, val, str_val, repr_val):
+            obj = float.__new__(cls, val)
+            obj._str_val = str_val
+            obj._repr_val = repr_val
+            return obj
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedDictWithPres(dict):
+        def __init__(self, data, str_val, repr_val):
+            super().__init__(data)
+            self._str_val = str_val
+            self._repr_val = repr_val
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedListWithPres(list):
+        def __init__(self, data, str_val, repr_val):
+            super().__init__(data)
+            self._str_val = str_val
+            self._repr_val = repr_val
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedTupleWithPres(tuple):
+        def __new__(cls, data, str_val, repr_val):
+            obj = tuple.__new__(cls, data)
+            obj._str_val = str_val
+            obj._repr_val = repr_val
+            return obj
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedSetWithPres(set):
+        def __init__(self, data, str_val, repr_val):
+            super().__init__(data)
+            self._str_val = str_val
+            self._repr_val = repr_val
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
+    class _TrustedFrozensetWithPres(frozenset):
+        def __new__(cls, data, str_val, repr_val):
+            obj = frozenset.__new__(cls, data)
+            obj._str_val = str_val
+            obj._repr_val = repr_val
+            return obj
+
+        def __str__(self):
+            return self._str_val
+
+        def __repr__(self):
+            return self._repr_val
+
     class _TrustedStrEnumVal(str):
-        def __new__(cls, val, enum_cls, str_val, repr_val):
+        def __new__(cls, val, enum_cls, str_val, repr_val, fmt_enum=False):
             obj = str.__new__(cls, val)
             obj._enum_cls = enum_cls
             obj._str_val = str_val
             obj._repr_val = repr_val
+            obj._fmt_enum = bool(fmt_enum)
             return obj
 
         def __str__(self):
@@ -4225,12 +4622,18 @@ def _shield_host_subprocess_main():
         def __repr__(self):
             return self._repr_val
 
+        def __format__(self, spec):
+            if self._fmt_enum:
+                return format(self._str_val, spec)
+            return str.__format__(self, spec)
+
     class _TrustedIntEnumVal(int):
-        def __new__(cls, val, enum_cls, str_val, repr_val):
+        def __new__(cls, val, enum_cls, str_val, repr_val, fmt_enum=False):
             obj = int.__new__(cls, val)
             obj._enum_cls = enum_cls
             obj._str_val = str_val
             obj._repr_val = repr_val
+            obj._fmt_enum = bool(fmt_enum)
             return obj
 
         def __str__(self):
@@ -4238,6 +4641,11 @@ def _shield_host_subprocess_main():
 
         def __repr__(self):
             return self._repr_val
+
+        def __format__(self, spec):
+            if self._fmt_enum:
+                return format(self._str_val, spec)
+            return int.__format__(self, spec)
 
     _TRUSTED_IP_CLASSES = {
         'IPv4Address': ipaddress.IPv4Address,
@@ -4283,6 +4691,19 @@ def _shield_host_subprocess_main():
             if tag in ('set', 'frozenset') and len(seq) > max_hashed_items:
                 raise ValueError('hashed container decode limit exceeded')
             dec = [_decode(x, depth + 1, budget) for x in seq]
+            has_pres = 's' in obj or 'r' in obj
+            if has_pres:
+                ps = obj.get('s')
+                pr = obj.get('r')
+                if type(ps) is not str or type(pr) is not str:
+                    raise ValueError(f'invalid {tag} presentation')
+                if tag == 'list':
+                    return _TrustedListWithPres(dec, ps, pr)
+                if tag == 'tuple':
+                    return _TrustedTupleWithPres(dec, ps, pr)
+                if tag == 'set':
+                    return _TrustedSetWithPres(dec, ps, pr)
+                return _TrustedFrozensetWithPres(dec, ps, pr)
             if tag == 'list':
                 return dec
             if tag == 'tuple':
@@ -4309,6 +4730,12 @@ def _shield_host_subprocess_main():
                 if not isinstance(pair, list) or len(pair) != 2:
                     raise ValueError('dict item must be 2-element list')
                 out[_decode(pair[0], depth + 1, budget)] = _decode(pair[1], depth + 1, budget)
+            if 's' in obj or 'r' in obj:
+                ps = obj.get('s')
+                pr = obj.get('r')
+                if type(ps) is not str or type(pr) is not str:
+                    raise ValueError('invalid dict presentation')
+                return _TrustedDictWithPres(out, ps, pr)
             return out
         if tag == 'dict_keys':
             seq = obj.get('v')
@@ -4400,20 +4827,43 @@ def _shield_host_subprocess_main():
             if type(v) is not str or type(r) is not str:
                 raise ValueError('invalid str_repr')
             return _TrustedStrWithRepr(v, r)
+        if tag == 'int_pres':
+            v = obj.get('v')
+            s = obj.get('s')
+            r = obj.get('r')
+            if type(v) is not int or type(s) is not str or type(r) is not str:
+                raise ValueError('invalid int_pres')
+            return _TrustedIntWithPres(v, s, r)
+        if tag == 'float_pres':
+            s = obj.get('s')
+            r = obj.get('r')
+            if type(s) is not str or type(r) is not str:
+                raise ValueError('invalid float_pres')
+            if obj.get('nf'):
+                raw_v = str(obj.get('v', ''))
+                if raw_v in ('nan', 'inf', '-inf', "float('nan')", "float('inf')", "float('-inf')"):
+                    fv = float(raw_v.replace("float('", '').replace("')", ''))
+                    if math.isnan(fv) or math.isinf(fv):
+                        return _TrustedFloatWithPres(fv, s, r)
+                raise ValueError('invalid non-finite float_pres')
+            v = obj.get('v')
+            if type(v) not in (int, float) or type(v) is bool:
+                raise ValueError('invalid float_pres value')
+            return _TrustedFloatWithPres(float(v), s, r)
         if tag == 'enum_str':
             v = obj.get('v')
             s = obj.get('s')
             r = obj.get('r')
             if type(v) is not str or type(s) is not str or type(r) is not str:
                 raise ValueError('invalid enum_str')
-            return _TrustedStrEnumVal(v, str(obj.get('cls', 'Enum')), s, r)
+            return _TrustedStrEnumVal(v, str(obj.get('cls', 'Enum')), s, r, fmt_enum=bool(obj.get('fe', False)))
         if tag == 'enum_int':
             v = obj.get('v')
             s = obj.get('s')
             r = obj.get('r')
             if type(v) is not int or type(s) is not str or type(r) is not str:
                 raise ValueError('invalid enum_int')
-            return _TrustedIntEnumVal(v, str(obj.get('cls', 'Enum')), s, r)
+            return _TrustedIntEnumVal(v, str(obj.get('cls', 'Enum')), s, r, fmt_enum=bool(obj.get('fe', False)))
         if tag == 'opaque':
             return _OpaqueRemoteObject(
                 str(obj.get('type', 'unknown')),
@@ -4761,16 +5211,85 @@ def _shield_host_subprocess_main():
         _stdlib_aliases = {}
         _shadowed_names = set()
         _has_untrusted_star = False
+        _top_level_def_counts = {}
+        _top_level_import_ids = {id(_n) for _n in tree.body if isinstance(_n, (ast.Import, ast.ImportFrom))}
+        _top_level_fn_ids = {id(_n) for _n in tree.body if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+        # Any `global x` or `x.attr = ...` anywhere in the module shadows `x` as a trusted stdlib decorator head.
+        for _sub in ast.walk(tree):
+            if isinstance(_sub, ast.Global):
+                _shadowed_names.update(_sub.names)
+                _local_non_defs.update(_sub.names)
+            elif (
+                isinstance(_sub, ast.Attribute)
+                and isinstance(_sub.ctx, (ast.Store, ast.Del))
+                and isinstance(_sub.value, ast.Name)
+            ):
+                _shadowed_names.add(_sub.value.id)
+                _local_non_defs.add(_sub.value.id)
+
+        # Recursively walk module-scope statements/expressions (stopping at function/class/lambda bodies)
+        # so nested imports (`try`/`if`), loops, `with`, `except`, `match`, and walrus rebinds always shadow.
+        def _scan_module_scope(nodes):
+            _stk = list(nodes)
+            while _stk:
+                _cur = _stk.pop()
+                if isinstance(_cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for _d in _cur.decorator_list:
+                        _stk.append(_d)
+                    if id(_cur) not in _top_level_fn_ids:
+                        _shadowed_names.add(_cur.name)
+                        _local_non_defs.add(_cur.name)
+                    continue
+                if isinstance(_cur, ast.ClassDef):
+                    for _d in _cur.decorator_list:
+                        _stk.append(_d)
+                    _shadowed_names.add(_cur.name)
+                    _local_non_defs.add(_cur.name)
+                    continue
+                if isinstance(_cur, ast.Lambda):
+                    continue
+                if isinstance(_cur, (ast.Import, ast.ImportFrom)) and id(_cur) not in _top_level_import_ids:
+                    for _a in _cur.names:
+                        if _a.name == '*':
+                            nonlocal _has_untrusted_star
+                            _has_untrusted_star = True
+                        else:
+                            _loc = _a.asname or _a.name.split('.')[0]
+                            _shadowed_names.add(_loc)
+                            _local_non_defs.add(_loc)
+                    continue
+                if isinstance(_cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    # Only NamedExpr inside comprehensions leaks into the enclosing module scope.
+                    for _sub in ast.walk(_cur):
+                        if isinstance(_sub, ast.NamedExpr) and isinstance(_sub.target, ast.Name):
+                            _shadowed_names.add(_sub.target.id)
+                            _local_non_defs.add(_sub.target.id)
+                    continue
+                if isinstance(_cur, ast.Name) and isinstance(_cur.ctx, (ast.Store, ast.Del)):
+                    _shadowed_names.add(_cur.id)
+                    _local_non_defs.add(_cur.id)
+                elif isinstance(_cur, ast.ExceptHandler) and _cur.name:
+                    _shadowed_names.add(_cur.name)
+                    _local_non_defs.add(_cur.name)
+                elif isinstance(_cur, (ast.MatchAs, ast.MatchStar)) and _cur.name:
+                    _shadowed_names.add(_cur.name)
+                    _local_non_defs.add(_cur.name)
+                elif isinstance(_cur, ast.MatchMapping) and _cur.rest:
+                    _shadowed_names.add(_cur.rest)
+                    _local_non_defs.add(_cur.rest)
+                _stk.extend(ast.iter_child_nodes(_cur))
+
+        _scan_module_scope(tree.body)
+
         for _n in tree.body:
             if isinstance(_n, ast.Import):
                 for _a in _n.names:
                     _local = _a.asname or _a.name.split('.')[0]
                     _top = _a.name.split('.')[0]
                     _local_defs.pop(_local, None)
-                    if _top in _STDLIB_WRAPPER_MODS and _top not in _repo_tops:
+                    if _top in _STDLIB_WRAPPER_MODS and _top not in _repo_tops and _local not in _shadowed_names:
                         _stdlib_aliases[_local] = _a.name if _a.asname else _top
-                        _shadowed_names.discard(_local)
-                        _local_non_defs.discard(_local)
                     else:
                         _stdlib_aliases.pop(_local, None)
                         _shadowed_names.add(_local)
@@ -4789,36 +5308,22 @@ def _shield_host_subprocess_main():
                         continue
                     _local = _a.asname or _a.name
                     _local_defs.pop(_local, None)
-                    if _is_abs_stdlib:
+                    if _is_abs_stdlib and _local not in _shadowed_names:
                         _stdlib_aliases[_local] = f'{_n.module}.{_a.name}'
-                        _shadowed_names.discard(_local)
-                        _local_non_defs.discard(_local)
                     else:
                         _stdlib_aliases.pop(_local, None)
                         _shadowed_names.add(_local)
                         _local_non_defs.add(_local)
             elif isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _local_defs[_n.name] = _n
+                _top_level_def_counts[_n.name] = _top_level_def_counts.get(_n.name, 0) + 1
                 _stdlib_aliases.pop(_n.name, None)
-                _shadowed_names.discard(_n.name)
-                _local_non_defs.discard(_n.name)
-            elif isinstance(_n, ast.ClassDef):
-                _local_defs.pop(_n.name, None)
-                _stdlib_aliases.pop(_n.name, None)
-                _shadowed_names.add(_n.name)
-                _local_non_defs.add(_n.name)
-            elif isinstance(_n, ast.Assign):
-                for _t in _n.targets:
-                    if isinstance(_t, ast.Name):
-                        _local_defs.pop(_t.id, None)
-                        _stdlib_aliases.pop(_t.id, None)
-                        _shadowed_names.add(_t.id)
-                        _local_non_defs.add(_t.id)
-            elif isinstance(_n, ast.AnnAssign) and isinstance(_n.target, ast.Name):
-                _local_defs.pop(_n.target.id, None)
-                _stdlib_aliases.pop(_n.target.id, None)
-                _shadowed_names.add(_n.target.id)
-                _local_non_defs.add(_n.target.id)
+                if _n.name not in _shadowed_names:
+                    _local_defs[_n.name] = _n
+                else:
+                    _local_defs.pop(_n.name, None)
+        for _sh in _shadowed_names:
+            _stdlib_aliases.pop(_sh, None)
+            _local_defs.pop(_sh, None)
 
         _KNOWN_STDLIB_WRAPPERS = frozenset({
             'functools.lru_cache', 'functools.cache', 'functools.singledispatch',
