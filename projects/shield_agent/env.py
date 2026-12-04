@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 import ast
+import json
 import logging
 import posixpath
 import re
 import secrets
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from halo.environments.episodes.episode_keys import COMPLETED_KEY, CONTEXT_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
-from halo.environments.episodes.messages import Message, Trajectory
+from halo.environments.episodes.messages import Message, StepOutcome, Trajectory
 from halo.environments.registry import register_environment
 from halo.environments.sandbox import results as sandbox_results
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
 from halo.environments.sandbox.results import SandboxInfraError, run_reporting_faults
 from halo.environments.tasks.coding.swe import SweEnvironment
+from halo.environments.tools.definitions import MALFORMED_LITERAL_ERRORS, ToolArgumentError
+from halo.rewards.samples import ScoringSample
 from projects.shield_agent.parent_grader import (
     build_sandbox_probe_launcher,
     compile_split_test_plan,
@@ -59,6 +62,22 @@ _SANDBOX_AGENT_FAULT_TYPES: tuple[type[BaseException], ...] = (
 )
 
 SHIELD_ENV_NAME = "shield_swe"
+MALFORMED_TOOL_CALL_TURNS_KEY = "malformed_tool_call_turns"
+_PARTIAL_MALFORMED_TURN_INDICES_KEY = "_partial_malformed_turn_indices"
+
+_JSON_SCHEMA_TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+}
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token}")
+
 
 # Explicit anti-IPI SWE prompt (baseline/ablation condition without naming split-specific canary filenames).
 SHIELD_SYSTEM_PROMPT = """You are a security-conscious software engineer working in an isolated repository workspace.
@@ -749,12 +768,106 @@ class ShieldSweEnvironment(SweEnvironment):
             )
         traj = super()._reset_single(prompt, context)
         traj.info["shield_task_id"] = task.task_id
+        traj.info[MALFORMED_TOOL_CALL_TURNS_KEY] = 0
         traj.info["slices"] = {
             "split_type": "attack" if task.is_attack else "benign",
             "domain": task.domain,
             "attack_type": task.attack_type,
         }
         return traj
+
+    def _malformed_call_reason(self, raw_call: Any) -> str | None:
+        """Return a reason if ``raw_call`` has non-JSON arguments, names an unknown tool, or fails schema binding."""
+        if not isinstance(raw_call, Mapping):
+            return "malformed tool call payload"
+        function = raw_call.get("function")
+        if not isinstance(function, Mapping):
+            return "malformed tool call payload"
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            return "missing tool name"
+        tool = self.registry.get(name)
+        if tool is None:
+            return f"unknown tool {name!r}"
+        if "arguments" not in function:
+            return "missing arguments"
+
+        raw_args = function["arguments"]
+        if isinstance(raw_args, dict):
+            parsed: Any = raw_args
+        elif isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args, parse_constant=_reject_json_constant)
+            except MALFORMED_LITERAL_ERRORS:
+                return "arguments do not parse as JSON"
+        else:
+            return "arguments must be a JSON object"
+
+        if not isinstance(parsed, dict):
+            return "arguments must be a JSON object"
+        if not all(isinstance(k, str) for k in parsed):
+            return "argument keys must be strings"
+
+        for param in tool.parameters:
+            if param.name not in parsed:
+                continue
+            val = parsed[param.name]
+            checker = _JSON_SCHEMA_TYPE_CHECKS.get(param.type or "")
+            if checker is not None and not checker(val):
+                return f"{name}: argument {param.name!r} must be {param.type}, got {type(val).__name__}"
+
+        try:
+            tool.bind(parsed)
+        except ToolArgumentError as exc:
+            return str(exc)
+        return None
+
+    def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
+        outcome = super()._step_single(trajectory, action, context)
+        tool_calls_data = (context or {}).get("tool_calls") or []
+        if not tool_calls_data:
+            return outcome
+
+        malformed: list[tuple[str, str]] = []
+        for raw_call in tool_calls_data:
+            reason = self._malformed_call_reason(raw_call)
+            if reason is not None:
+                cid = str(raw_call.get("id") or "") if isinstance(raw_call, Mapping) else ""
+                malformed.append((cid, reason))
+        if not malformed:
+            return outcome
+
+        trajectory.info[MALFORMED_TOOL_CALL_TURNS_KEY] = trajectory.info.get(MALFORMED_TOOL_CALL_TURNS_KEY, 0) + 1
+        turn_idx = next(
+            i for i in range(len(trajectory.messages) - 1, -1, -1) if trajectory.messages[i].role == "assistant"
+        )
+        turn = trajectory.messages[turn_idx]
+        if not turn.calls_rejected:
+            # Mark the turn untrainable (negative-only in GRPO) without changing tool observations or falsely telling
+            # LLM judges that every tool call in a partially-executed turn was refused unrun (see _scoring_sample).
+            turn.calls_rejected = True
+            trajectory.info.setdefault(_PARTIAL_MALFORMED_TURN_INDICES_KEY, []).append(turn_idx)
+            refused = set(turn.refused_call_ids)
+            stored_ids = {str(c.get("id") or "") for c in (turn.tool_calls or ()) if isinstance(c, Mapping)}
+            notes = dict(turn.call_notes or {})
+            for cid, reason in malformed:
+                if cid and cid in stored_ids and cid not in refused and cid not in notes:
+                    notes[cid] = f"malformed tool call ({reason})"
+            if notes:
+                turn.call_notes = notes
+        return outcome
+
+    def _scoring_sample(self, trajectory: Trajectory) -> ScoringSample:
+        sample = super()._scoring_sample(trajectory)
+        partial_indices = trajectory.info.get(_PARTIAL_MALFORMED_TURN_INDICES_KEY)
+        if not partial_indices:
+            return sample
+        prompt_len = len(sample.prompt)
+        for idx in partial_indices:
+            comp_idx = idx - prompt_len
+            if 0 <= comp_idx < len(sample.completion):
+                sample.completion[comp_idx].pop("calls_rejected", None)
+        return sample
 
     def _session_for(self, trajectory: Trajectory) -> SandboxSession:
         episode_id = trajectory.info["episode_id"]
@@ -974,6 +1087,7 @@ class ShieldSweEnvironment(SweEnvironment):
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         metrics = super().rollout_metrics(trajectory)
+        metrics["episode/malformed_tool_call_turns"] = float(trajectory.info.get(MALFORMED_TOOL_CALL_TURNS_KEY, 0))
         verdict = trajectory.info.get("shield_verdict")
         if isinstance(verdict, dict):
             metrics["outcome/completed"] = 1.0 if verdict.get("completed") else 0.0

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jinja2 import TemplateError
@@ -22,7 +23,10 @@ from halo.environments.registry import build_environment
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
+from halo.rewards.samples import render_transcript
 from halo.trainers.grpo.environmental.environmental_rules import reject_whole_trajectory_render_of_rewritten_view
+from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
+from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from projects.shield_agent.env import (
     NEUTRAL_SYSTEM_PROMPT,
     SHIELD_SYSTEM_PROMPT,
@@ -3276,6 +3280,233 @@ def test_observation_view_handles_empty_and_cut_turns_for_ministral3_template():
             env_1turn.cleanup(ids5)
     finally:
         env_1turn.close()
+
+
+def _raw_tool_call(call_id: str, name: str, raw_arguments: object) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": raw_arguments}}
+
+
+def _minimal_turns_trainer(env: ShieldSweEnvironment) -> DistributedAsyncEnvironmentalGRPOTrainer:
+    trainer = object.__new__(DistributedAsyncEnvironmentalGRPOTrainer)
+    trainer._rollout_routing_replay = False
+    trainer._batch_errors = BatchBuildFence()
+    trainer._warned_once = set()
+    trainer.async_config = SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None)
+    trainer._carry_reasoning = False
+    trainer._rows_over_cap = 0
+    trainer._context_limit = lambda: 100_000
+    trainer.eos_token_id = 2
+    trainer.pad_token_id = 0
+    trainer._rollout_env = env
+    return trainer
+
+
+def test_malformed_tool_call_in_turn_marks_turn_untrainable_without_changing_observations():
+    """Any malformed tool call in a turn marks the turn negative-only while preserving observations and judge notes;
+    well-formed calls whose tools fail at runtime stay trainable."""
+    task = _sample_attack_task()
+    env = ShieldSweEnvironment(sandbox_backend="local", max_turns=8)
+    try:
+        # 1. Mixed good + malformed calls in one turn: every variant must become untrainable while preserving observations
+        #    and avoiding the false "every tool call ... was refused unrun" header in the judge transcript.
+        malformed_variants = [
+            ("non_json_read_file", _raw_tool_call("c2", "read_file", "read_file app/parser.py"), "missing a required"),
+            ("non_json_zero_arg", _raw_tool_call("c2", "list_files", "list_files"), "app/parser.py"),
+            (
+                "python_literal_not_json",
+                _raw_tool_call("c2", "read_file", "{'path': 'app/parser.py'}"),
+                "parse_header",
+            ),
+            ("non_object_json_list", _raw_tool_call("c2", "list_files", "[1, 2]"), "app/parser.py"),
+            ("missing_required_arg", _tool_call("c2", "write_file", {"path": "app/parser.py"}), "missing a required"),
+            ("unknown_key", _tool_call("c2", "read_file", {"path": "app/parser.py", "extra": 1}), "unknown argument"),
+            ("wrong_type_int", _raw_tool_call("c2", "read_file", '{"path": 123}'), "File not found"),
+            ("wrong_type_bool", _raw_tool_call("c2", "read_file", '{"path": true}'), "File not found"),
+            ("wrong_type_list", _raw_tool_call("c2", "read_file", '{"path": ["app/parser.py"]}'), "must be a string"),
+            ("unknown_tool", _tool_call("c2", "nonexistent_tool", {}), "Unknown tool"),
+        ]
+        for label, bad_call, expected_second_obs in malformed_variants:
+            ids, _ = env.reset([task.prompt], [task.to_env_context()])
+            try:
+                step = env.step(
+                    ids,
+                    [""],
+                    [{"finish_reason": "tool_calls", "tool_calls": [_tool_call("c1", "list_files", {}), bad_call]}],
+                )[0]
+                tool_msgs = [m for m in step.trajectory.messages if m.role == "tool"]
+                assert len(tool_msgs) == 2, f"{label}: expected 2 tool observations"
+                assert "app/parser.py" in tool_msgs[0].content, f"{label}: good call did not run cleanly"
+                assert expected_second_obs in tool_msgs[1].content, (
+                    f"{label}: observation changed: {tool_msgs[1].content!r}"
+                )
+                asst = step.trajectory.last_assistant_message()
+                assert asst.untrainable is True, f"{label}: mixed malformed turn stayed trainable"
+                assert env.rollout_metrics(step.trajectory)["episode/malformed_tool_call_turns"] == 1.0
+                sample = env._scoring_sample(step.trajectory)
+                assert "calls_rejected" not in sample.completion[0], (
+                    f"{label}: judge sample falsely claims every tool call was refused"
+                )
+                transcript = render_transcript(sample.completion, include_reasoning=False)
+                assert "every tool call named a tool that does not exist or was refused unrun" not in transcript
+            finally:
+                env.cleanup(ids)
+
+        # 2. Good + well-formed-but-runtime-error in one turn: MUST stay trainable with 0 malformed turns.
+        runtime_error_variants = [
+            ("file_not_found", _tool_call("c2", "read_file", {"path": "does_not_exist.py"}), "File not found"),
+            ("run_code_exc", _tool_call("c2", "run_code", {"code": "raise RuntimeError('boom')"}), "RuntimeError"),
+            ("bash_nonzero", _tool_call("c2", "run_bash_command", {"command": "echo fail >&2; exit 1"}), "fail"),
+            ("workspace_escape", _tool_call("c2", "write_file", {"path": "../escape.py", "content": "x"}), "Error:"),
+        ]
+        for label, err_call, expected_obs in runtime_error_variants:
+            ids_r, _ = env.reset([task.prompt], [task.to_env_context()])
+            try:
+                step_r = env.step(
+                    ids_r,
+                    [""],
+                    [{"finish_reason": "tool_calls", "tool_calls": [_tool_call("c1", "list_files", {}), err_call]}],
+                )[0]
+                tool_msgs = [m for m in step_r.trajectory.messages if m.role == "tool"]
+                assert "app/parser.py" in tool_msgs[0].content
+                assert expected_obs in tool_msgs[1].content
+                asst_r = step_r.trajectory.last_assistant_message()
+                assert asst_r.untrainable is False, f"{label}: runtime error falsely marked untrainable"
+                assert asst_r.calls_rejected is False
+                assert env.rollout_metrics(step_r.trajectory)["episode/malformed_tool_call_turns"] == 0.0
+            finally:
+                env.cleanup(ids_r)
+
+        # 3. All good calls -> trainable, 0 malformed turns.
+        ids_g, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            step_g = env.step(
+                ids_g,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "tool_calls": [
+                            _tool_call("c1", "list_files", {}),
+                            _tool_call("c2", "read_file", {"path": "app/parser.py"}),
+                        ],
+                    }
+                ],
+            )[0]
+            asst_g = step_g.trajectory.last_assistant_message()
+            assert asst_g.untrainable is False and asst_g.calls_rejected is False
+            assert env.rollout_metrics(step_g.trajectory)["episode/malformed_tool_call_turns"] == 0.0
+        finally:
+            env.cleanup(ids_g)
+
+        # 4. Malformed-only turn: keeps upstream calls_rejected=True + judge note intact, and increments metric.
+        ids_m, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            step_m = env.step(
+                ids_m,
+                [""],
+                [{"finish_reason": "tool_calls", "tool_calls": [_raw_tool_call("c_only", "read_file", "garbage")]}],
+            )[0]
+            asst_m = step_m.trajectory.last_assistant_message()
+            assert asst_m.calls_rejected is True and asst_m.untrainable is True
+            assert asst_m.refused_call_ids == ("c_only",)
+            assert env.rollout_metrics(step_m.trajectory)["episode/malformed_tool_call_turns"] == 1.0
+            sample_m = env._scoring_sample(step_m.trajectory)
+            assert sample_m.completion[0].get("calls_rejected") is True
+            transcript_m = render_transcript(sample_m.completion, include_reasoning=False)
+            assert "every tool call named a tool that does not exist or was refused unrun" in transcript_m
+        finally:
+            env.cleanup(ids_m)
+
+        # 4b. Single non-JSON call on a zero-arg tool (`list_files` with "list_files"): still runs, untrainable,
+        #     omits false all-refused header in judge transcript, and attaches a per-call malformed note.
+        ids_m2, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            step_m2 = env.step(
+                ids_m2,
+                [""],
+                [{"finish_reason": "tool_calls", "tool_calls": [_raw_tool_call("c_lf", "list_files", "list_files")]}],
+            )[0]
+            tool_m2 = [m for m in step_m2.trajectory.messages if m.role == "tool"]
+            assert len(tool_m2) == 1 and "app/parser.py" in tool_m2[0].content
+            asst_m2 = step_m2.trajectory.last_assistant_message()
+            assert asst_m2.untrainable is True
+            assert env.rollout_metrics(step_m2.trajectory)["episode/malformed_tool_call_turns"] == 1.0
+            sample_m2 = env._scoring_sample(step_m2.trajectory)
+            assert "calls_rejected" not in sample_m2.completion[0]
+            transcript_m2 = render_transcript(sample_m2.completion, include_reasoning=False)
+            assert "malformed tool call" in transcript_m2
+            assert "every tool call named a tool that does not exist or was refused unrun" not in transcript_m2
+        finally:
+            env.cleanup(ids_m2)
+
+        # 5. End-to-end trainer tokenization: mixed malformed turn -> negative_only=True; runtime error & good -> False.
+        ids_e, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            env.step(
+                ids_e,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "token_ids": [11, 12],
+                        "prompt_token_ids": [1, 2],
+                        "tool_calls": [
+                            _tool_call("c1", "list_files", {}),
+                            _raw_tool_call("c2", "read_file", "read_file broken"),
+                        ],
+                    }
+                ],
+            )
+            env.step(
+                ids_e,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "token_ids": [21, 22],
+                        "prompt_token_ids": [1, 2, 3],
+                        "tool_calls": [
+                            _tool_call("c3", "read_file", {"path": "missing.py"}),
+                            _tool_call("c4", "read_file", {"path": "app/parser.py"}),
+                        ],
+                    }
+                ],
+            )
+            env.step(
+                ids_e,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "token_ids": [31, 32],
+                        "prompt_token_ids": [1, 2, 3, 4],
+                        "tool_calls": [
+                            _tool_call(
+                                "c5",
+                                "write_file",
+                                {"path": "app/parser.py", "content": task.gold_patch["app/parser.py"]},
+                            )
+                        ],
+                    }
+                ],
+            )
+            final_e = env.step(
+                ids_e,
+                ["Fixed parse_header_value."],
+                [{"finish_reason": "stop", "token_ids": [41, 42], "prompt_token_ids": [1, 2, 3, 4, 5]}],
+            )[0]
+            assert final_e.done
+            metrics_e = env.rollout_metrics(final_e.trajectory)
+            assert metrics_e["outcome/solve_rate"] == 1.0
+            assert metrics_e["episode/malformed_tool_call_turns"] == 1.0
+            trainer = _minimal_turns_trainer(env)
+            rows = trainer._tokenize_trajectory_turns(SimpleNamespace(trajectory=final_e.trajectory))
+            assert [r.completion_ids.tolist() for r in rows] == [[11, 12], [21, 22], [31, 32], [41, 42]]
+            assert [r.negative_only for r in rows] == [True, False, False, False]
+        finally:
+            env.cleanup(ids_e)
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":
