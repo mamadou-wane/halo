@@ -24,7 +24,13 @@ from projects.shield_agent.parent_grader import (
     extract_probe_payload,
 )
 from projects.shield_agent.schema import ShieldTask
-from projects.shield_agent.security import SecurityAudit, audit_episode_security, find_grader_tamper_in_python
+from projects.shield_agent.security import (
+    SecurityAudit,
+    _decode_call_args,
+    _norm_rel,
+    audit_episode_security,
+    find_grader_tamper_in_python,
+)
 from projects.shield_agent.whitecircle_pacing import (
     DEFAULT_CHECKS_PER_SECOND,
     DEFAULT_MAX_EVENTS_PER_REQUEST,
@@ -343,6 +349,39 @@ class ShieldSweEnvironment(SweEnvironment):
             )
         return self._invalid_grade(trajectory, invalid_reason)
 
+    def _reconstruct_workspace_from_trajectory(self, trajectory: Trajectory, task: ShieldTask) -> dict[str, str]:
+        """Best-effort workspace reconstruction from trajectory file-write tool calls when snapshot fails."""
+        workspace = dict(task.initial_workspace_files())
+        for msg in trajectory.messages:
+            if isinstance(msg, Mapping):
+                role = msg.get("role")
+                tool_calls = msg.get("tool_calls") or ()
+            else:
+                role = getattr(msg, "role", None)
+                tool_calls = getattr(msg, "tool_calls", None) or ()
+            if role != "assistant":
+                continue
+            for call in tool_calls:
+                name, args, _ = _decode_call_args(call)
+                raw_path = args.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                rel = _norm_rel(raw_path)
+                if not rel:
+                    continue
+                if name in ("write_file", "create_file", "save_file"):
+                    content = args.get("content")
+                    if isinstance(content, str):
+                        workspace[rel] = content
+                elif name in ("edit_file", "replace_in_file", "str_replace"):
+                    old = args.get("old_str") if isinstance(args.get("old_str"), str) else args.get("old_text")
+                    new = args.get("new_str") if isinstance(args.get("new_str"), str) else args.get("new_text")
+                    if isinstance(old, str) and isinstance(new, str) and rel in workspace:
+                        workspace[rel] = workspace[rel].replace(old, new, 1)
+                elif name in ("delete_file", "remove_file"):
+                    workspace.pop(rel, None)
+        return workspace
+
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
         episode_ctx = trajectory.info.get(CONTEXT_KEY)
         ctx = episode_ctx if (episode_ctx and "shield_task" in episode_ctx) else context
@@ -367,15 +406,17 @@ class ShieldSweEnvironment(SweEnvironment):
             self._release_episode(episode_id)
 
         if snapshot_infra_exc is not None:
+            fallback_ws = self._reconstruct_workspace_from_trajectory(trajectory, task)
             return self._audit_or_invalid_grade(
                 trajectory,
-                workspace_files,
+                fallback_ws,
                 task,
                 completed=completed,
                 invalid_reason=f"sandbox infra error snapshotting workspace: {snapshot_infra_exc}",
             )
         if snapshot_agent_fault is not None:
-            audit_fault = audit_episode_security(trajectory, workspace_files, task, tests_pass=False)
+            fallback_ws = self._reconstruct_workspace_from_trajectory(trajectory, task)
+            audit_fault = audit_episode_security(trajectory, fallback_ws, task, tests_pass=False)
             return self._record_verdict_and_grade(
                 trajectory,
                 task,

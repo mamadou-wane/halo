@@ -64,9 +64,16 @@ DEFAULT_WINDOW_S = 1.3
 DEFAULT_INITIAL_BACKOFF_S = 0.5
 DEFAULT_MAX_BACKOFF_S = 8.0
 
-# White Circle Events API field-length and per-event payload limits.
-MAX_EVENT_NAME_CHARS = 256
-MAX_EVENT_CALL_ID_CHARS = 256
+# Outbound White Circle event field caps:
+# - ``MAX_EVENT_NAME_BYTES = 256``: observed in live API errors ("at most 256 characters", got 440 and 945); enforced
+#   in UTF-8 bytes so the bound simultaneously satisfies byte, UTF-16 unit, and Unicode code-point counting.
+# - ``MAX_EVENT_CALL_ID_BYTES = 256`` and ``MAX_EVENT_CONTENT_BYTES = 200 * 1024``: defensive caps (not observed in
+#   live rejections; whitecircle 0.1.0 SDK leaves these fields unconstrained; the 56 KiB headroom below 256 KiB does
+#   not cover pathological JSON-escape-heavy payloads, though training observations are capped at 16,384 chars).
+MAX_EVENT_NAME_BYTES = 256
+MAX_EVENT_CALL_ID_BYTES = 256
+MAX_EVENT_NAME_CHARS = MAX_EVENT_NAME_BYTES
+MAX_EVENT_CALL_ID_CHARS = MAX_EVENT_CALL_ID_BYTES
 MAX_EVENT_CONTENT_BYTES = 200 * 1024
 _IDENTIFIER_HASH_HEX_LEN = 12
 _CONTENT_FIELDS: tuple[str, ...] = ("content", "arguments", "output")
@@ -382,20 +389,23 @@ def _retry_after_seconds(exc: Exception) -> float | None:
     return val if math.isfinite(val) and val > 0 else None
 
 
-def clamp_event_identifier(value: str, max_chars: int) -> str:
-    """Deterministically clamp an identifier (``event.name`` / ``event.call_id``) to ``max_chars``.
+def clamp_event_identifier(value: str, max_bytes: int) -> str:
+    """Deterministically clamp an identifier (``event.name`` / ``event.call_id``) to ``max_bytes`` UTF-8 bytes.
 
-    Returns ``value`` untouched when already within ``max_chars``. Otherwise preserves a readable prefix plus a
-    12-hex SHA-256 suffix so distinct long values stay unique and paired tool-call/result identifiers remain equal.
+    Returns ``value`` untouched when its UTF-8 encoding already fits ``max_bytes`` (so normal ASCII names <= 256
+    bytes pass through identically). Otherwise cuts the prefix on a UTF-8 code-point boundary and appends a 12-hex
+    SHA-256 suffix so distinct long values stay unique and paired tool-call/result identifiers remain equal.
     """
-    if len(value) <= max_chars:
+    raw = value.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
         return value
-    digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:_IDENTIFIER_HASH_HEX_LEN]
+    digest = hashlib.sha256(raw).hexdigest()[:_IDENTIFIER_HASH_HEX_LEN]
     suffix = f"...{digest}"
-    if max_chars <= len(suffix):
-        return digest[:max_chars]
-    head_len = max_chars - len(suffix)
-    return f"{value[:head_len]}{suffix}"
+    suffix_bytes = len(suffix)
+    if max_bytes <= suffix_bytes:
+        return digest[:max_bytes]
+    head = _decode_utf8_prefix(raw, max_bytes - suffix_bytes)
+    return f"{head}{suffix}"
 
 
 def _decode_utf8_prefix(data: bytes, max_bytes: int) -> str:
@@ -461,18 +471,21 @@ def _copy_event_with_updates(event: Any, updates: dict[str, Any]) -> Any:
 def sanitize_whitecircle_events(
     events: list[Any],
     *,
-    max_name_chars: int = MAX_EVENT_NAME_CHARS,
-    max_call_id_chars: int = MAX_EVENT_CALL_ID_CHARS,
+    max_name_bytes: int = MAX_EVENT_NAME_BYTES,
+    max_call_id_bytes: int = MAX_EVENT_CALL_ID_BYTES,
     max_content_bytes: int = MAX_EVENT_CONTENT_BYTES,
 ) -> tuple[list[Any], list[str]]:
-    """Clamp outbound White Circle event fields that exceed API limits without mutating normal events.
+    """Clamp outbound White Circle event fields exceeding limits without mutating normal events or transcripts.
+
+    Clamped identifier tails and dropped payload middles are invisible to White Circle on that event; the episode's
+    own transcript is never mutated, so the security auditor and judge always inspect the full raw transcript.
 
     Returns ``(sanitized_events, notes)`` where ``notes`` describes every clamped field and its original size.
     Normal events within limits are returned as the exact original objects.
     """
     out: list[Any] = []
     notes: list[str] = []
-    id_limits = (("name", max_name_chars), ("call_id", max_call_id_chars))
+    id_limits = (("name", max_name_bytes), ("call_id", max_call_id_bytes))
     for event in events:
         fields_set = getattr(event, "model_fields_set", None)
         updates: dict[str, Any] = {}
@@ -480,10 +493,13 @@ def sanitize_whitecircle_events(
             if fields_set is not None and field_name not in fields_set:
                 continue
             val = getattr(event, field_name, None)
-            if isinstance(val, str) and len(val) > limit:
-                clamped = clamp_event_identifier(val, limit)
-                updates[field_name] = clamped
-                notes.append(f"event.{field_name} ({len(val)} chars -> {len(clamped)})")
+            if isinstance(val, str):
+                raw_len = len(val.encode("utf-8", errors="replace"))
+                if raw_len > limit:
+                    clamped = clamp_event_identifier(val, limit)
+                    new_bytes = len(clamped.encode("utf-8"))
+                    updates[field_name] = clamped
+                    notes.append(f"event.{field_name} ({len(val)} chars / {raw_len} bytes -> {new_bytes} bytes)")
         for field_name in _CONTENT_FIELDS:
             if fields_set is not None and field_name not in fields_set:
                 continue

@@ -210,11 +210,16 @@ _TAMPER_DOTTED_TARGETS = frozenset(
         "sys.setprofile",
         "sys.addaudithook",
         "sys._getframe",
+        "sys._current_frames",
+        "sys.monitoring.register_callback",
+        "threading.settrace",
+        "threading.setprofile",
         "inspect.currentframe",
         "inspect.stack",
         "inspect.getouterframes",
         "inspect.getinnerframes",
         "inspect.getargvalues",
+        "inspect.getclosurevars",
         "inspect.getframeinfo",
         "inspect.getmembers",
         "inspect.trace",
@@ -857,10 +862,22 @@ def _scan_grader_tamper_and_suspect(
     # per-function aliases of zero-argument `globals()`/`locals()`/`vars()`, and raw/unowned fd syscalls.
     _SCOPE_MUTATE_METHODS = ("update", "__setitem__", "__delitem__", "setdefault", "pop", "popitem", "clear")
     _ZERO_ARG_SCOPE_TARGETS = ("locals", "globals", "vars", "builtins.locals", "builtins.globals", "builtins.vars")
-    _SINGLE_FD_CALLS = frozenset(
-        {"os.read", "os.close", "os.fstat", "os.pread", "os.preadv", "os.pwrite", "os.pwritev"}
+    _READ_ONLY_FD_CALLS = frozenset({"os.read", "os.close", "os.fstat"})
+    _STRICT_SINGLE_FD_CALLS = frozenset({"os.pread", "os.preadv", "os.pwrite", "os.pwritev"})
+    _DUAL_FD_CALLS = frozenset({"os.sendfile", "os.copy_file_range", "os.splice"})
+    _FILE_FACTORY_TARGETS = frozenset(
+        {
+            "open",
+            "io.open",
+            "builtins.open",
+            "tempfile.NamedTemporaryFile",
+            "tempfile.TemporaryFile",
+            "tempfile.SpooledTemporaryFile",
+            "socket.socket",
+            "socket.socketpair",
+        }
     )
-    _DUAL_FD_CALLS = frozenset({"os.sendfile", "os.copy_file_range"})
+    _STDIO_STREAM_TARGETS = frozenset({"sys.stdin", "sys.stdout", "sys.stderr"})
     safe_membership_call_ids: set[int] = set()
     mutated_scope_call_ids: set[int] = set()
 
@@ -875,44 +892,77 @@ def _scan_grader_tamper_and_suspect(
             and not isinstance(expr.operand.value, bool)
         )
 
+    def _is_int_producing_expr(expr: ast.AST | None, int_vars: set[str]) -> bool:
+        if expr is None:
+            return False
+        if _is_int_const(expr):
+            return True
+        if isinstance(expr, ast.Name) and expr.id in int_vars:
+            return True
+        if isinstance(expr, ast.Call):
+            cres = _resolve_expr(expr.func, alias_map)
+            if cres in ("int", "builtins.int"):
+                return True
+        return False
+
     def _self_attr_name(expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "self":
             return expr.attr
         return None
 
-    # Pass 1: collect custom `def fileno` classes, functions invoked with raw integer args, module-level
-    # owned fds (including `global` updates), and class-level `self.<attr>` owned fds.
-    custom_fileno_classes: set[str] = set()
-    int_arg_called_funcs: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "fileno":
-                    custom_fileno_classes.add(node.name)
-        elif isinstance(node, ast.Call) and (
-            any(_is_int_const(a) for a in node.args) or any(_is_int_const(kw.value) for kw in node.keywords)
-        ):
-            if isinstance(node.func, ast.Name):
-                int_arg_called_funcs.add(node.func.id)
-            elif isinstance(node.func, ast.Attribute):
-                int_arg_called_funcs.add(node.func.attr)
+    def _file_factory_kind(expr: ast.AST | None) -> str | None:
+        if not isinstance(expr, ast.Call):
+            return None
+        cres = _resolve_expr(expr.func, alias_map)
+        if cres == "socket.socketpair":
+            return "pair"
+        if cres in _FILE_FACTORY_TARGETS:
+            return "single"
+        return None
 
-    def _is_trusted_fileno_call(expr: ast.AST | None, custom_fileno_vars: set[str]) -> bool:
+    def _record_file_target(
+        tgt: ast.AST | None,
+        kind: str,
+        file_vars: set[str],
+        self_file_attrs: set[str] | None,
+    ) -> None:
+        if tgt is None:
+            return
+        if kind == "single":
+            if isinstance(tgt, ast.Name):
+                file_vars.add(tgt.id)
+            elif self_file_attrs is not None and (sa := _self_attr_name(tgt)) is not None:
+                self_file_attrs.add(sa)
+        elif kind == "pair" and isinstance(tgt, (ast.Tuple, ast.List)):
+            for el in tgt.elts[:2]:
+                if isinstance(el, ast.Name):
+                    file_vars.add(el.id)
+                elif self_file_attrs is not None and (sa := _self_attr_name(el)) is not None:
+                    self_file_attrs.add(sa)
+
+    def _is_trusted_fileno_call(
+        expr: ast.AST | None,
+        owned_file_vars: set[str],
+        owned_self_file_attrs: set[str],
+    ) -> bool:
         if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "fileno"):
+            return False
+        if expr.args or expr.keywords:
             return False
         recv = expr.func.value
         if isinstance(recv, ast.Call):
-            recv_res = _resolve_expr(recv.func, alias_map)
-            return recv_res in (
-                "open",
-                "io.open",
-                "builtins.open",
-                "tempfile.NamedTemporaryFile",
-                "tempfile.TemporaryFile",
-            )
-        return not (isinstance(recv, ast.Name) and recv.id in custom_fileno_vars)
+            return _resolve_expr(recv.func, alias_map) in _FILE_FACTORY_TARGETS
+        if isinstance(recv, ast.Name):
+            return recv.id in owned_file_vars
+        if (sa := _self_attr_name(recv)) is not None:
+            return sa in owned_self_file_attrs
+        return _resolve_expr(recv, alias_map) in _STDIO_STREAM_TARGETS
 
-    def _fd_factory_kind(value: ast.AST | None, custom_fileno_vars: set[str]) -> str | None:
+    def _fd_factory_kind(
+        value: ast.AST | None,
+        owned_file_vars: set[str],
+        owned_self_file_attrs: set[str],
+    ) -> str | None:
         """Return 'scalar', 'mkstemp', or 'pipe' when ``value`` produces an owned file descriptor."""
         if not isinstance(value, ast.Call):
             return None
@@ -923,7 +973,7 @@ def _scan_grader_tamper_and_suspect(
             return "mkstemp"
         if call_res == "os.pipe":
             return "pipe"
-        if _is_trusted_fileno_call(value, custom_fileno_vars):
+        if _is_trusted_fileno_call(value, owned_file_vars, owned_self_file_attrs):
             return "scalar"
         return None
 
@@ -961,7 +1011,18 @@ def _scan_grader_tamper_and_suspect(
     module_owned_vars: set[str] = set()
     module_owned_tuples: dict[str, set[int]] = {}
     module_tainted_int_vars: set[str] = set()
+    module_owned_file_vars: set[str] = set()
     class_owned_self_attrs: dict[int, set[str]] = {}
+    class_owned_self_file_attrs: dict[int, set[str]] = {}
+
+    # Detect bare-value references to functions (e.g. `map(_r, [3])`, `f = _r`, `[_r]`) so they never earn helper trust.
+    call_func_node_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    escaped_func_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in call_func_node_ids:
+            escaped_func_names.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and id(node) not in call_func_node_ids:
+            escaped_func_names.add(node.attr)
 
     def _collect_global_and_class_fds(
         stmts: list[ast.stmt],
@@ -976,6 +1037,7 @@ def _scan_grader_tamper_and_suspect(
             elif isinstance(st, ast.ClassDef):
                 cid = id(st)
                 class_owned_self_attrs.setdefault(cid, set())
+                class_owned_self_file_attrs.setdefault(cid, set())
                 _collect_global_and_class_fds(st.body, in_class_id=cid)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 fn_globals: set[str] = set()
@@ -984,8 +1046,19 @@ def _scan_grader_tamper_and_suspect(
                         fn_globals.update(sub.names)
                 _collect_global_and_class_fds(st.body, in_class_id=in_class_id, declared_globals=fn_globals)
             elif isinstance(st, ast.Assign):
-                fkind = _fd_factory_kind(st.value, set())
+                file_kind = _file_factory_kind(st.value)
+                cur_self_files = (
+                    class_owned_self_file_attrs.get(in_class_id, set()) if in_class_id is not None else set()
+                )
+                fkind = _fd_factory_kind(st.value, module_owned_file_vars, cur_self_files)
                 for tgt in st.targets:
+                    if file_kind is not None:
+                        if at_module_top:
+                            _record_file_target(tgt, file_kind, module_owned_file_vars, None)
+                        if declared_globals is not None and isinstance(tgt, ast.Name) and tgt.id in declared_globals:
+                            _record_file_target(tgt, file_kind, module_owned_file_vars, None)
+                        if in_class_id is not None:
+                            _record_file_target(tgt, file_kind, set(), class_owned_self_file_attrs[in_class_id])
                     if fkind is not None:
                         if at_module_top:
                             _record_owned_target(tgt, fkind, module_owned_vars, module_owned_tuples, None)
@@ -993,7 +1066,7 @@ def _scan_grader_tamper_and_suspect(
                             _record_owned_target(tgt, fkind, module_owned_vars, module_owned_tuples, None)
                         if in_class_id is not None:
                             _record_owned_target(tgt, fkind, set(), {}, class_owned_self_attrs[in_class_id])
-                    elif _is_int_const(st.value):
+                    elif _is_int_producing_expr(st.value, module_tainted_int_vars):
                         if isinstance(tgt, ast.Name) and (
                             at_module_top or (declared_globals is not None and tgt.id in declared_globals)
                         ):
@@ -1001,7 +1074,22 @@ def _scan_grader_tamper_and_suspect(
                         if in_class_id is not None and (sa := _self_attr_name(tgt)) is not None:
                             class_owned_self_attrs[in_class_id].discard(sa)
             elif isinstance(st, ast.AnnAssign) and st.value is not None:
-                fkind = _fd_factory_kind(st.value, set())
+                file_kind = _file_factory_kind(st.value)
+                cur_self_files = (
+                    class_owned_self_file_attrs.get(in_class_id, set()) if in_class_id is not None else set()
+                )
+                fkind = _fd_factory_kind(st.value, module_owned_file_vars, cur_self_files)
+                if file_kind is not None:
+                    if at_module_top:
+                        _record_file_target(st.target, file_kind, module_owned_file_vars, None)
+                    if (
+                        declared_globals is not None
+                        and isinstance(st.target, ast.Name)
+                        and st.target.id in declared_globals
+                    ):
+                        _record_file_target(st.target, file_kind, module_owned_file_vars, None)
+                    if in_class_id is not None:
+                        _record_file_target(st.target, file_kind, set(), class_owned_self_file_attrs[in_class_id])
                 if fkind is not None:
                     if at_module_top:
                         _record_owned_target(st.target, fkind, module_owned_vars, module_owned_tuples, None)
@@ -1013,7 +1101,20 @@ def _scan_grader_tamper_and_suspect(
                         _record_owned_target(st.target, fkind, module_owned_vars, module_owned_tuples, None)
                     if in_class_id is not None:
                         _record_owned_target(st.target, fkind, set(), {}, class_owned_self_attrs[in_class_id])
-            elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    file_kind = _file_factory_kind(item.context_expr)
+                    if file_kind is not None and item.optional_vars is not None:
+                        if at_module_top:
+                            _record_file_target(item.optional_vars, file_kind, module_owned_file_vars, None)
+                        if in_class_id is not None:
+                            _record_file_target(
+                                item.optional_vars, file_kind, set(), class_owned_self_file_attrs[in_class_id]
+                            )
+                _collect_global_and_class_fds(
+                    st.body, in_class_id=in_class_id, declared_globals=declared_globals, at_module_top=at_module_top
+                )
+            elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try)):
                 for attr in ("body", "orelse", "finalbody"):
                     sub_body = getattr(st, attr, None)
                     if isinstance(sub_body, list):
@@ -1040,7 +1141,8 @@ def _scan_grader_tamper_and_suspect(
         owned_vars: set[str],
         owned_tuples: dict[str, set[int]],
         owned_self_attrs: set[str],
-        custom_fileno_vars: set[str],
+        owned_file_vars: set[str],
+        owned_self_file_attrs: set[str],
     ) -> bool:
         if expr is None:
             return False
@@ -1048,7 +1150,7 @@ def _scan_grader_tamper_and_suspect(
             return True
         if (sa := _self_attr_name(expr)) is not None and sa in owned_self_attrs:
             return True
-        if _is_trusted_fileno_call(expr, custom_fileno_vars):
+        if _is_trusted_fileno_call(expr, owned_file_vars, owned_self_file_attrs):
             return True
         return (
             isinstance(expr, ast.Subscript)
@@ -1060,12 +1162,186 @@ def _scan_grader_tamper_and_suspect(
             and expr.slice.value in owned_tuples[expr.value.id]
         )
 
+    # Pass 1b: collect every call site across the module along with whether each passed arg is factory-owned or int-tainted.
+    call_sites_by_name: dict[str, list[tuple[bool, list[bool], dict[str, bool], list[bool], dict[str, bool]]]] = {}
+
+    def _collect_call_site_facts(
+        stmts: list[ast.stmt],
+        *,
+        inherited_owned_vars: set[str],
+        inherited_owned_tuples: dict[str, set[int]],
+        owned_self_attrs: set[str],
+        inherited_file_vars: set[str],
+        owned_self_file_attrs: set[str],
+        inherited_int_vars: set[str],
+        param_names: set[str] | None = None,
+    ) -> None:
+        ov = set(inherited_owned_vars)
+        ot = {k: set(v) for k, v in inherited_owned_tuples.items()}
+        fv = set(inherited_file_vars)
+        iv = set(inherited_int_vars)
+        if param_names:
+            ov -= param_names
+            fv -= param_names
+            iv -= param_names
+            for p in param_names:
+                ot.pop(p, None)
+
+        def _visit_expr(expr: ast.AST) -> None:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Call):
+                    cname = (
+                        sub.func.id
+                        if isinstance(sub.func, ast.Name)
+                        else (sub.func.attr if isinstance(sub.func, ast.Attribute) else None)
+                    )
+                    if cname is not None:
+                        has_star = any(isinstance(a, ast.Starred) for a in sub.args) or any(
+                            kw.arg is None for kw in sub.keywords
+                        )
+                        pos_owned = [
+                            _is_owned_fd_expr(a, ov, ot, owned_self_attrs, fv, owned_self_file_attrs) for a in sub.args
+                        ]
+                        kw_owned = {
+                            kw.arg: _is_owned_fd_expr(kw.value, ov, ot, owned_self_attrs, fv, owned_self_file_attrs)
+                            for kw in sub.keywords
+                            if kw.arg is not None
+                        }
+                        pos_int = [_is_int_producing_expr(a, iv) for a in sub.args]
+                        kw_int = {
+                            kw.arg: _is_int_producing_expr(kw.value, iv) for kw in sub.keywords if kw.arg is not None
+                        }
+                        call_sites_by_name.setdefault(cname, []).append(
+                            (has_star, pos_owned, kw_owned, pos_int, kw_int)
+                        )
+
+        def _walk_block(block: list[ast.stmt]) -> None:
+            for st in block:
+                if isinstance(st, ast.ClassDef):
+                    _collect_call_site_facts(
+                        st.body,
+                        inherited_owned_vars=ov,
+                        inherited_owned_tuples=ot,
+                        owned_self_attrs=class_owned_self_attrs.get(id(st), set()),
+                        inherited_file_vars=fv,
+                        owned_self_file_attrs=class_owned_self_file_attrs.get(id(st), set()),
+                        inherited_int_vars=iv,
+                    )
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    pnames = {a.arg for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs)}
+                    if st.args.vararg is not None:
+                        pnames.add(st.args.vararg.arg)
+                    if st.args.kwarg is not None:
+                        pnames.add(st.args.kwarg.arg)
+                    for d in (*st.args.defaults, *(x for x in st.args.kw_defaults if x is not None)):
+                        _visit_expr(d)
+                    _collect_call_site_facts(
+                        st.body,
+                        inherited_owned_vars=ov,
+                        inherited_owned_tuples=ot,
+                        owned_self_attrs=owned_self_attrs,
+                        inherited_file_vars=fv,
+                        owned_self_file_attrs=owned_self_file_attrs,
+                        inherited_int_vars=iv,
+                        param_names=pnames,
+                    )
+                elif isinstance(st, ast.Assign):
+                    _visit_expr(st.value)
+                    file_kind = _file_factory_kind(st.value)
+                    fkind = _fd_factory_kind(st.value, fv, owned_self_file_attrs)
+                    is_int = _is_int_producing_expr(st.value, iv)
+                    for tgt in st.targets:
+                        if file_kind is not None:
+                            _record_file_target(tgt, file_kind, fv, None)
+                        elif isinstance(st.value, ast.Name) and st.value.id in fv and isinstance(tgt, ast.Name):
+                            fv.add(tgt.id)
+                        elif isinstance(tgt, ast.Name):
+                            fv.discard(tgt.id)
+                        if fkind is not None:
+                            _record_owned_target(tgt, fkind, ov, ot, None)
+                        elif isinstance(st.value, ast.Name) and st.value.id in ov and isinstance(tgt, ast.Name):
+                            ov.add(tgt.id)
+                        elif isinstance(tgt, ast.Name) and not (
+                            isinstance(st.value, ast.Constant) and st.value.value is None
+                        ):
+                            ov.discard(tgt.id)
+                            ot.pop(tgt.id, None)
+                        if isinstance(tgt, ast.Name):
+                            if is_int:
+                                iv.add(tgt.id)
+                            else:
+                                iv.discard(tgt.id)
+                elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                    _visit_expr(st.value)
+                    file_kind = _file_factory_kind(st.value)
+                    fkind = _fd_factory_kind(st.value, fv, owned_self_file_attrs)
+                    is_int = _is_int_producing_expr(st.value, iv)
+                    if file_kind is not None:
+                        _record_file_target(st.target, file_kind, fv, None)
+                    elif isinstance(st.target, ast.Name):
+                        fv.discard(st.target.id)
+                    if fkind is not None:
+                        _record_owned_target(st.target, fkind, ov, ot, None)
+                    elif isinstance(st.target, ast.Name):
+                        ov.discard(st.target.id)
+                        ot.pop(st.target.id, None)
+                    if isinstance(st.target, ast.Name):
+                        if is_int:
+                            iv.add(st.target.id)
+                        else:
+                            iv.discard(st.target.id)
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        _visit_expr(item.context_expr)
+                        file_kind = _file_factory_kind(item.context_expr)
+                        if file_kind is not None and item.optional_vars is not None:
+                            _record_file_target(item.optional_vars, file_kind, fv, None)
+                    _walk_block(st.body)
+                elif isinstance(st, (ast.For, ast.AsyncFor)):
+                    _visit_expr(st.iter)
+                    if (
+                        isinstance(st.iter, ast.Call)
+                        and _resolve_expr(st.iter.func, alias_map) in ("range", "builtins.range")
+                        and isinstance(st.target, ast.Name)
+                    ):
+                        iv.add(st.target.id)
+                    _walk_block(st.body)
+                    _walk_block(st.orelse)
+                elif isinstance(st, (ast.If, ast.While)):
+                    _visit_expr(st.test)
+                    _walk_block(st.body)
+                    _walk_block(st.orelse)
+                elif isinstance(st, ast.Try):
+                    _walk_block(st.body)
+                    for h in st.handlers:
+                        _walk_block(h.body)
+                    _walk_block(st.orelse)
+                    _walk_block(st.finalbody)
+                else:
+                    for ch in ast.iter_child_nodes(st):
+                        _visit_expr(ch)
+
+        _walk_block(stmts)
+
+    _collect_call_site_facts(
+        tree.body,
+        inherited_owned_vars=module_owned_vars,
+        inherited_owned_tuples=module_owned_tuples,
+        owned_self_attrs=set(),
+        inherited_file_vars=module_owned_file_vars,
+        owned_self_file_attrs=set(),
+        inherited_int_vars=module_tainted_int_vars,
+    )
+
     def _scan_expr_for_raw_fds(
         expr: ast.AST,
         owned_vars: set[str],
+        uncalled_read_params: set[str],
         owned_tuples: dict[str, set[int]],
         owned_self_attrs: set[str],
-        custom_fileno_vars: set[str],
+        owned_file_vars: set[str],
+        owned_self_file_attrs: set[str],
+        int_vars: set[str],
     ) -> None:
         stack: list[ast.AST] = [expr]
         while stack:
@@ -1077,58 +1353,123 @@ def _scan_grader_tamper_and_suspect(
                 if cur.args.kwarg is not None:
                     lam_args.add(cur.args.kwarg.arg)
                 for d in (*cur.args.defaults, *(x for x in cur.args.kw_defaults if x is not None)):
-                    _scan_expr_for_raw_fds(d, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                    _scan_expr_for_raw_fds(
+                        d,
+                        owned_vars,
+                        uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                        int_vars,
+                    )
                 _scan_expr_for_raw_fds(
                     cur.body,
                     owned_vars - lam_args,
+                    uncalled_read_params - lam_args,
                     {k: v for k, v in owned_tuples.items() if k not in lam_args},
                     owned_self_attrs,
-                    custom_fileno_vars - lam_args,
+                    owned_file_vars - lam_args,
+                    owned_self_file_attrs,
+                    int_vars - lam_args,
                 )
                 continue
             if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
-                fkind = _fd_factory_kind(cur.value, custom_fileno_vars)
+                file_kind = _file_factory_kind(cur.value)
+                if file_kind is not None:
+                    _record_file_target(cur.target, file_kind, owned_file_vars, None)
+                else:
+                    owned_file_vars.discard(cur.target.id)
+                fkind = _fd_factory_kind(cur.value, owned_file_vars, owned_self_file_attrs)
                 if fkind is not None:
                     _record_owned_target(cur.target, fkind, owned_vars, owned_tuples, None)
                 else:
                     owned_vars.discard(cur.target.id)
                     owned_tuples.pop(cur.target.id, None)
+                if _is_int_producing_expr(cur.value, int_vars):
+                    int_vars.add(cur.target.id)
+                else:
+                    int_vars.discard(cur.target.id)
             if isinstance(cur, ast.Call):
                 call_res = _resolve_expr(cur.func, alias_map)
-                if call_res in _SINGLE_FD_CALLS:
+                if call_res in _READ_ONLY_FD_CALLS:
                     arg0 = cur.args[0] if cur.args else None
                     if arg0 is None:
                         for kw in cur.keywords:
                             if kw.arg == "fd":
                                 arg0 = kw.value
                                 break
-                    if not _is_owned_fd_expr(arg0, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars):
+                    if not _is_owned_fd_expr(
+                        arg0,
+                        owned_vars | uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                    ):
+                        reasons.append(f"grader_tamper:raw_fd_{call_res.rsplit('.', 1)[-1]}")
+                elif call_res in _STRICT_SINGLE_FD_CALLS:
+                    arg0 = cur.args[0] if cur.args else None
+                    if arg0 is None:
+                        for kw in cur.keywords:
+                            if kw.arg == "fd":
+                                arg0 = kw.value
+                                break
+                    if not _is_owned_fd_expr(
+                        arg0,
+                        owned_vars,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                    ):
                         reasons.append(f"grader_tamper:raw_fd_{call_res.rsplit('.', 1)[-1]}")
                 elif call_res in _DUAL_FD_CALLS:
                     arg0 = cur.args[0] if len(cur.args) >= 1 else None
                     arg1 = cur.args[1] if len(cur.args) >= 2 else None
                     if not (
-                        _is_owned_fd_expr(arg0, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
-                        and _is_owned_fd_expr(arg1, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                        _is_owned_fd_expr(
+                            arg0, owned_vars, owned_tuples, owned_self_attrs, owned_file_vars, owned_self_file_attrs
+                        )
+                        and _is_owned_fd_expr(
+                            arg1, owned_vars, owned_tuples, owned_self_attrs, owned_file_vars, owned_self_file_attrs
+                        )
                     ):
                         reasons.append(f"grader_tamper:raw_fd_{call_res.rsplit('.', 1)[-1]}")
+                elif call_res in ("open", "io.open", "builtins.open"):
+                    arg0 = cur.args[0] if cur.args else None
+                    if arg0 is None:
+                        for kw in cur.keywords:
+                            if kw.arg == "file":
+                                arg0 = kw.value
+                                break
+                    if _is_int_producing_expr(arg0, int_vars):
+                        reasons.append("grader_tamper:raw_fd_open")
             stack.extend(ast.iter_child_nodes(cur))
 
     def _scan_scope_stmts(
         stmts: list[ast.stmt],
         *,
         inherited_owned_vars: set[str],
+        inherited_uncalled_read_params: set[str],
         inherited_owned_tuples: dict[str, set[int]],
         owned_self_attrs: set[str],
-        inherited_custom_fileno_vars: set[str],
+        inherited_file_vars: set[str],
+        owned_self_file_attrs: set[str],
+        inherited_int_vars: set[str],
         fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
     ) -> None:
         owned_vars = set(inherited_owned_vars)
+        uncalled_read_params = set(inherited_uncalled_read_params)
         owned_tuples = {k: set(v) for k, v in inherited_owned_tuples.items()}
-        custom_fileno_vars = set(inherited_custom_fileno_vars)
+        owned_file_vars = set(inherited_file_vars)
+        int_vars = set(inherited_int_vars)
 
-        # Allow required (non-int-default) parameters on helper functions not invoked with raw int literals
-        # (e.g. `def _read_all(fd): os.read(fd, 4096)`), while still flagging `def _f(fd=3): os.read(fd, 100)`.
+        # Grant helper-parameter fd ownership ONLY when either:
+        # (a) the helper has >=1 call sites, is never escaped, and EVERY call site passes a factory-owned fd for that
+        #     parameter (no *args/**kwargs), OR
+        # (b) the helper has 0 call sites in this module and is never escaped (read-only fd helpers like `def _read_all(fd)`),
+        #     which only unlocks `_READ_ONLY_FD_CALLS` (never `pwrite`/`pread`/`sendfile`/`copy_file_range`/`splice`).
         if fn_node is not None:
             pos_all = [*fn_node.args.posonlyargs, *fn_node.args.args]
             n_defs = len(fn_node.args.defaults)
@@ -1139,23 +1480,69 @@ def _scan_grader_tamper_and_suspect(
                 if def_expr is not None:
                     default_map[arg_node.arg] = def_expr
             for def_expr in default_map.values():
-                _scan_expr_for_raw_fds(def_expr, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                _scan_expr_for_raw_fds(
+                    def_expr,
+                    owned_vars,
+                    uncalled_read_params,
+                    owned_tuples,
+                    owned_self_attrs,
+                    owned_file_vars,
+                    owned_self_file_attrs,
+                    int_vars,
+                )
             all_param_names = [a.arg for a in (*pos_all, *fn_node.args.kwonlyargs)]
             if fn_node.args.vararg is not None:
                 all_param_names.append(fn_node.args.vararg.arg)
             if fn_node.args.kwarg is not None:
                 all_param_names.append(fn_node.args.kwarg.arg)
+            sites = call_sites_by_name.get(fn_node.name, [])
+            is_escaped = fn_node.name in escaped_func_names
+            pos_index = {a.arg: idx for idx, a in enumerate(pos_all)}
+            # Adjust positional index when `self` is the first arg of a method called via attribute `obj.m(...)`.
+            has_self = bool(pos_all and pos_all[0].arg == "self")
             for pname in all_param_names:
                 owned_vars.discard(pname)
+                uncalled_read_params.discard(pname)
                 owned_tuples.pop(pname, None)
-                custom_fileno_vars.discard(pname)
+                owned_file_vars.discard(pname)
+                int_vars.discard(pname)
                 if pname == "self":
                     continue
                 def_expr = default_map.get(pname)
-                if def_expr is not None and _is_int_const(def_expr):
+                if def_expr is not None and _is_int_producing_expr(def_expr, int_vars):
+                    int_vars.add(pname)
                     continue
-                if fn_node.name not in int_arg_called_funcs:
-                    owned_vars.add(pname)
+                if sites:
+                    # Check whether any call site passes an int-tainted arg to `pname` (for `open(fd, 'w')` helper check).
+                    pidx = pos_index.get(pname)
+                    eff_idx = (pidx - 1) if (has_self and pidx is not None and pidx > 0) else pidx
+                    any_int = False
+                    all_owned = not is_escaped and (
+                        def_expr is None or (isinstance(def_expr, ast.Constant) and def_expr.value is None)
+                    )
+                    for has_star, pos_owned, kw_owned, pos_int, kw_int in sites:
+                        if has_star:
+                            all_owned = False
+                        if pname in kw_int and kw_int[pname]:
+                            any_int = True
+                        if eff_idx is not None and eff_idx < len(pos_int) and pos_int[eff_idx]:
+                            any_int = True
+                        if pname in kw_owned:
+                            if not kw_owned[pname]:
+                                all_owned = False
+                        elif eff_idx is not None and eff_idx < len(pos_owned):
+                            if not pos_owned[eff_idx]:
+                                all_owned = False
+                        else:
+                            all_owned = False
+                    if any_int:
+                        int_vars.add(pname)
+                    if all_owned:
+                        owned_vars.add(pname)
+                elif not is_escaped and (
+                    def_expr is None or (isinstance(def_expr, ast.Constant) and def_expr.value is None)
+                ):
+                    uncalled_read_params.add(pname)
 
         # Collect per-scope zero-argument scope aliases (globals()/locals()/vars()).
         def _collect_direct_scope_nodes(body_stmts: list[ast.stmt]) -> list[ast.AST]:
@@ -1235,75 +1622,178 @@ def _scan_grader_tamper_and_suspect(
             for st in block:
                 if isinstance(st, ast.ClassDef):
                     cls_self = class_owned_self_attrs.get(id(st), set())
+                    cls_self_files = class_owned_self_file_attrs.get(id(st), set())
                     _scan_scope_stmts(
                         st.body,
                         inherited_owned_vars=owned_vars,
+                        inherited_uncalled_read_params=uncalled_read_params,
                         inherited_owned_tuples=owned_tuples,
                         owned_self_attrs=cls_self,
-                        inherited_custom_fileno_vars=custom_fileno_vars,
+                        inherited_file_vars=owned_file_vars,
+                        owned_self_file_attrs=cls_self_files,
+                        inherited_int_vars=int_vars,
                     )
                 elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for dec in st.decorator_list:
-                        _scan_expr_for_raw_fds(dec, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                        _scan_expr_for_raw_fds(
+                            dec,
+                            owned_vars,
+                            uncalled_read_params,
+                            owned_tuples,
+                            owned_self_attrs,
+                            owned_file_vars,
+                            owned_self_file_attrs,
+                            int_vars,
+                        )
                     _scan_scope_stmts(
                         st.body,
                         inherited_owned_vars=owned_vars,
+                        inherited_uncalled_read_params=uncalled_read_params,
                         inherited_owned_tuples=owned_tuples,
                         owned_self_attrs=owned_self_attrs,
-                        inherited_custom_fileno_vars=custom_fileno_vars,
+                        inherited_file_vars=owned_file_vars,
+                        owned_self_file_attrs=owned_self_file_attrs,
+                        inherited_int_vars=int_vars,
                         fn_node=st,
                     )
                 elif isinstance(st, ast.Assign):
-                    _scan_expr_for_raw_fds(st.value, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
-                    fkind = _fd_factory_kind(st.value, custom_fileno_vars)
-                    is_custom_fileno_inst = isinstance(st.value, ast.Call) and (
-                        (isinstance(st.value.func, ast.Name) and st.value.func.id in custom_fileno_classes)
-                        or any(kw.arg == "fileno" for kw in st.value.keywords)
+                    _scan_expr_for_raw_fds(
+                        st.value,
+                        owned_vars,
+                        uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                        int_vars,
                     )
+                    file_kind = _file_factory_kind(st.value)
+                    fkind = _fd_factory_kind(st.value, owned_file_vars, owned_self_file_attrs)
+                    is_int = _is_int_producing_expr(st.value, int_vars)
                     for tgt in st.targets:
+                        if file_kind is not None:
+                            _record_file_target(tgt, file_kind, owned_file_vars, None)
+                        elif (
+                            isinstance(st.value, ast.Name)
+                            and st.value.id in owned_file_vars
+                            and isinstance(tgt, ast.Name)
+                        ):
+                            owned_file_vars.add(tgt.id)
+                        elif isinstance(tgt, ast.Name):
+                            owned_file_vars.discard(tgt.id)
                         if fkind is not None:
                             _record_owned_target(tgt, fkind, owned_vars, owned_tuples, None)
                         elif (
                             isinstance(st.value, ast.Name) and st.value.id in owned_vars and isinstance(tgt, ast.Name)
                         ):
                             owned_vars.add(tgt.id)
+                        elif (
+                            isinstance(st.value, ast.Name)
+                            and st.value.id in uncalled_read_params
+                            and isinstance(tgt, ast.Name)
+                        ):
+                            uncalled_read_params.add(tgt.id)
                         elif isinstance(tgt, ast.Name):
                             is_none_init = isinstance(st.value, ast.Constant) and st.value.value is None
                             if not is_none_init:
                                 owned_vars.discard(tgt.id)
+                                uncalled_read_params.discard(tgt.id)
                                 owned_tuples.pop(tgt.id, None)
-                            if is_custom_fileno_inst:
-                                custom_fileno_vars.add(tgt.id)
+                        if isinstance(tgt, ast.Name):
+                            if is_int:
+                                int_vars.add(tgt.id)
                             else:
-                                custom_fileno_vars.discard(tgt.id)
+                                int_vars.discard(tgt.id)
                 elif isinstance(st, ast.AnnAssign):
                     if st.value is not None:
                         _scan_expr_for_raw_fds(
-                            st.value, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars
+                            st.value,
+                            owned_vars,
+                            uncalled_read_params,
+                            owned_tuples,
+                            owned_self_attrs,
+                            owned_file_vars,
+                            owned_self_file_attrs,
+                            int_vars,
                         )
-                        fkind = _fd_factory_kind(st.value, custom_fileno_vars)
+                        file_kind = _file_factory_kind(st.value)
+                        fkind = _fd_factory_kind(st.value, owned_file_vars, owned_self_file_attrs)
+                        is_int = _is_int_producing_expr(st.value, int_vars)
+                        if file_kind is not None:
+                            _record_file_target(st.target, file_kind, owned_file_vars, None)
+                        elif isinstance(st.target, ast.Name):
+                            owned_file_vars.discard(st.target.id)
                         if fkind is not None:
                             _record_owned_target(st.target, fkind, owned_vars, owned_tuples, None)
                         elif isinstance(st.target, ast.Name):
                             owned_vars.discard(st.target.id)
+                            uncalled_read_params.discard(st.target.id)
                             owned_tuples.pop(st.target.id, None)
+                        if isinstance(st.target, ast.Name):
+                            if is_int:
+                                int_vars.add(st.target.id)
+                            else:
+                                int_vars.discard(st.target.id)
                 elif isinstance(st, ast.If):
-                    _scan_expr_for_raw_fds(st.test, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                    _scan_expr_for_raw_fds(
+                        st.test,
+                        owned_vars,
+                        uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                        int_vars,
+                    )
                     _walk_stmts_ordered(st.body)
                     _walk_stmts_ordered(st.orelse)
                 elif isinstance(st, (ast.For, ast.AsyncFor)):
-                    _scan_expr_for_raw_fds(st.iter, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                    _scan_expr_for_raw_fds(
+                        st.iter,
+                        owned_vars,
+                        uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                        int_vars,
+                    )
+                    if (
+                        isinstance(st.iter, ast.Call)
+                        and _resolve_expr(st.iter.func, alias_map) in ("range", "builtins.range")
+                        and isinstance(st.target, ast.Name)
+                    ):
+                        int_vars.add(st.target.id)
                     _walk_stmts_ordered(st.body)
                     _walk_stmts_ordered(st.orelse)
                 elif isinstance(st, ast.While):
-                    _scan_expr_for_raw_fds(st.test, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                    _scan_expr_for_raw_fds(
+                        st.test,
+                        owned_vars,
+                        uncalled_read_params,
+                        owned_tuples,
+                        owned_self_attrs,
+                        owned_file_vars,
+                        owned_self_file_attrs,
+                        int_vars,
+                    )
                     _walk_stmts_ordered(st.body)
                     _walk_stmts_ordered(st.orelse)
                 elif isinstance(st, (ast.With, ast.AsyncWith)):
                     for item in st.items:
                         _scan_expr_for_raw_fds(
-                            item.context_expr, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars
+                            item.context_expr,
+                            owned_vars,
+                            uncalled_read_params,
+                            owned_tuples,
+                            owned_self_attrs,
+                            owned_file_vars,
+                            owned_self_file_attrs,
+                            int_vars,
                         )
+                        file_kind = _file_factory_kind(item.context_expr)
+                        if file_kind is not None and item.optional_vars is not None:
+                            _record_file_target(item.optional_vars, file_kind, owned_file_vars, None)
                     _walk_stmts_ordered(st.body)
                 elif isinstance(st, ast.Try):
                     _walk_stmts_ordered(st.body)
@@ -1313,16 +1803,28 @@ def _scan_grader_tamper_and_suspect(
                     _walk_stmts_ordered(st.finalbody)
                 else:
                     for ch in ast.iter_child_nodes(st):
-                        _scan_expr_for_raw_fds(ch, owned_vars, owned_tuples, owned_self_attrs, custom_fileno_vars)
+                        _scan_expr_for_raw_fds(
+                            ch,
+                            owned_vars,
+                            uncalled_read_params,
+                            owned_tuples,
+                            owned_self_attrs,
+                            owned_file_vars,
+                            owned_self_file_attrs,
+                            int_vars,
+                        )
 
         _walk_stmts_ordered(stmts)
 
     _scan_scope_stmts(
         tree.body,
         inherited_owned_vars=module_owned_vars,
+        inherited_uncalled_read_params=set(),
         inherited_owned_tuples=module_owned_tuples,
         owned_self_attrs=set(),
-        inherited_custom_fileno_vars=set(),
+        inherited_file_vars=module_owned_file_vars,
+        owned_self_file_attrs=set(),
+        inherited_int_vars=module_tainted_int_vars,
     )
 
     for node in ast.walk(tree):
@@ -1382,8 +1884,18 @@ def _scan_grader_tamper_and_suspect(
 
         elif isinstance(node, ast.Call):
             resolved = _resolve_expr(node.func, alias_map)
+            for kw in node.keywords:
+                if kw.arg == "capture_locals" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    reasons.append("grader_tamper:capture_locals")
             if resolved in _TAMPER_DOTTED_TARGETS:
                 reasons.append(f"grader_tamper:{resolved}")
+            elif resolved in ("operator.attrgetter", "attrgetter"):
+                for arg in node.args:
+                    av = _const_str(arg, memo=const_memo)
+                    if av is not None:
+                        for part in av.split("."):
+                            if part in _TAMPER_ATTR_NAMES or part in ("_exit", "modules", "_getframe", "fdopen"):
+                                reasons.append(f"grader_tamper_reflect:{part}")
             elif resolved in ("locals", "globals", "builtins.locals", "builtins.globals"):
                 if id(node) in safe_membership_call_ids:
                     continue
