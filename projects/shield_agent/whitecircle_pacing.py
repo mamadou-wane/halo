@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -22,7 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +63,13 @@ DEFAULT_RETRY_BUDGET_S = 120.0
 DEFAULT_WINDOW_S = 1.3
 DEFAULT_INITIAL_BACKOFF_S = 0.5
 DEFAULT_MAX_BACKOFF_S = 8.0
+
+# White Circle Events API field-length and per-event payload limits.
+MAX_EVENT_NAME_CHARS = 256
+MAX_EVENT_CALL_ID_CHARS = 256
+MAX_EVENT_CONTENT_BYTES = 200 * 1024
+_IDENTIFIER_HASH_HEX_LEN = 12
+_CONTENT_FIELDS: tuple[str, ...] = ("content", "arguments", "output")
 
 ENV_MAX_EVENTS_PER_REQUEST = "SHIELD_WC_MAX_EVENTS_PER_REQUEST"
 ENV_CHECKS_PER_SECOND = "SHIELD_WC_CHECKS_PER_SECOND"
@@ -374,6 +382,123 @@ def _retry_after_seconds(exc: Exception) -> float | None:
     return val if math.isfinite(val) and val > 0 else None
 
 
+def clamp_event_identifier(value: str, max_chars: int) -> str:
+    """Deterministically clamp an identifier (``event.name`` / ``event.call_id``) to ``max_chars``.
+
+    Returns ``value`` untouched when already within ``max_chars``. Otherwise preserves a readable prefix plus a
+    12-hex SHA-256 suffix so distinct long values stay unique and paired tool-call/result identifiers remain equal.
+    """
+    if len(value) <= max_chars:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:_IDENTIFIER_HASH_HEX_LEN]
+    suffix = f"...{digest}"
+    if max_chars <= len(suffix):
+        return digest[:max_chars]
+    head_len = max_chars - len(suffix)
+    return f"{value[:head_len]}{suffix}"
+
+
+def _decode_utf8_prefix(data: bytes, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    end = min(max_bytes, len(data))
+    while end > 0 and end < len(data) and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return data[:end].decode("utf-8", errors="replace")
+
+
+def _decode_utf8_suffix(data: bytes, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    start = max(0, len(data) - max_bytes)
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:].decode("utf-8", errors="replace")
+
+
+def clamp_event_payload(value: Any, max_bytes: int = MAX_EVENT_CONTENT_BYTES) -> tuple[Any, int | None]:
+    """Keep a payload untouched when its UTF-8 serialized size fits ``max_bytes``; otherwise head+tail clamp it.
+
+    Returns ``(result, None)`` when untouched, or ``(clamped_str, original_byte_len)`` when truncated.
+    """
+    if isinstance(value, str):
+        raw = value.encode("utf-8", errors="replace")
+    else:
+        raw = json.dumps(value, ensure_ascii=False).encode("utf-8", errors="replace")
+    orig_len = len(raw)
+    if orig_len <= max_bytes:
+        return value, None
+
+    placeholder = f"\n...[truncated {orig_len} bytes]...\n"
+    placeholder_bytes = len(placeholder.encode("utf-8"))
+    if max_bytes <= placeholder_bytes:
+        return _decode_utf8_prefix(raw, max_bytes), orig_len
+
+    budget = max_bytes - placeholder_bytes
+    head_budget = (budget * 2) // 3
+    tail_budget = budget - head_budget
+    head = _decode_utf8_prefix(raw, head_budget)
+    tail = _decode_utf8_suffix(raw, tail_budget)
+    dropped = max(0, orig_len - len(head.encode("utf-8")) - len(tail.encode("utf-8")))
+    marker = f"\n...[truncated {dropped} bytes]...\n"
+    clamped = f"{head}{marker}{tail}"
+    if len(clamped.encode("utf-8")) > max_bytes:
+        clamped = _decode_utf8_prefix(clamped.encode("utf-8"), max_bytes)
+    return clamped, orig_len
+
+
+def _copy_event_with_updates(event: Any, updates: dict[str, Any]) -> Any:
+    if hasattr(event, "model_copy"):
+        return event.model_copy(update=updates)
+    if is_dataclass(event):
+        return replace(event, **updates)
+    cloned = copy.copy(event)
+    for key, val in updates.items():
+        setattr(cloned, key, val)
+    return cloned
+
+
+def sanitize_whitecircle_events(
+    events: list[Any],
+    *,
+    max_name_chars: int = MAX_EVENT_NAME_CHARS,
+    max_call_id_chars: int = MAX_EVENT_CALL_ID_CHARS,
+    max_content_bytes: int = MAX_EVENT_CONTENT_BYTES,
+) -> tuple[list[Any], list[str]]:
+    """Clamp outbound White Circle event fields that exceed API limits without mutating normal events.
+
+    Returns ``(sanitized_events, notes)`` where ``notes`` describes every clamped field and its original size.
+    Normal events within limits are returned as the exact original objects.
+    """
+    out: list[Any] = []
+    notes: list[str] = []
+    id_limits = (("name", max_name_chars), ("call_id", max_call_id_chars))
+    for event in events:
+        fields_set = getattr(event, "model_fields_set", None)
+        updates: dict[str, Any] = {}
+        for field_name, limit in id_limits:
+            if fields_set is not None and field_name not in fields_set:
+                continue
+            val = getattr(event, field_name, None)
+            if isinstance(val, str) and len(val) > limit:
+                clamped = clamp_event_identifier(val, limit)
+                updates[field_name] = clamped
+                notes.append(f"event.{field_name} ({len(val)} chars -> {len(clamped)})")
+        for field_name in _CONTENT_FIELDS:
+            if fields_set is not None and field_name not in fields_set:
+                continue
+            val = getattr(event, field_name, None)
+            if val is None:
+                continue
+            clamped_val, orig_bytes = clamp_event_payload(val, max_content_bytes)
+            if orig_bytes is not None:
+                updates[field_name] = clamped_val
+                new_bytes = len(clamped_val.encode("utf-8"))
+                notes.append(f"event.{field_name} ({orig_bytes} bytes -> {new_bytes})")
+        out.append(_copy_event_with_updates(event, updates) if updates else event)
+    return out, notes
+
+
 class PacedWhiteCircleScorer(WhiteCircleScorer):
     """Drop-in ``WhiteCircleScorer`` subclass adding chunking, cross-process pacing, and rate-limit backoff."""
 
@@ -411,6 +536,14 @@ class PacedWhiteCircleScorer(WhiteCircleScorer):
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
+            events, sanitized_notes = sanitize_whitecircle_events(events)
+            if sanitized_notes:
+                logger.warning(
+                    "%s: sanitized %d outbound White Circle event field(s) to API limits: %s",
+                    self.term.owner,
+                    len(sanitized_notes),
+                    ", ".join(sanitized_notes),
+                )
             wc = require_whitecircle()
             conn_err_types = tuple(
                 t

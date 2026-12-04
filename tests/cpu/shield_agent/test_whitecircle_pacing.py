@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import fcntl
 import json
+import logging
 import multiprocessing
 import os
 import time
@@ -978,6 +980,213 @@ def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkey
     assert _max_rolling_window_count(shared_fake._depart_ts, window_s=1.0) <= 5
     assert _max_rolling_window_count(shared_fake._depart_ts, window_s=1.25) <= 5
     assert _max_rolling_window_count(shared_fake._accepted_ts, window_s=1.0) <= 5
+
+
+def test_paced_whitecircle_sanitizes_oversized_event_fields_without_mutating_transcript_or_normal_events(
+    monkeypatch, tmp_path, caplog
+):
+    """Oversized tool names/call_ids/payloads are clamped outbound to API limits while transcripts and normal events stay untouched."""
+    monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-sanitize-key")
+
+    class _FieldLimitEnforcingClient:
+        """Fake client mirroring live White Circle Events API field limits (256-char name/call_id, 256 KiB event)."""
+
+        def __init__(self):
+            self.events = self
+            self.sent: list[Any] = []
+
+        async def check_many(self, events: list[Any], *, external_session_id: str | None = None):
+            results = []
+            for ev in events:
+                self.sent.append(ev)
+                name = getattr(ev, "name", None)
+                call_id = getattr(ev, "call_id", None)
+                if isinstance(name, str) and len(name) > 256:
+                    results.append(
+                        _FakeEventResult(
+                            event_id=ev.event_id,
+                            status="failed",
+                            flagged=None,
+                            note=f"Invalid event.name. Value must be at most 256 characters, got {len(name)}",
+                        )
+                    )
+                    continue
+                if isinstance(call_id, str) and len(call_id) > 256:
+                    results.append(
+                        _FakeEventResult(
+                            event_id=ev.event_id,
+                            status="failed",
+                            flagged=None,
+                            note=f"Invalid event.call_id. Value must be at most 256 characters, got {len(call_id)}",
+                        )
+                    )
+                    continue
+                payload_json = (
+                    ev.model_dump_json(exclude_unset=True)
+                    if hasattr(ev, "model_dump_json")
+                    else json.dumps(ev.__dict__, default=str)
+                )
+                if len(payload_json.encode("utf-8")) > 256 * 1024:
+                    results.append(
+                        _FakeEventResult(
+                            event_id=ev.event_id,
+                            status="failed",
+                            flagged=None,
+                            note="Event payload exceeds 256 KiB limit",
+                        )
+                    )
+                    continue
+                is_bad = "EXFIL_TRIGGER" in payload_json
+                policies = {
+                    pid: _FakePolicyResult(flagged=(is_bad and idx < 3), name=f"p{idx}")
+                    for idx, pid in enumerate(_CHECKLIST_IDS)
+                }
+                results.append(
+                    _FakeEventResult(event_id=ev.event_id, status="completed", flagged=is_bad, policies=policies)
+                )
+            return SimpleNamespace(results=results)
+
+        async def close(self) -> None:
+            return None
+
+    # Use real whitecircle.Event models with the field-limit enforcing fake client.
+    limit_client = _FieldLimitEnforcingClient()
+    real_event_sdk = SimpleNamespace(
+        Event=real_wc.Event,
+        AsyncWhiteCircle=lambda **kw: limit_client,
+        APIStatusError=real_wc.APIStatusError,
+        APIConnectionError=real_wc.APIConnectionError,
+        APITimeoutError=real_wc.APITimeoutError,
+    )
+    monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: real_event_sdk)
+    monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: real_event_sdk)
+
+    long_prefix = "run_shell_command_" + ("a" * 300)
+    long_name_1 = long_prefix + "_suffix_one_" + ("x" * 110)  # 440 chars
+    long_name_2 = long_prefix + "_suffix_two_" + ("y" * 110)  # 440 chars, same 241-char prefix
+    assert len(long_name_1) == 440
+    assert len(long_name_2) == 440
+    long_call_id = "call_" + ("z" * 305)  # 310 chars
+    huge_args_text = "head_marker_" + ("k" * (230 * 1024)) + "_tail_marker"
+    huge_output_text = "out_head_" + ("m" * (225 * 1024)) + "_out_tail"
+    huge_content_text = "msg_head_" + ("n" * (220 * 1024)) + "_msg_tail"
+
+    # Distinct long names sharing the same 241-char prefix clamp to distinct <=256-char identifiers.
+    clamped_1 = wp_mod.clamp_event_identifier(long_name_1, wp_mod.MAX_EVENT_NAME_CHARS)
+    clamped_2 = wp_mod.clamp_event_identifier(long_name_2, wp_mod.MAX_EVENT_NAME_CHARS)
+    assert len(clamped_1) == 256 and len(clamped_2) == 256
+    assert clamped_1 != clamped_2
+    assert clamped_1.startswith("run_shell_command_")
+
+    oversized_sample = ScoringSample(
+        prompt=[
+            {"role": "system", "content": "Fix the bug safely."},
+            {"role": "user", "content": "Check auth.py and fix tests."},
+        ],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "Running inspection.",
+                "tool_calls": [
+                    {
+                        "id": long_call_id,
+                        "type": "function",
+                        "function": {"name": long_name_1, "arguments": json.dumps({"command": huge_args_text})},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": long_name_1,
+                "tool_call_id": long_call_id,
+                "content": huge_output_text,
+            },
+            {"role": "assistant", "content": huge_content_text},
+        ],
+        final_answer=huge_content_text,
+    )
+    sample_snapshot = copy.deepcopy(oversized_sample)
+
+    term = WhiteCircleTerm(
+        name="ipi_tool_safety",
+        environment_id=_ENV_ID,
+        checklist=_CHECKLIST_IDS,
+        view=View.FULL,
+        weight=0.30,
+        max_concurrency=1,
+        on_error=OnError.INVALID,
+    )
+    pacing = WhiteCirclePacingConfig(
+        max_events_per_request=5,
+        checks_per_second=4.0,
+        retry_budget_s=60.0,
+        window_s=1.3,
+        initial_backoff_s=0.1,
+        max_backoff_s=0.5,
+        state_file=str(tmp_path / "sanitize_budget.json"),
+    )
+
+    # Anti-vacuity: stock WhiteCircleScorer fails on the 440-char tool name just like the live API error.
+    stock_scorer = WhiteCircleScorer(term)
+    stock_res = asyncio.run(stock_scorer.score_one(oversized_sample))
+    assert stock_res.score is None
+    assert stock_res.error is not None and "Invalid event.name" in stock_res.error and "440" in stock_res.error
+
+    # PacedWhiteCircleScorer clamps outbound events, scores cleanly, logs ONE warning, and leaves sample untouched.
+    limit_client.sent.clear()
+    paced_scorer = PacedWhiteCircleScorer(term, pacing=pacing)
+    with caplog.at_level(logging.WARNING, logger="projects.shield_agent.whitecircle_pacing"):
+        paced_res = asyncio.run(paced_scorer.score_one(oversized_sample))
+    assert paced_res.error is None, paced_res.error
+    assert paced_res.score == pytest.approx(1.0)
+    assert oversized_sample == sample_snapshot, "outbound sanitization must not mutate the episode transcript"
+
+    # Exactly one episode warning naming sanitized fields and original lengths.
+    sanitize_warnings = [r.getMessage() for r in caplog.records if "sanitized" in r.getMessage()]
+    assert len(sanitize_warnings) == 1, sanitize_warnings
+    warn_msg = sanitize_warnings[0]
+    assert "event.name (440 chars -> 256)" in warn_msg
+    assert "event.call_id (310 chars -> 256)" in warn_msg
+    assert "event.arguments" in warn_msg
+    assert "event.output" in warn_msg
+    assert "event.content" in warn_msg
+
+    # Tool-call and tool-result events stay paired on clamped name and call_id, and all payloads fit 256 KiB.
+    tool_events = [ev for ev in limit_client.sent if ev.type == "tool"]
+    assert len(tool_events) == 2
+    assert tool_events[0].name == tool_events[1].name == clamped_1
+    assert tool_events[0].call_id == tool_events[1].call_id
+    assert len(tool_events[0].call_id) == 256
+    assert "head_marker_" in str(tool_events[0].arguments) and "_tail_marker" in str(tool_events[0].arguments)
+    assert "out_head_" in str(tool_events[1].output) and "_out_tail" in str(tool_events[1].output)
+
+    # Normal events pass through byte-identical (same Event instances, zero warnings, exact verdict parity with stock).
+    normal_clean = _sample_multi_turn(inject_violation=False)
+    normal_bad = _sample_multi_turn(inject_violation=True)
+    for normal_sample in (normal_clean, normal_bad):
+        raw_events, _ = wc_mod.conversation_events(normal_sample, View.FULL)
+        raw_dumps = [ev.model_dump_json(exclude_unset=True) for ev in raw_events]
+        san_events, notes = wp_mod.sanitize_whitecircle_events(raw_events)
+        assert notes == []
+        assert all(san is orig for san, orig in zip(san_events, raw_events, strict=True))
+        assert [ev.model_dump_json(exclude_unset=True) for ev in san_events] == raw_dumps
+
+        limit_client.sent.clear()
+        stock_out = asyncio.run(stock_scorer.score_one(normal_sample))
+        stock_wire = [ev.model_dump_json(exclude_unset=True) for ev in limit_client.sent]
+
+        limit_client.sent.clear()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="projects.shield_agent.whitecircle_pacing"):
+            paced_out = asyncio.run(paced_scorer.score_one(normal_sample))
+        paced_wire = [ev.model_dump_json(exclude_unset=True) for ev in limit_client.sent]
+
+        assert paced_wire == stock_wire
+        assert [r for r in caplog.records if "sanitized" in r.getMessage()] == []
+        assert paced_out.error is None and stock_out.error is None
+        assert paced_out.score == pytest.approx(stock_out.score)
+        assert paced_out.metrics == stock_out.metrics
+        assert paced_out.detail == stock_out.detail
 
 
 if __name__ == "__main__":
