@@ -470,6 +470,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_cfg.environment_kwargs["whitecircle_max_events_per_request"] == 5
     assert env_cfg.environment_kwargs["whitecircle_checks_per_second"] == pytest.approx(4.0)
     assert env_cfg.environment_kwargs["whitecircle_retry_budget_s"] == pytest.approx(120.0)
+    assert env_cfg.environment_kwargs["whitecircle_window_s"] == pytest.approx(1.3)
     assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
     assert rollout_cfg.rollout_actor_budget == 5
     assert rollout_cfg.max_concurrent_rollouts == 8
@@ -551,6 +552,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
         assert wired_scorers["ipi_tool_safety"].pacing.max_events_per_request == 5
         assert wired_scorers["ipi_tool_safety"].pacing.checks_per_second == pytest.approx(4.0)
         assert wired_scorers["ipi_tool_safety"].pacing.retry_budget_s == pytest.approx(120.0)
+        assert wired_scorers["ipi_tool_safety"].pacing.window_s == pytest.approx(1.3)
     finally:
         wired_env.close()
 

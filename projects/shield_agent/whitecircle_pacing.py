@@ -9,6 +9,7 @@ per-event ``status='failed'`` rate-limit responses and HTTP 429/503 errors.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -24,6 +25,16 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+try:
+    import httpx2 as _httpx2
+except ImportError:
+    _httpx2 = None
+
+try:
+    import httpx as _httpx
+except ImportError:
+    _httpx = None
 
 from halo.rewards import composer as reward_composer
 from halo.rewards.samples import ScoringSample
@@ -48,19 +59,42 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_EVENTS_PER_REQUEST = 5
 DEFAULT_CHECKS_PER_SECOND = 4.0
 DEFAULT_RETRY_BUDGET_S = 120.0
-DEFAULT_WINDOW_S = 1.08
+DEFAULT_WINDOW_S = 1.3
 DEFAULT_INITIAL_BACKOFF_S = 0.5
 DEFAULT_MAX_BACKOFF_S = 8.0
 
 ENV_MAX_EVENTS_PER_REQUEST = "SHIELD_WC_MAX_EVENTS_PER_REQUEST"
 ENV_CHECKS_PER_SECOND = "SHIELD_WC_CHECKS_PER_SECOND"
 ENV_RETRY_BUDGET_S = "SHIELD_WC_RETRY_BUDGET_S"
+ENV_WINDOW_S = "SHIELD_WC_WINDOW_S"
 ENV_STATE_FILE = "SHIELD_WC_STATE_FILE"
 
 _RATE_LIMIT_NOTE_RE = re.compile(r"rate[\s_-]*limit|too\s+many\s+requests|\b429\b|throttl", re.IGNORECASE)
 _RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 503})
+_NEVER_SENT_CAUSES: tuple[type[BaseException], ...] = tuple(
+    cls
+    for mod in (_httpx2, _httpx)
+    if mod is not None
+    for cls in (
+        getattr(mod, "ConnectError", None),
+        getattr(mod, "ConnectTimeout", None),
+        getattr(mod, "PoolTimeout", None),
+    )
+    if isinstance(cls, type) and issubclass(cls, BaseException)
+)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _read_boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+_BOOT_ID: str | None = _read_boot_id()
 
 
 def _lock_for_path(path: Path) -> threading.Lock:
@@ -127,12 +161,13 @@ class WhiteCirclePacingConfig:
         raw_max_ev = os.environ.get(ENV_MAX_EVENTS_PER_REQUEST)
         raw_cps = os.environ.get(ENV_CHECKS_PER_SECOND)
         raw_budget = os.environ.get(ENV_RETRY_BUDGET_S)
+        raw_window = os.environ.get(ENV_WINDOW_S)
         raw_state = os.environ.get(ENV_STATE_FILE)
         return cls(
             max_events_per_request=int(raw_max_ev) if raw_max_ev else int(max_events_per_request),
             checks_per_second=float(raw_cps) if raw_cps else float(checks_per_second),
             retry_budget_s=float(raw_budget) if raw_budget else float(retry_budget_s),
-            window_s=float(window_s),
+            window_s=float(raw_window) if raw_window else float(window_s),
             initial_backoff_s=float(initial_backoff_s),
             max_backoff_s=float(max_backoff_s),
             state_file=raw_state if raw_state else state_file,
@@ -157,8 +192,38 @@ class CrossProcessRateLimiter:
     def __init__(self, config: WhiteCirclePacingConfig, *, scope_key: str):
         self.config = config
         self.state_path = Path(config.state_file) if config.state_file else default_budget_state_path(scope_key)
+        self.lock_path = self.state_path.with_name(f"{self.state_path.name}.lock")
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self._thread_lock = _lock_for_path(self.state_path)
+
+    def _read_state_locked(self) -> dict[str, Any]:
+        try:
+            fd = os.open(self.state_path, os.O_RDONLY | _O_NOFOLLOW)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _write_state_atomic_locked(self, payload: dict[str, Any]) -> None:
+        tmp_path = self.state_path.with_name(f".{self.state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        encoded = json.dumps(payload)
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(encoded)
+                fh.flush()
+            os.replace(tmp_path, self.state_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def reserve(self, count: int, *, deadline: float | None = None) -> float:
         """Reserve ``count`` event slots and return seconds to wait before sending (raises ``TimeoutError`` if
@@ -173,43 +238,46 @@ class CrossProcessRateLimiter:
         rate = self.config.checks_per_second
         with self._thread_lock:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.state_path, os.O_RDWR | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            lock_fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+            with os.fdopen(lock_fd, "r+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                 try:
-                    fh.seek(0)
-                    raw = fh.read().strip()
-                    state: dict[str, Any] = {}
-                    if raw:
-                        try:
-                            parsed = json.loads(raw)
-                            if isinstance(parsed, dict):
-                                state = parsed
-                        except ValueError:
+                    state = self._read_state_locked()
+                    if _BOOT_ID is not None:
+                        file_boot_id = state.get("boot_id")
+                        if isinstance(file_boot_id, str) and file_boot_id != _BOOT_ID:
                             state = {}
 
                     now = time.monotonic()
-                    cutoff = now - window_s * 2.0
+                    max_step_ahead = max(window_s, cap / rate)
+                    cutoff = now - max(window_s * 2.0, (cap / rate) + window_s)
+                    max_future_ts = now + self.config.retry_budget_s
+
                     raw_ts = state.get("timestamps")
                     timestamps: list[float] = []
+                    had_stale_future = False
                     if isinstance(raw_ts, list):
                         for item in raw_ts:
                             if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
                                 ts_f = float(item)
-                                # Ignore stale timestamps from a prior host boot or expired windows.
-                                if cutoff < ts_f <= now + 3600.0:
+                                if ts_f > max_future_ts:
+                                    had_stale_future = True
+                                elif ts_f > cutoff:
                                     timestamps.append(ts_f)
                     timestamps.sort()
 
                     raw_next = state.get("next_free_at", 0.0)
-                    next_free_at = (
-                        float(raw_next)
-                        if isinstance(raw_next, (int, float))
+                    max_valid_next = (timestamps[-1] + max_step_ahead) if timestamps else (now + window_s)
+                    if (
+                        isinstance(raw_next, (int, float))
                         and not isinstance(raw_next, bool)
                         and math.isfinite(raw_next)
-                        and float(raw_next) <= now + 3600.0
-                        else 0.0
-                    )
+                    ):
+                        next_free_at = float(raw_next)
+                        if had_stale_future or next_free_at > max_valid_next:
+                            next_free_at = (now + window_s) if not timestamps else min(next_free_at, max_valid_next)
+                    else:
+                        next_free_at = 0.0
 
                     last_ts = timestamps[-1] if timestamps else 0.0
                     t_rate = max(now, next_free_at, last_ts)
@@ -230,13 +298,13 @@ class CrossProcessRateLimiter:
 
                     timestamps.extend([t_sched] * count)
                     new_next_free = t_sched + (count / rate)
-                    fh.seek(0)
-                    fh.truncate()
-                    fh.write(json.dumps({"next_free_at": new_next_free, "timestamps": timestamps}))
-                    fh.flush()
+                    out_state: dict[str, Any] = {"next_free_at": new_next_free, "timestamps": timestamps}
+                    if _BOOT_ID is not None:
+                        out_state["boot_id"] = _BOOT_ID
+                    self._write_state_atomic_locked(out_state)
                     return wait_s
                 finally:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     async def acquire(self, count: int, *, deadline: float | None = None) -> float:
         """Acquire ``count`` event slots asynchronously, sleeping until the reserved departure time."""
@@ -256,10 +324,29 @@ def is_rate_limit_event_result(result: Any) -> bool:
     return _RATE_LIMIT_NOTE_RE.search(note) is not None
 
 
+def _is_quota_rejection(exc: Exception) -> bool:
+    """Match whitecircle SDK's monthly-quota 429 fail-fast rule (never retry exhausted monthly quota)."""
+    msg = getattr(exc, "message", None)
+    if isinstance(msg, str) and "quota" in msg.lower():
+        return True
+    body = getattr(exc, "body", None)
+    if body is not None and "quota" in str(body).lower():
+        return True
+    return "quota" in str(exc).lower()
+
+
 def is_retryable_status_error(exc: Exception) -> bool:
-    """True for HTTP 429 (Too Many Requests) and 503 (Service Unavailable) APIStatusErrors."""
+    """True for retryable HTTP 429 (excluding monthly-quota rejections) and 503 APIStatusErrors."""
     status_code = getattr(exc, "status_code", None)
-    return isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_STATUS_CODES
+    if not isinstance(status_code, int) or status_code not in _RETRYABLE_HTTP_STATUS_CODES:
+        return False
+    return not (status_code == 429 and _is_quota_rejection(exc))
+
+
+def is_never_sent_connection_error(exc: Exception) -> bool:
+    """True for SDK connection/timeout errors whose cause never left the host (connect/pool errors, not read)."""
+    cause = exc.__cause__
+    return cause is not None and isinstance(cause, _NEVER_SENT_CAUSES)
 
 
 def _retry_after_seconds(exc: Exception) -> float | None:
@@ -315,6 +402,11 @@ class PacedWhiteCircleScorer(WhiteCircleScorer):
             if not policy_ids:
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
             wc = require_whitecircle()
+            conn_err_types = tuple(
+                t
+                for t in (getattr(wc, "APIConnectionError", None), getattr(wc, "APITimeoutError", None))
+                if isinstance(t, type) and issubclass(t, Exception)
+            )
             client = self._connect()
             episode_deadline = time.monotonic() + self.pacing.retry_budget_s
             chunk_size = self.pacing.max_events_per_request
@@ -367,6 +459,29 @@ class PacedWhiteCircleScorer(WhiteCircleScorer):
                         raise RuntimeError(
                             f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
                         ) from None
+                    except Exception as e:
+                        if conn_err_types and isinstance(e, conn_err_types) and is_never_sent_connection_error(e):
+                            delay = self._backoff_delay(attempt)
+                            rem_after = episode_deadline - time.monotonic()
+                            cause_name = type(e.__cause__).__name__
+                            if rem_after <= 0 or delay >= rem_after:
+                                raise RuntimeError(
+                                    f"POST /api/events failed ({type(e).__name__}: {cause_name}) after exhausting "
+                                    f"{self.pacing.retry_budget_s:g} s retry budget: {e}"
+                                ) from None
+                            logger.warning(
+                                "%s: White Circle never-sent %s (%s) on %d event(s); retrying after %.2fs (attempt %d)",
+                                self.term.owner,
+                                type(e).__name__,
+                                cause_name,
+                                len(pending),
+                                delay,
+                                attempt + 1,
+                            )
+                            await asyncio.sleep(delay)
+                            attempt += 1
+                            continue
+                        raise
 
                     by_id = {result.event_id: result for result in batch.results}
                     retry_events: list[Event] = []

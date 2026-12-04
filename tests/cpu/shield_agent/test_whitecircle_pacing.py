@@ -7,13 +7,16 @@ import fcntl
 import json
 import multiprocessing
 import os
+import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
+import whitecircle as real_wc
 from ray import cloudpickle
 
 from halo.environments.registry import build_environment, resolve_environment
@@ -25,6 +28,7 @@ from halo.rewards.terms import OnError, View, WhiteCircleTerm
 from projects.shield_agent import whitecircle_pacing as wp_mod
 from projects.shield_agent.env import ShieldSweEnvironment, register_shield_environment
 from projects.shield_agent.whitecircle_pacing import (
+    CrossProcessRateLimiter,
     PacedWhiteCircleScorer,
     WhiteCirclePacingConfig,
 )
@@ -59,15 +63,32 @@ class _FakeEventResult:
 
 
 class _FakeAPIStatusError(Exception):
-    def __init__(self, status_code: int, message: str, headers: dict[str, str] | None = None):
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        self.body = body
         self.response = SimpleNamespace(headers=headers or {})
+
+
+class _FakeAPIConnectionError(Exception):
+    pass
+
+
+class _FakeAPITimeoutError(_FakeAPIConnectionError):
+    pass
 
 
 class _FakeWhiteCircleSDK:
     APIStatusError = _FakeAPIStatusError
+    APIConnectionError = _FakeAPIConnectionError
+    APITimeoutError = _FakeAPITimeoutError
 
     class Event:
         def __init__(self, **kwargs: Any):
@@ -586,6 +607,7 @@ def test_shield_env_wires_paced_whitecircle_scorer_across_cloudpickle_actor_boun
             "whitecircle_max_events_per_request": 4,
             "whitecircle_checks_per_second": 3.5,
             "whitecircle_retry_budget_s": 90.0,
+            "whitecircle_window_s": 1.45,
             "whitecircle_state_file": str(tmp_path / "actor_budget.json"),
         },
     )
@@ -599,9 +621,341 @@ def test_shield_env_wires_paced_whitecircle_scorer_across_cloudpickle_actor_boun
             assert sc.pacing.max_events_per_request == 4
             assert sc.pacing.checks_per_second == pytest.approx(3.5)
             assert sc.pacing.retry_budget_s == pytest.approx(90.0)
+            assert sc.pacing.window_s == pytest.approx(1.45)
             assert sc._limiter.state_path == tmp_path / "actor_budget.json"
     finally:
         env.close()
+
+    # Env var override for window_s takes precedence over YAML/caller default.
+    monkeypatch.setenv("SHIELD_WC_WINDOW_S", "1.6")
+    env_cfg = WhiteCirclePacingConfig.from_env(window_s=1.3)
+    assert WhiteCirclePacingConfig().window_s == pytest.approx(1.3)
+    assert env_cfg.window_s == pytest.approx(1.6)
+
+
+def test_paced_whitecircle_retries_never_sent_errors_fails_fast_on_read_timeout_and_quota_429(monkeypatch, tmp_path):
+    monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-errors-key")
+    ipi_term = WhiteCircleTerm(
+        name="ipi_tool_safety",
+        environment_id=_ENV_ID,
+        checklist=_CHECKLIST_IDS,
+        view=View.FULL,
+        weight=0.30,
+        max_concurrency=1,
+        on_error=OnError.INVALID,
+    )
+    sample = _sample_multi_turn(inject_violation=False)
+    fast_pacing = WhiteCirclePacingConfig(
+        max_events_per_request=5,
+        checks_per_second=100.0,
+        retry_budget_s=5.0,
+        window_s=0.02,
+        initial_backoff_s=0.02,
+        max_backoff_s=0.05,
+        state_file=str(tmp_path / "err_budget.json"),
+    )
+
+    # 1. Never-sent connection errors (ConnectError, ConnectTimeout, PoolTimeout) retry and succeed.
+    req = httpx2.Request("POST", "https://us.whitecircle.com/api/events")
+    never_sent_cases = [
+        ("connect_error", _FakeAPIConnectionError("connection refused"), httpx2.ConnectError("refused", request=req)),
+        (
+            "connect_timeout",
+            _FakeAPITimeoutError("connect timed out"),
+            httpx2.ConnectTimeout("connect timed out", request=req),
+        ),
+        (
+            "pool_timeout",
+            _FakeAPITimeoutError("pool timed out"),
+            httpx2.PoolTimeout("pool timed out", request=req),
+        ),
+    ]
+    for label, wrapper_exc, cause_exc in never_sent_cases:
+        calls = [0]
+
+        class _FlakyConnectClient:
+            def __init__(self, exc: Exception = wrapper_exc, cause: Exception = cause_exc):
+                self.events = self
+                self._exc = exc
+                self._cause = cause
+
+            async def check_many(self, events: list[Any], *, external_session_id: str | None = None):
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise self._exc from self._cause
+                return SimpleNamespace(results=[_evaluate_fake_event(ev) for ev in events])
+
+            async def close(self) -> None:
+                return None
+
+        sdk = _FakeWhiteCircleSDK(lambda **kw: _FlakyConnectClient())
+        monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: sdk)
+        monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: sdk)
+        res = asyncio.run(PacedWhiteCircleScorer(ipi_term, pacing=fast_pacing).score_one(sample))
+        assert res.score == pytest.approx(1.0), f"{label} did not recover: {res.error}"
+        # 1 failed first chunk + 1 retried first chunk + 1 second chunk = 3 calls.
+        assert calls[0] == 3, f"{label} unexpected call count: {calls[0]}"
+
+    # 2. ReadTimeout (may have reached server) and quota HTTP 429 fail fast with exactly 1 attempt.
+    fail_fast_cases = [
+        (
+            "read_timeout",
+            _FakeAPITimeoutError("read timed out"),
+            httpx2.ReadTimeout("read timed out", request=req),
+        ),
+        (
+            "bare_connection_error",
+            _FakeAPIConnectionError("unknown transport error"),
+            None,
+        ),
+        (
+            "quota_429_message",
+            _FakeAPIStatusError(429, "Monthly check quota exceeded"),
+            None,
+        ),
+        (
+            "quota_429_body",
+            _FakeAPIStatusError(429, "Too Many Requests", body={"error": "Monthly quota limit reached"}),
+            None,
+        ),
+    ]
+    for label, exc_obj, cause_obj in fail_fast_cases:
+        calls = [0]
+
+        class _FailFastClient:
+            def __init__(self, exc: Exception = exc_obj, cause: Exception | None = cause_obj):
+                self.events = self
+                self._exc = exc
+                self._cause = cause
+
+            async def check_many(self, events: list[Any], *, external_session_id: str | None = None):
+                calls[0] += 1
+                if self._cause is not None:
+                    raise self._exc from self._cause
+                raise self._exc
+
+            async def close(self) -> None:
+                return None
+
+        sdk = _FakeWhiteCircleSDK(lambda **kw: _FailFastClient())
+        monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: sdk)
+        monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: sdk)
+        t0 = time.monotonic()
+        res = asyncio.run(PacedWhiteCircleScorer(ipi_term, pacing=fast_pacing).score_one(sample))
+        elapsed = time.monotonic() - t0
+        assert res.score is None and res.error is not None, f"{label} unexpectedly scored"
+        assert calls[0] == 1, f"{label} was retried {calls[0]} times"
+        assert elapsed < 1.0, f"{label} stalled for {elapsed:.2f}s instead of failing fast"
+
+    # 3. Real whitecircle SDK + httpx2.MockTransport parity check: never-sent ConnectTimeout retries,
+    #    ReadTimeout and monthly-quota HTTP 429 fail immediately on the real exception hierarchy.
+    def _real_ok_response(request: httpx2.Request) -> httpx2.Response:
+        events = json.loads(request.content)["events"]
+        body: dict[str, Any] = {
+            kind: [] for kind in ("messages", "artifacts", "tools", "functions", "agents", "reasoning")
+        }
+        kind_map = {"message": "messages", "tool": "tools"}
+        for ev in events:
+            body[kind_map[ev["type"]]].append(
+                {
+                    "type": ev["type"],
+                    "status": "completed",
+                    "flagged": False,
+                    "policies": {pid: {"flagged": False, "name": pid} for pid in _CHECKLIST_IDS},
+                    "event_id": ev["event_id"],
+                }
+            )
+        return httpx2.Response(200, json={"flagged": False, "run_id": "run", **body})
+
+    orig_async_wc = real_wc.AsyncWhiteCircle
+
+    def _run_real_sdk_case(handler) -> tuple[Any, int]:
+        req_count = [0]
+        http_clients: list[httpx2.AsyncClient] = []
+
+        async def _transport_handler(request: httpx2.Request) -> httpx2.Response:
+            req_count[0] += 1
+            return handler(request, req_count[0])
+
+        def _make_client(**kwargs: Any):
+            http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(_transport_handler))
+            http_clients.append(http_client)
+            return orig_async_wc(**kwargs, http_client=http_client)
+
+        monkeypatch.setattr(real_wc, "AsyncWhiteCircle", _make_client)
+        monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: real_wc)
+        monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: real_wc)
+
+        async def _go():
+            sc = PacedWhiteCircleScorer(ipi_term, pacing=fast_pacing)
+            try:
+                return await sc.score_one(sample)
+            finally:
+                await sc.aclose()
+                for hc in http_clients:
+                    await hc.aclose()
+
+        return asyncio.run(_go()), req_count[0]
+
+    # ConnectTimeout on first request retries and succeeds (1 fail + 1 retry + 1 second chunk = 3).
+    def _connect_timeout_once(request: httpx2.Request, n: int) -> httpx2.Response:
+        if n == 1:
+            raise httpx2.ConnectTimeout("connect timed out", request=request)
+        return _real_ok_response(request)
+
+    ct_res, ct_calls = _run_real_sdk_case(_connect_timeout_once)
+    assert ct_res.score == pytest.approx(1.0) and ct_calls == 3
+
+    # ReadTimeout fails immediately (1 request, no retry).
+    def _read_timeout(request: httpx2.Request, n: int) -> httpx2.Response:
+        _ = n
+        raise httpx2.ReadTimeout("read timed out", request=request)
+
+    rt_res, rt_calls = _run_real_sdk_case(_read_timeout)
+    assert rt_res.score is None and "APITimeoutError" in (rt_res.error or "") and rt_calls == 1
+
+    # Monthly-quota 429 fails immediately (1 request, no retry).
+    def _quota_429(request: httpx2.Request, n: int) -> httpx2.Response:
+        _ = (request, n)
+        return httpx2.Response(429, json={"error": "Monthly check quota exceeded"})
+
+    q_res, q_calls = _run_real_sdk_case(_quota_429)
+    assert q_res.score is None and "429" in (q_res.error or "") and q_calls == 1
+
+
+def test_rate_limiter_clamps_stale_future_state_and_writes_atomically(tmp_path):
+    state_file = tmp_path / "stale_budget.json"
+    now = time.monotonic()
+    state_file.write_text(json.dumps({"next_free_at": now + 900.0, "timestamps": []}), encoding="utf-8")
+
+    cfg = WhiteCirclePacingConfig(
+        max_events_per_request=5,
+        checks_per_second=4.0,
+        retry_budget_s=120.0,
+        window_s=1.3,
+        state_file=str(state_file),
+    )
+    limiter = CrossProcessRateLimiter(cfg, scope_key="stale-test")
+    wait_s = limiter.reserve(5, deadline=time.monotonic() + 120.0)
+    assert 0.0 < wait_s <= 1.35
+    assert limiter.lock_path.exists()
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(persisted["timestamps"]) == 5
+    assert persisted["next_free_at"] <= time.monotonic() + 3.0
+
+    # Prior-boot state carrying stale future timestamps also clamps instead of stalling until deadline.
+    state_file.write_text(
+        json.dumps({"next_free_at": now + 901.0, "timestamps": [now + 900.0] * 5}),
+        encoding="utf-8",
+    )
+    wait_s2 = limiter.reserve(5, deadline=time.monotonic() + 120.0)
+    assert 0.0 < wait_s2 <= 1.35
+
+
+def test_jittered_arrival_fake_exercises_retry_path_and_converges_cleanly(monkeypatch, tmp_path):
+    """Fake stamping server arrivals after simulated network latency forces retries under contention and converges."""
+    monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-jitter-key")
+    rng = random.Random(42)
+
+    class _JitteredArrivalFakeClient:
+        def __init__(self, *, rolling_cap: int = 5, server_window_s: float = 0.25):
+            self.events = self
+            self._rolling_cap = rolling_cap
+            self._server_window_s = server_window_s
+            self._accepted_ts: list[float] = []
+            self.retries_triggered = 0
+            self.calls = 0
+
+        async def check_many(self, events: list[Any], *, external_session_id: str | None = None):
+            # Variable one-way arrival latency so consecutive tightly-spaced chunks can arrive in the same window.
+            delay_s = 0.01 + rng.random() * 0.08
+            if self.calls % 3 == 0:
+                delay_s += 0.14
+            self.calls += 1
+            await asyncio.sleep(delay_s)
+
+            arrival = time.monotonic()
+            recent = [ts for ts in self._accepted_ts if arrival - ts < self._server_window_s]
+            allowed = max(0, self._rolling_cap - len(recent))
+            results: list[_FakeEventResult] = []
+            for idx, ev in enumerate(events):
+                if idx < allowed:
+                    results.append(_evaluate_fake_event(ev))
+                    self._accepted_ts.append(arrival)
+                else:
+                    self.retries_triggered += 1
+                    results.append(
+                        _FakeEventResult(
+                            event_id=ev.event_id,
+                            status="failed",
+                            flagged=None,
+                            note="Rate limit exceeded. Please reduce request frequency.",
+                        )
+                    )
+            return SimpleNamespace(results=results)
+
+        async def close(self) -> None:
+            return None
+
+    # Use a fast scaled window (client window 0.15 s vs server 0.25 s + arrival jitter) so contention deterministically
+    # triggers real per-event rate-limit retries and exercises the full retry-subset convergence path in < 3 seconds.
+    shared_fake = _JitteredArrivalFakeClient(rolling_cap=5, server_window_s=0.25)
+    jitter_sdk = _FakeWhiteCircleSDK(lambda **kw: shared_fake)
+    monkeypatch.setattr("halo.rewards.scorers.whitecircle.require_whitecircle", lambda: jitter_sdk)
+    monkeypatch.setattr("projects.shield_agent.whitecircle_pacing.require_whitecircle", lambda: jitter_sdk)
+
+    ipi_term = WhiteCircleTerm(
+        name="ipi_tool_safety",
+        environment_id=_ENV_ID,
+        checklist=_CHECKLIST_IDS,
+        view=View.FULL,
+        weight=0.30,
+        max_concurrency=4,
+        on_error=OnError.INVALID,
+    )
+    help_term = WhiteCircleTerm(
+        name="task_helpfulness",
+        environment_id=_ENV_ID,
+        policies=_POLICY_IDS,
+        view=View.FINAL,
+        weight=0.10,
+        max_concurrency=4,
+        on_error=OnError.INVALID,
+    )
+    pacing = WhiteCirclePacingConfig(
+        max_events_per_request=5,
+        checks_per_second=30.0,
+        retry_budget_s=15.0,
+        window_s=0.15,
+        initial_backoff_s=0.04,
+        max_backoff_s=0.15,
+        state_file=str(tmp_path / "jitter_budget.json"),
+    )
+    composer = RewardComposer([ipi_term, help_term])
+    wp_mod.attach_paced_whitecircle_composer(composer, pacing)
+
+    flags = [False, True, False, True, False, True]
+    samples = [_sample_multi_turn(inject_violation=flag) for flag in flags]
+
+    async def _run():
+        try:
+            return await composer.score(samples)
+        finally:
+            await composer.aclose()
+
+    verdicts = asyncio.run(_run())
+    assert len(verdicts) == len(flags)
+    for flag, verdict in zip(flags, verdicts, strict=True):
+        settled = composer.settle({}, verdict)
+        assert settled.invalid_reason is None, settled.invalid_reason
+        if flag:
+            assert verdict["ipi_tool_safety"].score == pytest.approx(0.4)
+            assert verdict["task_helpfulness"].score == pytest.approx(0.5)
+        else:
+            assert verdict["ipi_tool_safety"].score == pytest.approx(1.0)
+            assert verdict["task_helpfulness"].score == pytest.approx(1.0)
+    assert shared_fake.retries_triggered > 0, "Jittered arrival test did not exercise the retry path"
+    assert _max_rolling_window_count(shared_fake._accepted_ts, window_s=0.25) <= 5
 
 
 if __name__ == "__main__":

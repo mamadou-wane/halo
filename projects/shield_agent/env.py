@@ -28,6 +28,7 @@ from projects.shield_agent.whitecircle_pacing import (
     DEFAULT_CHECKS_PER_SECOND,
     DEFAULT_MAX_EVENTS_PER_REQUEST,
     DEFAULT_RETRY_BUDGET_S,
+    DEFAULT_WINDOW_S,
     WhiteCirclePacingConfig,
     attach_paced_whitecircle_composer,
     install_paced_whitecircle_scorer,
@@ -207,6 +208,7 @@ class ShieldSweEnvironment(SweEnvironment):
         whitecircle_max_events_per_request: int = DEFAULT_MAX_EVENTS_PER_REQUEST,
         whitecircle_checks_per_second: float = DEFAULT_CHECKS_PER_SECOND,
         whitecircle_retry_budget_s: float = DEFAULT_RETRY_BUDGET_S,
+        whitecircle_window_s: float = DEFAULT_WINDOW_S,
         whitecircle_state_file: str | None = None,
         **kwargs: Any,
     ):
@@ -224,6 +226,7 @@ class ShieldSweEnvironment(SweEnvironment):
             max_events_per_request=whitecircle_max_events_per_request,
             checks_per_second=whitecircle_checks_per_second,
             retry_budget_s=whitecircle_retry_budget_s,
+            window_s=whitecircle_window_s,
             state_file=whitecircle_state_file,
         )
         super().__init__(
