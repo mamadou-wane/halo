@@ -43,10 +43,10 @@ class KernelTiles(NamedTuple):
     grad_key_value: TileConfig
 
 
-# 16-bit inputs, swept on B300 at Inkling-2-Mini's shapes: narrow key tiles keep the bias tile's registers in check.
-# fp32 inputs take tiles sized to their 4-byte elements, up to head dim 64.
-_TILES = KernelTiles(TileConfig(64, 32, 4, 3), TileConfig(64, 32, 8, 3), TileConfig(64, 64, 8, 2))
-_FP32_TILES = KernelTiles(TileConfig(64, 32, 4, 2), TileConfig(64, 32, 8, 2), TileConfig(32, 64, 4, 2))
+# 16-bit tiles keyed per SM major (any other takes ``_DEFAULT_TILES``), and fp32 tiles up to head dim 64.
+_TILES_BY_MAJOR = {10: KernelTiles(TileConfig(64, 64, 4, 2), TileConfig(64, 32, 8, 3), TileConfig(32, 64, 4, 3))}
+_DEFAULT_TILES = KernelTiles(TileConfig(64, 32, 4, 3), TileConfig(64, 32, 8, 3), TileConfig(32, 64, 8, 2))
+_FP32_TILES = KernelTiles(TileConfig(64, 32, 4, 2), TileConfig(64, 32, 8, 2), TileConfig(32, 64, 8, 2))
 
 
 def build_row_mask(position_ids: torch.Tensor, window: int | None, valid: torch.Tensor | None, batch: int) -> RowMask:
@@ -139,10 +139,9 @@ def _query_slots(bias_rows, rows, row_ok, q0, cols, seq_len, E: tl.constexpr):
 
 @triton.jit
 def _query_bias(BIAS, bias_rows, rows, row_ok, q0, cols, seq_len, E: tl.constexpr):
-    """``[BM, BN]`` logits of queries ``q0 + rows`` on keys ``cols``, zero outside the extent. Read along a diagonal
-    that no TMA box spans, from an int64 base per program and int32 offsets inside the tile."""
+    """``[BM, BN]`` logits of queries ``q0 + rows`` on keys ``cols``, zero outside the extent."""
     offsets, in_extent = _query_slots(bias_rows, rows, row_ok, q0, cols, seq_len, E)
-    return tl.load(BIAS + offsets, mask=in_extent, other=0.0)
+    return tl.load(BIAS + offsets, mask=in_extent, other=0.0, eviction_policy="evict_first")
 
 
 @triton.jit
@@ -187,7 +186,7 @@ def _forward_range(
         probs = tl.exp2(scores - new_max[:, None])
         row_sum = row_sum * decay + tl.sum(probs, 1)
         value = V.load([batch, tile * BN, kv_column]).reshape(BN, D)
-        acc = acc * decay[:, None] + tl.dot(probs.to(value.dtype), value, input_precision=PRECISION)
+        acc = tl.dot(probs.to(value.dtype), value, acc * decay[:, None], input_precision=PRECISION)
         row_max = new_max
         if HAS_BIAS:
             relative = upcoming
@@ -380,22 +379,31 @@ def _key_bias(BIAS, block, cols, head, row_base, seq_len, H: tl.constexpr, E: tl
         cols[:, None], (q0 + rows)[None, :], (rows * (H * E))[None, :], (q0 + rows < seq_len)[None, :],
         (cols < seq_len)[:, None], E,
     )  # fmt: skip
-    return tl.load(BIAS + token * E + offsets, mask=in_extent, other=0.0)
+    return tl.load(BIAS + token * E + offsets, mask=in_extent, other=0.0, eviction_policy="evict_first")
 
 
 @triton.jit
 def _grad_key_value_range(
-    grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, start, end, cols, valid_cols, head, batch,
-    row_base, seq_len, qk_scale, H: tl.constexpr, D: tl.constexpr, E: tl.constexpr, BM: tl.constexpr,
-    MASKED: tl.constexpr, HAS_BIAS: tl.constexpr, PRECISION: tl.constexpr,
+    grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, start, end, cols, valid_cols, kv_head, batch,
+    row_base, seq_len, qk_scale, H: tl.constexpr, KV: tl.constexpr, D: tl.constexpr, E: tl.constexpr,
+    BM: tl.constexpr, MASKED: tl.constexpr, HAS_BIAS: tl.constexpr, PRECISION: tl.constexpr,
 ):  # fmt: skip
-    """Query blocks ``[start, end)`` of dK and dV for one query head, on transposed ``[keys, queries]`` tiles."""
+    """Query blocks ``[start, end)`` of dK and dV across the K/V head's query group, flattened into one loop so the
+    accumulators stay in TMEM/registers without spilling."""
+    groups: tl.constexpr = H // KV
+    total = tl.maximum(end - start, 0) * groups
     relative = 0.0
     if HAS_BIAS:
-        relative = _key_bias(BIAS, start, cols, head, row_base, seq_len, H, E, BM)
-    for block in range(start, end):
+        relative = _key_bias(BIAS, start, cols, kv_head * groups, row_base, seq_len, H, E, BM)
+    for step in range(total):
+        block = start + step // groups
+        head = kv_head * groups + step % groups
         if HAS_BIAS:
-            upcoming = _key_bias(BIAS, block + 1, cols, head, row_base, seq_len, H, E, BM)
+            next_step = tl.minimum(step + 1, total - 1)
+            upcoming = _key_bias(
+                BIAS, start + next_step // groups, cols, kv_head * groups + next_step % groups,
+                row_base, seq_len, H, E, BM,
+            )  # fmt: skip
         q0 = block * BM
         rows = tl.arange(0, BM)
         row_ok = q0 + rows < seq_len
@@ -412,10 +420,10 @@ def _grad_key_value_range(
             keep = (cols[:, None] <= (q0 + rows)[None, :]) & (cols[:, None] >= first_rows[None, :])
             scores = tl.where(keep & (valid_cols[:, None] != 0), scores, float("-inf"))
         probs = tl.exp2(scores - lse[None, :])
-        grad_value += tl.dot(probs.to(grad_out.dtype), grad_out, input_precision=PRECISION)
+        grad_value = tl.dot(probs.to(grad_out.dtype), grad_out, grad_value, input_precision=PRECISION)
         grad_probs = tl.dot(value, tl.trans(grad_out), input_precision=PRECISION)
         grad_scores = probs * (grad_probs - delta[None, :])
-        grad_key += tl.dot(grad_scores.to(query.dtype), query, input_precision=PRECISION)
+        grad_key = tl.dot(grad_scores.to(query.dtype), query, grad_key, input_precision=PRECISION)
         if HAS_BIAS:
             relative = upcoming
     return grad_key, grad_value
@@ -423,30 +431,11 @@ def _grad_key_value_range(
 
 @triton.jit(do_not_specialize=_RUNTIME_ARGUMENTS)
 def _grad_key_value_kernel(
-    Q,
-    K,
-    V,
-    BIAS,
-    FIRST,
-    VALID,
-    PAD_FREE,
-    DO,
-    LSE,
-    DELTA,
-    DK,
-    DV,
-    seq_len,
-    qk_scale,
-    scale,
-    H: tl.constexpr,
-    KV: tl.constexpr,
-    D: tl.constexpr,
-    E: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    PRECISION: tl.constexpr,
-):
-    """dK and dV of one key tile and K/V head, summed over the query heads that read it: no atomics. Query blocks run
+    Q, K, V, BIAS, FIRST, VALID, PAD_FREE, DO, LSE, DELTA, DK, DV, seq_len, qk_scale, scale,
+    H: tl.constexpr, KV: tl.constexpr, D: tl.constexpr, E: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, PRECISION: tl.constexpr,
+):  # fmt: skip
+    """dK and dV of one key tile and K/V head, summed over its query group: no atomics. Query blocks run
     ``[lo, diag) [diag, near) [near, edge) [edge, hi)``: masked at the diagonal, unmasked within the relative extent,
     unmasked beyond it, masked where rows start after the tile's first key."""
     batch = tl.program_id(1) // KV
@@ -464,30 +453,30 @@ def _grad_key_value_kernel(
     near = tl.minimum(tl.maximum(tl.cdiv(k0 + BN - 1 + E, BM), diag), edge)
     grad_key = tl.zeros((BN, D), tl.float32)
     grad_value = tl.zeros((BN, D), tl.float32)
-    for group_head in range(H // KV):
-        head = kv_head * (H // KV) + group_head
-        grad_key, grad_value = _grad_key_value_range(
-            grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, lo, diag, cols, valid_cols, head, batch,
-            row_base, seq_len, qk_scale, H, D, E, BM, True, True, PRECISION,
-        )  # fmt: skip
-        grad_key, grad_value = _grad_key_value_range(
-            grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, diag, near, cols, valid_cols, head,
-            batch, row_base, seq_len, qk_scale, H, D, E, BM, False, True, PRECISION,
-        )  # fmt: skip
-        grad_key, grad_value = _grad_key_value_range(
-            grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, near, edge, cols, valid_cols, head,
-            batch, row_base, seq_len, qk_scale, H, D, E, BM, False, False, PRECISION,
-        )  # fmt: skip
-        grad_key, grad_value = _grad_key_value_range(
-            grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, edge, hi, cols, valid_cols, head, batch,
-            row_base, seq_len, qk_scale, H, D, E, BM, True, True, PRECISION,
-        )  # fmt: skip
+    grad_key, grad_value = _grad_key_value_range(
+        grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, lo, diag, cols, valid_cols, kv_head, batch,
+        row_base, seq_len, qk_scale, H, KV, D, E, BM, True, True, PRECISION,
+    )  # fmt: skip
+    grad_key, grad_value = _grad_key_value_range(
+        grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, diag, near, cols, valid_cols, kv_head,
+        batch, row_base, seq_len, qk_scale, H, KV, D, E, BM, False, True, PRECISION,
+    )  # fmt: skip
+    grad_key, grad_value = _grad_key_value_range(
+        grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, near, edge, cols, valid_cols, kv_head,
+        batch, row_base, seq_len, qk_scale, H, KV, D, E, BM, False, False, PRECISION,
+    )  # fmt: skip
+    grad_key, grad_value = _grad_key_value_range(
+        grad_key, grad_value, key, value, Q, DO, LSE, DELTA, BIAS, FIRST, edge, hi, cols, valid_cols, kv_head, batch,
+        row_base, seq_len, qk_scale, H, KV, D, E, BM, True, True, PRECISION,
+    )  # fmt: skip
     DK.store([batch, k0, kv_head * D], (grad_key * scale).to(DK.dtype).reshape(1, BN, D))
     DV.store([batch, k0, kv_head * D], grad_value.to(DV.dtype).reshape(1, BN, D))
 
 
-def _tiles(dtype: torch.dtype) -> KernelTiles:
-    return _FP32_TILES if dtype == torch.float32 else _TILES
+def _tiles(dtype: torch.dtype, device: torch.device) -> KernelTiles:
+    if dtype == torch.float32:
+        return _FP32_TILES
+    return _TILES_BY_MAJOR.get(torch.cuda.get_device_capability(device)[0], _DEFAULT_TILES)
 
 
 def _tiled(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
@@ -516,7 +505,7 @@ def _forward(
     output = torch.empty_like(query)
     exact = torch.empty_like(query, dtype=torch.float32) if keep_fp32 else None
     lse = torch.empty(batch, heads, seq_len, dtype=torch.float32, device=query.device)
-    tiles = _tiles(query.dtype).forward
+    tiles = _tiles(query.dtype, query.device).forward
     _forward_kernel[(triton.cdiv(seq_len, tiles.queries), batch * heads)](
         _tiled(query, tiles.queries), _tiled(key, tiles.keys), _tiled(value, tiles.keys), bias, sinks, *mask,
         _tiled(output, tiles.queries), _tiled(output if exact is None else exact, tiles.queries), lse, seq_len,
@@ -551,7 +540,8 @@ class _RelativeSinkAttention(torch.autograd.Function):
         delta = torch.empty_like(lse)
         qk_scale = ctx.scale * math.log2(math.e)
         shape = _launch_shape(query, key, bias)
-        rows, keys = _tiles(query.dtype).grad_query, _tiles(query.dtype).grad_key_value
+        tiles = _tiles(query.dtype, query.device)
+        rows, keys = tiles.grad_query, tiles.grad_key_value
         _grad_query_kernel[(triton.cdiv(seq_len, rows.queries), batch * heads)](
             _tiled(query, rows.queries), _tiled(key, rows.keys), _tiled(value, rows.keys), bias, sinks, first, valid,
             pad_free, _tiled(exact, rows.queries), _tiled(grad_output, rows.queries), lse, delta,
