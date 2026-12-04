@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The wide-head attention kernel on SM100/SM103: Gemma 4's global call (16 query / 2 KV heads, head_dim 512, scale
 1.0, RMS-normed rows) at 2,048 tokens against fp64, forward and backward, within a bound and beside mem-efficient SDPA's
-error; strided inputs, a tail, a group no head split divides and partial gradients; the dispatch of a Gemma-4-shaped
-call and of a tiny Gemma 4; no compile after the warm-up; and a timing print that never fails."""
+error; strided inputs, a tail, batch 2 at the default scale, a group no head split divides and partial gradients; the
+dispatch of a Gemma-4-shaped call and of a tiny Gemma 4; no compile after the warm-up at any length, batch or scale; and
+a timing print that never fails."""
 
 import os
 import sys
@@ -40,6 +41,8 @@ MODEL_ERROR_RATIO = 2.0
 MODEL_ERROR_FLOOR = 1e-3
 # After the warm-up: one token, odd tails, and multiples of 16 on and off a 64-key block.
 LAUNCH_LENGTHS = (1, 37, 333, 2048, 2049, 4100)
+# (batch, scale) off the warm-up's (1, 1.0): batch 2, the default scale, and an integer scale a module may hold.
+LAUNCH_VARIANTS = ((2, SCALE), (1, HEAD_DIM**-0.5), (1, 1))
 TIMED_LENGTHS = (2048, 8192, 16384)
 KERNELS = (kernels._forward_kernel, kernels._delta_kernel, kernels._dv_kernel, kernels._dkdq_kernel)
 
@@ -51,24 +54,24 @@ if not supports_wide_head_attention(*_probe):
     sys.exit(0)
 
 
-def _gemma4_inputs(seq=SEQ, heads=HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM, seed=0):
+def _gemma4_inputs(seq=SEQ, heads=HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM, seed=0, batch=1):
     """RMS-normed rows in the layout ``Gemma4TextAttention`` hands over: ``[B, S, H, D]`` projections transposed."""
     generator = torch.Generator("cuda").manual_seed(seed)
 
     def rms_normed(count):
-        x = torch.randn(1, seq, count, head_dim, device="cuda", generator=generator)
+        x = torch.randn(batch, seq, count, head_dim, device="cuda", generator=generator)
         return (x * x.pow(2).mean(-1, keepdim=True).rsqrt()).bfloat16().transpose(1, 2)
 
-    upstream = torch.randn(1, seq, heads, head_dim, device="cuda", generator=generator).bfloat16().transpose(1, 2)
+    upstream = torch.randn(batch, seq, heads, head_dim, device="cuda", generator=generator).bfloat16().transpose(1, 2)
     return rms_normed(heads), rms_normed(kv_heads), rms_normed(kv_heads), upstream
 
 
-def _fp64_reference(q, k, v, upstream, trained="qkv"):
+def _fp64_reference(q, k, v, upstream, trained="qkv", scale=SCALE):
     inputs = [t.detach().double().requires_grad_(name in trained) for t, name in zip((q, k, v), "qkv", strict=True)]
     group = q.shape[1] // k.shape[1]
     keys, values = (t.repeat_interleave(group, 1) for t in inputs[1:])
     causal = torch.ones(q.shape[2], q.shape[2], dtype=torch.bool, device="cuda").tril()
-    scores = (inputs[0] @ keys.transpose(-1, -2) * SCALE).masked_fill(~causal, float("-inf"))
+    scores = (inputs[0] @ keys.transpose(-1, -2) * scale).masked_fill(~causal, float("-inf"))
     out = torch.softmax(scores, -1) @ values
     out.backward(upstream.double())
     return out.detach(), *(t.grad for t in inputs)
@@ -109,23 +112,25 @@ def test_gemma4_global_call_matches_fp64(config):
 
 
 def test_strided_tails_and_partial_gradients_match_fp64():
-    """333 tokens end mid-block; strided and contiguous inputs; each partial set of trained inputs leaves the others
-    without a gradient; a group of 3, which no head split divides, stores dK/dV instead of reducing them."""
+    """333 tokens end mid-block; strided and contiguous inputs; batch 2 at the default scale; each partial set of
+    trained inputs leaves the others without a gradient; a group of 3, which no head split divides, stores dK/dV
+    instead of reducing them."""
     cases = [
-        ("bshd", "qkv", HEADS, KV_HEADS, HEAD_DIM),
-        ("contiguous", "qkv", HEADS, KV_HEADS, HEAD_DIM),
-        ("bshd", "q", HEADS, KV_HEADS, HEAD_DIM),
-        ("bshd", "kv", HEADS, KV_HEADS, HEAD_DIM),
-        ("bshd", "v", HEADS, KV_HEADS, HEAD_DIM),
-        ("bshd", "qkv", 6, 2, HEAD_DIM),
+        ("bshd", "qkv", HEADS, KV_HEADS, 1, SCALE),
+        ("contiguous", "qkv", HEADS, KV_HEADS, 1, SCALE),
+        ("bshd", "qkv", HEADS, KV_HEADS, 2, HEAD_DIM**-0.5),
+        ("bshd", "q", HEADS, KV_HEADS, 1, SCALE),
+        ("bshd", "kv", HEADS, KV_HEADS, 1, SCALE),
+        ("bshd", "v", HEADS, KV_HEADS, 1, SCALE),
+        ("bshd", "qkv", 6, 2, 1, SCALE),
     ]
-    for layout, trained, heads, kv_heads, head_dim in cases:
-        q, k, v, upstream = _gemma4_inputs(333, heads, kv_heads, head_dim, seed=len(trained))
+    for layout, trained, heads, kv_heads, batch, scale in cases:
+        q, k, v, upstream = _gemma4_inputs(333, heads, kv_heads, seed=len(trained), batch=batch)
         if layout == "contiguous":
             q, k, v = (t.contiguous() for t in (q, k, v))
-        measured = _run(lambda *t: wide_head_attention(*t, SCALE), q, k, v, upstream, trained)
-        reference = _fp64_reference(q, k, v, upstream, trained)
-        tag = f"{layout} trained={trained} heads={heads}/{kv_heads} head_dim={head_dim}"
+        measured = _run(lambda *t, scale=scale: wide_head_attention(*t, scale), q, k, v, upstream, trained)
+        reference = _fp64_reference(q, k, v, upstream, trained, scale)
+        tag = f"{layout} trained={trained} heads={heads}/{kv_heads} batch={batch} scale={scale:.3g}"
         for name, got, want in zip("qkv", measured[1:], reference[1:], strict=True):
             assert (got is None) == (name not in trained), f"{tag}: d{name} present={got is not None}"
         for name, error in _errors(measured, reference).items():
@@ -215,7 +220,8 @@ def _binaries() -> list[int]:
 
 
 def test_the_warm_up_leaves_no_compile():
-    """Every length, partial gradients and a forward without grad run on the binaries the warm-up compiled."""
+    """Every length, partial gradients, a forward without grad, batch 2 and other scales run on the binaries the
+    warm-up compiled."""
     assert warm_wide_head_attention(HEADS, KV_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=torch.device("cuda"))
     warmed = _binaries()
     assert all(warmed), f"premise: the warm-up compiled every kernel, {warmed}"
@@ -225,6 +231,9 @@ def test_the_warm_up_leaves_no_compile():
             _run(lambda *t: wide_head_attention(*t, SCALE), q, k, v, upstream, trained)
         with torch.no_grad():
             wide_head_attention(q, k, v, SCALE)
+    for batch, scale in LAUNCH_VARIANTS:
+        q, k, v, upstream = _gemma4_inputs(37, batch=batch)
+        _run(lambda *t, scale=scale: wide_head_attention(*t, scale), q, k, v, upstream)
     assert _binaries() == warmed, f"{_binaries()} binaries after the warm-up's {warmed}"
 
 

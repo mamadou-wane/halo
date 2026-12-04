@@ -418,16 +418,18 @@ def wide_head_attention_enabled() -> bool:
     return env_flag("HALO_WIDE_HEAD_ATTN", True)
 
 
+def _wide_head_runs() -> bool:
+    """Whether the wide-head kernel runs at all: not opted out, and outside deterministic mode, since its backward
+    accumulates with atomics."""
+    return wide_head_attention_enabled() and not (
+        torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
+    )
+
+
 def _wide_head_serves(query: torch.Tensor, key: torch.Tensor) -> bool:
     """Whether the wide-head kernel may take an unmasked causal call SDPA can only run mem-efficient, before its
-    predicate reads the inputs in the autocast dtype: a head wider than flash runs over equal query and key lengths,
-    outside deterministic mode, since the kernel's backward accumulates with atomics."""
-    return (
-        query.shape[-1] > FLASH_MAX_HEAD_DIM
-        and query.shape[-2] == key.shape[-2]
-        and wide_head_attention_enabled()
-        and not (torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic())
-    )
+    predicate reads the inputs in the autocast dtype: a head wider than flash runs over equal query and key lengths."""
+    return query.shape[-1] > FLASH_MAX_HEAD_DIM and query.shape[-2] == key.shape[-2] and _wide_head_runs()
 
 
 def flex_sliding_attention(
@@ -533,13 +535,13 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 
 def _warm_wide_head_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None) -> None:
     """Launch the wide-head kernel's forward and backward once per global call it would take; its binaries serve every
-    length. A load with no GPU, or on one the kernel does not run on, warms nothing."""
+    length. A load with no GPU, on one the kernel does not run on, or where it does not run at all, warms nothing."""
     calls = {
         call
         for call in attention_calls(model)
         if call.window is None and call.softcap is None and call.head_dim == call.v_head_dim > FLASH_MAX_HEAD_DIM
     }
-    if not calls or not wide_head_attention_enabled() or (device is None and not torch.cuda.is_available()):
+    if not calls or not _wide_head_runs() or (device is None and not torch.cuda.is_available()):
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")

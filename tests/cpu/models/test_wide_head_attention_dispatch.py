@@ -240,6 +240,17 @@ def test_the_warm_up_compiles_nothing_under_the_opt_out_or_without_a_gpu(warmed,
     assert warmed == []
 
 
+@pytest.mark.parametrize("switch", ["torch", "flash_env"])
+def test_the_warm_up_compiles_nothing_in_deterministic_mode(warmed, monkeypatch, switch):
+    """Where every call keeps the previous path, so the warm-up would run a non-deterministic kernel for nothing."""
+    if switch == "torch":
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    else:
+        monkeypatch.setenv(FLASH_ATTENTION_DETERMINISTIC_ENV, "1")
+    sdpa_flex_sliding.warm_flex_sliding_kernels(_wide_gemma4(), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert warmed == []
+
+
 def test_a_failed_build_names_the_opt_out(monkeypatch):
     def failing(*args, **kwargs):
         raise RuntimeError("out of shared memory")

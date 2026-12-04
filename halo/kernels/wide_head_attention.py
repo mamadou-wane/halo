@@ -3,6 +3,7 @@ on SM100/SM103 in bf16, over equal query and key lengths. The forward saves the 
 runs one dV launch and one dK + dQ launch per key block. dQ, and dK/dV under a head split, accumulate in fp32 with
 atomics, so the backward is not deterministic."""
 
+import contextlib
 from typing import NamedTuple
 
 import torch
@@ -244,6 +245,11 @@ def _key_gradient(key: torch.Tensor, split: int) -> torch.Tensor:
     return torch.zeros(key.shape, dtype=torch.float32, device=key.device)
 
 
+def _device_ctx(device: torch.device):
+    # Triton launches on the current device, not the tensors'; autograd runs a CUDA backward on its gradients' device.
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
 class _WideHeadAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query, key, value, scale: float, config: LaunchConfig):
@@ -252,21 +258,22 @@ class _WideHeadAttention(torch.autograd.Function):
         out = torch.empty_like(query)
         lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=query.device)
         rows, keys = config.forward_rows, config.forward_keys
-        _forward_kernel[(batch * heads, triton.cdiv(seq, rows))](
-            _descriptor(query, rows),
-            _descriptor(key, keys),
-            _descriptor(value, keys),
-            _descriptor(out, rows),
-            lse,
-            scale * _LOG2E,
-            seq,
-            GROUP=heads // key.shape[1],
-            D=dim,
-            BLOCK_M=rows,
-            BLOCK_N=keys,
-            NUM_STAGES=config.forward_stages,
-            num_warps=config.warps,
-        )
+        with _device_ctx(query.device):
+            _forward_kernel[(batch * heads, triton.cdiv(seq, rows))](
+                _descriptor(query, rows),
+                _descriptor(key, keys),
+                _descriptor(value, keys),
+                _descriptor(out, rows),
+                lse,
+                scale * _LOG2E,
+                seq,
+                GROUP=heads // key.shape[1],
+                D=dim,
+                BLOCK_M=rows,
+                BLOCK_N=keys,
+                NUM_STAGES=config.forward_stages,
+                num_warps=config.warps,
+            )
         if any(ctx.needs_input_grad[:3]):
             ctx.save_for_backward(query, key, value, out, lse)
             ctx.scale, ctx.config = scale, config
@@ -373,7 +380,8 @@ def wide_head_attention(
         )
     if heads % kv_heads:
         raise ValueError(f"wide_head_attention: {heads} query heads do not group over {kv_heads} KV heads")
-    return _WideHeadAttention.apply(query, key, value, scale, config)
+    # An integer scale of 1 would specialize the dK/dQ kernel apart from the warmed float binary.
+    return _WideHeadAttention.apply(query, key, value, float(scale), config)
 
 
 def warm_wide_head_attention(

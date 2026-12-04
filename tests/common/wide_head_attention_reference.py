@@ -23,6 +23,8 @@ from tests.common.triton_launch_keys import moved_arguments, recorded_launch_key
 TOLERANCE = {torch.float32: 1e-4, torch.bfloat16: 1e-2}
 # The query lengths a run reaches after the warm-up: a single token, odd tails and multiples of 16 on and off a block.
 LAUNCH_LENGTHS = (1, 37, 65, 130, 256)
+# (batch, scale) off the warm-up's (1, 1.0): batch 2, the default scale, and an integer scale a module may hold.
+LAUNCH_VARIANTS = ((2, 1.0), (1, 512**-0.5), (1, 1))
 # (scaling, query heads, KV heads, length) of the dispatched calls: Gemma 4's, the default scale, no grouping.
 DISPATCH_CALLS = ((1.0, 16, 2, 70), (None, 8, 2, 33), (0.7, 4, 4, 17))
 
@@ -217,14 +219,14 @@ def saved_tensor_findings() -> list[str]:
     return findings
 
 
-def _launch(seq: int) -> None:
-    inputs = [torch.randn(1, heads, seq, 512, dtype=torch.bfloat16, requires_grad=True) for heads in (16, 2, 2)]
-    kernels.wide_head_attention(*inputs, 1.0).sum().backward()
+def _launch(seq: int, batch: int = 1, scale: float = 1.0) -> None:
+    inputs = [torch.randn(batch, heads, seq, 512, dtype=torch.bfloat16, requires_grad=True) for heads in (16, 2, 2)]
+    kernels.wide_head_attention(*inputs, scale).sum().backward()
 
 
 def launch_key_findings() -> list[str]:
-    """Empty when every query length launches each kernel on the specialization the warm-up compiled, the warm-up
-    taking a Gemma 4 global call."""
+    """Empty when every query length, batch and scale launches each kernel on the specialization the warm-up compiled,
+    the warm-up taking a Gemma 4 global call."""
     launched = [kernels._forward_kernel, kernels._delta_kernel, kernels._dv_kernel, kernels._dkdq_kernel]
     kernels.supports_wide_head_attention = lambda query, key, value: True  # its CUDA gate, which the interpreter fails
     torch.cuda.synchronize = lambda device=None: None  # the warm-up's, on the CPU device the interpreter runs
@@ -234,6 +236,8 @@ def launch_key_findings() -> list[str]:
         launches.clear()
         for seq in LAUNCH_LENGTHS:
             _launch(seq)
+        for batch, scale in LAUNCH_VARIANTS:
+            _launch(37, batch, scale)
     findings = [f"the warm-up launched no {kernel.__name__}" for kernel in launched if kernel.__name__ not in warmed]
     for name, names, key in launches:
         if name in warmed:
