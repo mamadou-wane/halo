@@ -52,6 +52,7 @@ from halo.models.families.gemma4 import (
     _attention_unfusable_reason,
     _decoder_norms_unfusable_reason,
     _fused_attention_body,
+    _router_unfusable_reason,
     apply_gemma4_patches,
     gemma4_rot_half,
 )
@@ -639,6 +640,143 @@ def _pair_err(got: torch.Tensor, ref: torch.Tensor) -> dict[str, float]:
     return {"max_abs": max_abs, "fro_rel": fro_rel_err(got, ref)}
 
 
+def _topk_flip_stats(idx_got: torch.Tensor, idx_ref: torch.Tensor) -> tuple[torch.Tensor, float, float]:
+    """Return ``(set_match_mask, exact_flip_rate, set_flip_rate)`` for ``[N, K]`` top-k expert index tensors."""
+    exact_match = (idx_got == idx_ref).all(dim=-1)
+    set_match = (idx_got.sort(dim=-1).values == idx_ref.sort(dim=-1).values).all(dim=-1)
+    return set_match, (~exact_match).float().mean().item(), (~set_match).float().mean().item()
+
+
+def _masked_token_err(got: torch.Tensor, ref: torch.Tensor, token_mask: torch.Tensor) -> dict[str, float]:
+    """Compute ``max_abs`` and ``fro_rel`` over the tokens selected by boolean ``token_mask`` (``[N]``)."""
+    got_2d = got.reshape(-1, got.shape[-1])
+    ref_2d = ref.reshape(-1, ref.shape[-1])
+    matched = int(token_mask.sum().item())
+    total = int(token_mask.numel())
+    if matched == 0:
+        return {"max_abs": float("nan"), "fro_rel": float("nan"), "matched": 0, "total": total}
+    err = _pair_err(got_2d[token_mask], ref_2d[token_mask])
+    return {**err, "matched": matched, "total": total}
+
+
+def _calibrate_bf16_gaussian_perturbation(
+    tensor: torch.Tensor,
+    target_fro_rel: float,
+    *,
+    seed: int,
+) -> tuple[torch.Tensor, float]:
+    """Add seeded Gaussian noise calibrated so post-dtype-rounding ``fro_rel`` matches ``target_fro_rel``.
+
+    Naive scaling before casting to bf16 loses 2x-3x of the perturbation to round-to-nearest zeroing when
+    ``target_fro_rel`` sits below half a bf16 ULP (~3.9e-3); bisection restores the intended realized ``fro_rel``.
+    """
+    if target_fro_rel <= 0.0 or tensor.numel() == 0:
+        return tensor, 0.0
+    t_f32 = tensor.float()
+    t_norm = float(t_f32.norm().item())
+    if t_norm == 0.0:
+        return tensor, 0.0
+    gen = torch.Generator(device=tensor.device).manual_seed(seed)
+    noise = torch.randn(tensor.shape, generator=gen, device=tensor.device, dtype=torch.float32)
+    unit_noise = noise * (t_norm / noise.norm().clamp_min(1e-12))
+
+    def _eval(scale: float) -> tuple[torch.Tensor, float]:
+        cand = (t_f32 + unit_noise * scale).to(tensor.dtype)
+        rel = float((cand.float() - t_f32).norm().item() / t_norm)
+        return cand, rel
+
+    lo = 0.0
+    hi = max(target_fro_rel, 1e-6)
+    best_cand, best_rel = _eval(hi)
+    while best_rel < target_fro_rel and hi < 1.0:
+        lo = hi
+        hi *= 2.0
+        best_cand, best_rel = _eval(hi)
+
+    best_gap = abs(best_rel - target_fro_rel)
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        cand, rel = _eval(mid)
+        gap = abs(rel - target_fro_rel)
+        if gap < best_gap:
+            best_cand, best_rel, best_gap = cand, rel, gap
+        if rel < target_fro_rel:
+            lo = mid
+        else:
+            hi = mid
+    return best_cand, best_rel
+
+
+def _run_decoder_layer_capture_idx(
+    layer: mg.Gemma4TextDecoderLayer,
+    hs: torch.Tensor,
+    pe: tuple[torch.Tensor, torch.Tensor],
+    mask: torch.Tensor | None,
+    pos_ids: torch.Tensor,
+    *,
+    attn_noise_rel: float | None = None,
+    noise_seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, float | None]:
+    """Run ``layer`` while capturing ``top_k_index`` at ``layer.experts`` (hook-free on fused norm/router modules)."""
+    captured_idx: list[torch.Tensor] = []
+    realized_attn_rel: list[float] = []
+
+    def _capture_experts_idx(_mod, args, kwargs):
+        idx = args[1] if len(args) >= 2 else kwargs["top_k_index"]
+        captured_idx.append(idx.detach())
+
+    def _inject_attn_noise(_mod, _args, output):
+        attn_out = output[0]
+        noisy, realized = _calibrate_bf16_gaussian_perturbation(attn_out, attn_noise_rel, seed=noise_seed)
+        realized_attn_rel.append(realized)
+        return (noisy, *output[1:])
+
+    handles = [layer.experts.register_forward_pre_hook(_capture_experts_idx, with_kwargs=True)]
+    if attn_noise_rel is not None:
+        handles.append(layer.self_attn.register_forward_hook(_inject_attn_noise))
+    try:
+        out = layer(hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert len(captured_idx) == 1, f"expected 1 experts call per decoder layer forward, saw {len(captured_idx)}"
+    if attn_noise_rel is not None:
+        assert len(realized_attn_rel) == 1, f"expected 1 self_attn noise hook call, saw {len(realized_attn_rel)}"
+    return out, captured_idx[0], (realized_attn_rel[0] if realized_attn_rel else None)
+
+
+def _full_layer_variant_metrics(
+    out: torch.Tensor,
+    idx: torch.Tensor,
+    out_ref: torch.Tensor,
+    idx_ref: torch.Tensor,
+    *,
+    attn_rel: float | None = None,
+) -> dict[str, object]:
+    set_match, exact_flip, set_flip = _topk_flip_stats(idx, idx_ref)
+    return {
+        "all": _pair_err(out, out_ref),
+        "matched": _masked_token_err(out, out_ref, set_match),
+        "exact_flip": exact_flip,
+        "set_flip": set_flip,
+        "attn_rel": attn_rel,
+    }
+
+
+def _format_full_layer_variant_line(case_key: str, variant: str, stats: dict[str, object]) -> str:
+    all_e = stats["all"]
+    match_e = stats["matched"]
+    note_parts = [f"matched={match_e['matched']}/{match_e['total']}"]
+    if stats["attn_rel"] is not None:
+        note_parts.append(f"attn_rel={stats['attn_rel']:.3e}")
+    return (
+        f"{case_key:30s} | {variant:14s} | {all_e['max_abs']:10.3e} | {all_e['fro_rel']:10.3e} | "
+        f"{match_e['max_abs']:10.3e} | {match_e['fro_rel']:10.3e} | "
+        f"{stats['exact_flip']:7.3%} | {stats['set_flip']:7.3%} | {' '.join(note_parts)}"
+    )
+
+
 def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
     """Load one real sliding layer and one real global layer from cached Gemma-4-26B-A4B and verify bf16 parity."""
     snapshot_dir = _resolve_cached_gemma4_snapshot()
@@ -669,6 +807,14 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
         f"\n=== Real Gemma-4-26B-A4B ({GEMMA4_26B_A4B_REVISION[:8]}) Fused vs Upstream bf16 Parity ===",
         f"{'Case':30s} | {'Submodule':20s} | {'max_abs':>10s} | {'fro_rel':>10s}",
         "-" * 80,
+    ]
+    layer_lines = [
+        "\n=== Section 7: Full Decoder Layer Route-Flip, Per-Knob Ablation, and Stock-Floor Diagnostics ===",
+        (
+            f"{'Case':30s} | {'Variant':14s} | {'all_max':>10s} | {'all_rel':>10s} | "
+            f"{'match_max':>10s} | {'match_rel':>10s} | {'exact_f':>7s} | {'set_f':>7s} | Notes"
+        ),
+        "-" * 136,
     ]
     cases = (("2k_b1", 1, 2048), ("2k_b2", 2, 2048), ("16k_b1", 1, SEQ_LEN))
     logged_dtypes = False
@@ -794,8 +940,7 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 metrics["router_logits"] = _pair_err(logits_f, logits_u)
                 metrics["router_probs"] = _pair_err(probs_f, probs_u)
                 metrics["router_weights"] = _pair_err(w_f, w_u)
-                exact_flip = (idx_f != idx_u).any(dim=-1).float().mean().item()
-                set_flip = (idx_f.sort(dim=-1).values != idx_u.sort(dim=-1).values).any(dim=-1).float().mean().item()
+                _, exact_flip, set_flip = _topk_flip_stats(idx_f, idx_u)
                 metrics["router_topk_exact_flip_rate"] = exact_flip
                 metrics["router_topk_set_flip_rate"] = set_flip
 
@@ -820,13 +965,12 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 metrics["post_ffn_sandwich"] = _pair_err(sand_f, sand_u)
                 del mlp_out, moe_out, h1_u, h2_u, hp_u, sand_u, sand_f
 
-                # 7. End-to-end decoder layer (all fused knobs ON vs all OFF)
+                # 7. End-to-end decoder layer: all-off reference, all-on, per-knob ablations, and stock floor.
                 with _env_overrides(
                     HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
                 ):
-                    out_u = layer(
-                        hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids
-                    )
+                    out_u, idx_full_u, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
+
                 with _env_overrides(
                     HALO_GEMMA4_FUSED_ROPE="1", HALO_GEMMA4_FUSED_ROUTER="1", HALO_GEMMA4_FUSED_NORMS="1"
                 ):
@@ -836,16 +980,82 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                     attn_fb = _attention_unfusable_reason(attn, h_in_u, pe)
                     if attn_fb is not None:
                         failures.append(f"{case_key}: attention RoPE unexpectedly fell back: {attn_fb}")
-                    out_f = layer(
-                        hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids
+                    out_f, idx_full_f, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
+
+                all_on_stats = _full_layer_variant_metrics(out_f, idx_full_f, out_u, idx_full_u)
+                metrics["full_decoder_layer"] = all_on_stats["all"]
+                metrics["full_layer_variants"] = {"all_on": all_on_stats}
+                layer_lines.append(_format_full_layer_variant_line(case_key, "all_on", all_on_stats))
+                del out_f, idx_full_f
+
+                # Per-knob ablations against all-off (anti-vacuity guard confirms the enabled knob stayed fused).
+                ablation_specs = (
+                    (
+                        "rope_only",
+                        {
+                            "HALO_GEMMA4_FUSED_ROPE": "1",
+                            "HALO_GEMMA4_FUSED_ROUTER": "0",
+                            "HALO_GEMMA4_FUSED_NORMS": "0",
+                        },
+                    ),
+                    (
+                        "norms_only",
+                        {
+                            "HALO_GEMMA4_FUSED_ROPE": "0",
+                            "HALO_GEMMA4_FUSED_ROUTER": "0",
+                            "HALO_GEMMA4_FUSED_NORMS": "1",
+                        },
+                    ),
+                    (
+                        "router_only",
+                        {
+                            "HALO_GEMMA4_FUSED_ROPE": "0",
+                            "HALO_GEMMA4_FUSED_ROUTER": "1",
+                            "HALO_GEMMA4_FUSED_NORMS": "0",
+                        },
+                    ),
+                )
+                for variant_name, env_map in ablation_specs:
+                    with _env_overrides(**env_map):
+                        if variant_name == "rope_only":
+                            fb = _attention_unfusable_reason(attn, h_in_u, pe)
+                        elif variant_name == "norms_only":
+                            fb = _decoder_norms_unfusable_reason(layer, hs)
+                        else:
+                            fb = _router_unfusable_reason(layer.router, res2_u_flat)
+                        if fb is not None:
+                            failures.append(f"{case_key}.{variant_name}: unexpectedly fell back: {fb}")
+                        out_v, idx_v, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
+                    v_stats = _full_layer_variant_metrics(out_v, idx_v, out_u, idx_full_u)
+                    metrics["full_layer_variants"][variant_name] = v_stats
+                    layer_lines.append(_format_full_layer_variant_line(case_key, variant_name, v_stats))
+                    del out_v, idx_v
+
+                # Stock floor: all-off layer with seeded Gaussian noise on self_attn output matching measured self_attn fro_rel.
+                floor_seed = 1700 + seq_len + batch + (1 if ltype == "full_attention" else 0)
+                with _env_overrides(
+                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
+                ):
+                    out_fl, idx_fl, floor_attn_rel = _run_decoder_layer_capture_idx(
+                        layer,
+                        hs,
+                        pe,
+                        mask,
+                        pos_ids,
+                        attn_noise_rel=metrics["self_attn"]["fro_rel"],
+                        noise_seed=floor_seed,
                     )
-                metrics["full_decoder_layer"] = _pair_err(out_f, out_u)
+                floor_stats = _full_layer_variant_metrics(out_fl, idx_fl, out_u, idx_full_u, attn_rel=floor_attn_rel)
+                metrics["full_layer_variants"]["stock_floor"] = floor_stats
+                layer_lines.append(_format_full_layer_variant_line(case_key, "stock_floor", floor_stats))
+                del out_fl, idx_fl
+
                 if ltype == "sliding_attention":
                     hs_for_global = out_u.detach()
 
                 report[case_key] = metrics
                 for sub_name, sub_val in metrics.items():
-                    if isinstance(sub_val, dict):
+                    if isinstance(sub_val, dict) and "max_abs" in sub_val and "fro_rel" in sub_val:
                         lines.append(
                             f"{case_key:30s} | {sub_name:20s} | {sub_val['max_abs']:10.3e} | {sub_val['fro_rel']:10.3e}"
                         )
@@ -878,14 +1088,16 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                     failures.append(f"{case_key}.full_decoder_layer: fro_rel={layer_rel:.3e} > 5.0e-3")
 
                 del h_in_u, h_in_f, attn_u, attn_f, res2_u, h_mlp_u, h_moe_u, h_r_u, res2_f, h_mlp_f, h_moe_f, h_r_f
-                del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, out_f
+                del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, idx_full_u
                 torch.cuda.empty_cache()
 
             del hs_embed, hs_for_global, masks
             torch.cuda.empty_cache()
 
     lines.append("-" * 80)
+    layer_lines.append("-" * 136)
     print("\n".join(lines), flush=True)
+    print("\n".join(layer_lines), flush=True)
     del sliding_layer, global_layer, rotary
     torch.cuda.empty_cache()
     assert not failures, "Real Gemma-4-26B-A4B parity failures:\n  " + "\n  ".join(failures)
