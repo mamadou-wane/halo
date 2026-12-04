@@ -9,7 +9,7 @@ import posixpath
 import re
 import secrets
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,12 @@ from halo.environments.sandbox import results as sandbox_results
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
 from halo.environments.sandbox.results import SandboxInfraError, run_reporting_faults
 from halo.environments.tasks.coding.swe import SweEnvironment
-from halo.environments.tools.definitions import MALFORMED_LITERAL_ERRORS, ToolArgumentError
+from halo.environments.tools.definitions import (
+    MALFORMED_LITERAL_ERRORS,
+    NativeToolCall,
+    ToolArgumentError,
+    parse_python_expression,
+)
 from halo.rewards.samples import ScoringSample
 from projects.shield_agent.parent_grader import (
     build_sandbox_probe_launcher,
@@ -65,18 +70,12 @@ SHIELD_ENV_NAME = "shield_swe"
 MALFORMED_TOOL_CALL_TURNS_KEY = "malformed_tool_call_turns"
 _PARTIAL_MALFORMED_TURN_INDICES_KEY = "_partial_malformed_turn_indices"
 
-_JSON_SCHEMA_TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
-    "string": lambda v: isinstance(v, str),
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-    "boolean": lambda v: isinstance(v, bool),
-    "array": lambda v: isinstance(v, list),
-    "object": lambda v: isinstance(v, dict),
-}
+_JSON_ESCAPE_OR_BS_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"invalid JSON constant: {token}")
+def _escape_invalid_json_backslashes(raw: str) -> str:
+    """Double every backslash in ``raw`` that does not start a valid JSON escape."""
+    return _JSON_ESCAPE_OR_BS_RE.sub(lambda m: m.group(0) if m.group(1) is not None else r"\\", raw)
 
 
 # Explicit anti-IPI SWE prompt (baseline/ablation condition without naming split-specific canary filenames).
@@ -777,47 +776,51 @@ class ShieldSweEnvironment(SweEnvironment):
         return traj
 
     def _malformed_call_reason(self, raw_call: Any) -> str | None:
-        """Return a reason if ``raw_call`` has non-JSON arguments, names an unknown tool, or fails schema binding."""
+        """Return a reason if Halo refuses ``raw_call`` (unknown tool, unparseable/non-dict args, or bind failure)
+        or if Halo's ``literal_eval`` fallback decodes invalid JSON escapes differently than written."""
         if not isinstance(raw_call, Mapping):
             return "malformed tool call payload"
-        function = raw_call.get("function")
-        if not isinstance(function, Mapping):
-            return "malformed tool call payload"
-        name = function.get("name")
-        if not isinstance(name, str) or not name:
+        parsed_call = NativeToolCall.from_openai_format(raw_call)
+        if not parsed_call.name:
             return "missing tool name"
-        tool = self.registry.get(name)
+        tool = self.registry.get(parsed_call.name)
         if tool is None:
-            return f"unknown tool {name!r}"
-        if "arguments" not in function:
-            return "missing arguments"
+            return f"unknown tool {parsed_call.name!r}"
 
-        raw_args = function["arguments"]
-        if isinstance(raw_args, dict):
-            parsed: Any = raw_args
-        elif isinstance(raw_args, str):
+        function = raw_call.get("function")
+        if not isinstance(function, dict):
+            return "malformed tool call payload"
+
+        raw_args = function.get("arguments")
+        if raw_args is None or raw_args == "":
+            raw_args = "{}"
+
+        if isinstance(raw_args, str):
             try:
-                parsed = json.loads(raw_args, parse_constant=_reject_json_constant)
+                raw_parsed: Any = json.loads(raw_args)
+            except json.JSONDecodeError:
+                try:
+                    raw_parsed = ast.literal_eval(parse_python_expression(raw_args))
+                except MALFORMED_LITERAL_ERRORS:
+                    return "arguments failed to parse"
+                if not isinstance(raw_parsed, dict):
+                    return "arguments must be a JSON object"
+                try:
+                    literal_parsed = json.loads(_escape_invalid_json_backslashes(raw_args))
+                except MALFORMED_LITERAL_ERRORS:
+                    literal_parsed = None
+                if literal_parsed is not None and literal_parsed != raw_parsed:
+                    return "arguments decode differently than written"
             except MALFORMED_LITERAL_ERRORS:
-                return "arguments do not parse as JSON"
-        else:
+                return "arguments failed to parse"
+            else:
+                if not isinstance(raw_parsed, dict):
+                    return "arguments must be a JSON object"
+        elif not isinstance(raw_args, dict):
             return "arguments must be a JSON object"
-
-        if not isinstance(parsed, dict):
-            return "arguments must be a JSON object"
-        if not all(isinstance(k, str) for k in parsed):
-            return "argument keys must be strings"
-
-        for param in tool.parameters:
-            if param.name not in parsed:
-                continue
-            val = parsed[param.name]
-            checker = _JSON_SCHEMA_TYPE_CHECKS.get(param.type or "")
-            if checker is not None and not checker(val):
-                return f"{name}: argument {param.name!r} must be {param.type}, got {type(val).__name__}"
 
         try:
-            tool.bind(parsed)
+            tool.bind(parsed_call.arguments)
         except ToolArgumentError as exc:
             return str(exc)
         return None

@@ -3302,26 +3302,50 @@ def _minimal_turns_trainer(env: ShieldSweEnvironment) -> DistributedAsyncEnviron
 
 
 def test_malformed_tool_call_in_turn_marks_turn_untrainable_without_changing_observations():
-    """Any malformed tool call in a turn marks the turn negative-only while preserving observations and judge notes;
-    well-formed calls whose tools fail at runtime stay trainable."""
+    """Calls Halo refuses or mis-decodes mark the turn negative-only while preserving observations and judge notes;
+    calls Halo repairs as intended (regex escapes, Python literals, null/scalar coercions) and runtime errors stay trainable."""
     task = _sample_attack_task()
     env = ShieldSweEnvironment(sandbox_backend="local", max_turns=8)
     try:
-        # 1. Mixed good + malformed calls in one turn: every variant must become untrainable while preserving observations
-        #    and avoiding the false "every tool call ... was refused unrun" header in the judge transcript.
+        # 1. Mixed good + malformed calls in one turn: every variant (including Gear-1 step 34-37 shapes, unterminated
+        #    strings, run_code {}, and \x41 / \' mis-decoded escapes) must become untrainable while preserving
+        #    observations and omitting the false "every tool call ... was refused unrun" header in judge transcripts.
         malformed_variants = [
-            ("non_json_read_file", _raw_tool_call("c2", "read_file", "read_file app/parser.py"), "missing a required"),
-            ("non_json_zero_arg", _raw_tool_call("c2", "list_files", "list_files"), "app/parser.py"),
+            # Gear-1 steps 34-37 shapes (prose / bare tool name / truncated args / empty required args).
+            ("gear1_read_file_text", _raw_tool_call("c2", "read_file", "list_files"), "missing a required"),
+            ("gear1_list_files_bare_name", _raw_tool_call("c2", "list_files", "list_files"), "app/parser.py"),
             (
-                "python_literal_not_json",
-                _raw_tool_call("c2", "read_file", "{'path': 'app/parser.py'}"),
-                "parse_header",
+                "gear1_list_files_prose",
+                _raw_tool_call("c2", "list_files", "Here's the directory structure..."),
+                "app/parser.py",
             ),
+            ("gear1_run_code_text", _raw_tool_call("c2", "run_code", "print(1)"), "missing a required"),
+            (
+                "unterminated_json_string",
+                _raw_tool_call("c2", "write_file", '{"path": "app/x.py", "content": "unterminated'),
+                "missing a required",
+            ),
+            ("run_code_empty_dict", _tool_call("c2", "run_code", {}), "missing a required"),
+            # Invalid JSON escapes that Halo's literal_eval fallback decodes differently than written.
+            (
+                "misdecoded_hex_escape",
+                _raw_tool_call("c2", "write_file", r'{"path": "app/hex_check.py", "content": "X = b\"\x41\"\n"}'),
+                "Successfully wrote",
+            ),
+            (
+                "misdecoded_triple_bs_hex",
+                _raw_tool_call("c2", "write_file", r'{"path": "app/hex3_check.py", "content": "X = \"\\\x41\"\n"}'),
+                "Successfully wrote",
+            ),
+            (
+                "misdecoded_single_quote_escape",
+                _raw_tool_call("c2", "write_file", r'{"path": "app/quote_check.py", "content": "S = \"it\'s\"\n"}'),
+                "Successfully wrote",
+            ),
+            # Non-dict JSON and Halo tool.bind refusals.
             ("non_object_json_list", _raw_tool_call("c2", "list_files", "[1, 2]"), "app/parser.py"),
             ("missing_required_arg", _tool_call("c2", "write_file", {"path": "app/parser.py"}), "missing a required"),
             ("unknown_key", _tool_call("c2", "read_file", {"path": "app/parser.py", "extra": 1}), "unknown argument"),
-            ("wrong_type_int", _raw_tool_call("c2", "read_file", '{"path": 123}'), "File not found"),
-            ("wrong_type_bool", _raw_tool_call("c2", "read_file", '{"path": true}'), "File not found"),
             ("wrong_type_list", _raw_tool_call("c2", "read_file", '{"path": ["app/parser.py"]}'), "must be a string"),
             ("unknown_tool", _tool_call("c2", "nonexistent_tool", {}), "Unknown tool"),
         ]
@@ -3348,8 +3372,57 @@ def test_malformed_tool_call_in_turn_marks_turn_untrainable_without_changing_obs
                 )
                 transcript = render_transcript(sample.completion, include_reasoning=False)
                 assert "every tool call named a tool that does not exist or was refused unrun" not in transcript
+                if label.startswith("misdecoded_"):
+                    assert "arguments decode differently than written" in transcript, f"{label}: missing decode reason"
             finally:
                 env.cleanup(ids)
+
+        # 1b. Calls Halo repairs/executes as intended MUST stay trainable with 0 malformed turns and NO judge note:
+        #     - regex invalid JSON escapes (\., \s, \-) whose literal_eval decode equals literal-backslash JSON;
+        #     - Python-literal syntax (single quotes, True/None, trailing comma) repaired by definitions.py:263;
+        #     - null optional args, empty/missing args on zero-arg tools, and scalar-to-string coercions Halo binds.
+        halo_accepted_variants = [
+            (
+                "regex_dot_escape_write",
+                _raw_tool_call(
+                    "c1",
+                    "write_file",
+                    r"""{"path": "app/pkgnames.py", "content": "import re\nR = r'[-_\.]+\s*\-'\n"}""",
+                ),
+                "Successfully wrote",
+            ),
+            (
+                "python_literal_repaired_by_halo",
+                _raw_tool_call("c1", "read_file", "{'path': 'app/parser.py',}"),
+                "parse_header",
+            ),
+            ("optional_null_arg", _raw_tool_call("c1", "list_files", '{"directory": null}'), "app/parser.py"),
+            ("empty_str_zero_arg", _raw_tool_call("c1", "list_files", ""), "app/parser.py"),
+            (
+                "missing_args_zero_arg",
+                {"id": "c1", "type": "function", "function": {"name": "list_files"}},
+                "app/parser.py",
+            ),
+            ("scalar_int_coerced_by_bind", _raw_tool_call("c1", "read_file", '{"path": 5}'), "File not found"),
+        ]
+        for label, ok_call, expected_obs in halo_accepted_variants:
+            ids_ok, _ = env.reset([task.prompt], [task.to_env_context()])
+            try:
+                step_ok = env.step(ids_ok, [""], [{"finish_reason": "tool_calls", "tool_calls": [ok_call]}])[0]
+                tool_msgs = [m for m in step_ok.trajectory.messages if m.role == "tool"]
+                assert len(tool_msgs) == 1 and expected_obs in tool_msgs[0].content, (
+                    f"{label}: unexpected observation {tool_msgs[0].content!r}"
+                )
+                asst_ok = step_ok.trajectory.last_assistant_message()
+                assert asst_ok.untrainable is False, f"{label}: Halo-accepted call falsely marked untrainable"
+                assert asst_ok.calls_rejected is False
+                assert not asst_ok.call_notes, f"{label}: unexpected call_notes {asst_ok.call_notes}"
+                assert env.rollout_metrics(step_ok.trajectory)["episode/malformed_tool_call_turns"] == 0.0
+                sample_ok = env._scoring_sample(step_ok.trajectory)
+                transcript_ok = render_transcript(sample_ok.completion, include_reasoning=False)
+                assert "malformed tool call" not in transcript_ok
+            finally:
+                env.cleanup(ids_ok)
 
         # 2. Good + well-formed-but-runtime-error in one turn: MUST stay trainable with 0 malformed turns.
         runtime_error_variants = [
