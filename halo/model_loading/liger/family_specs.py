@@ -270,6 +270,20 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
+    # Gemma 4 multimodal wrapper (`Gemma4ForConditionalGeneration`): same native norms and fused dense GeGLU as
+    # `gemma4_text`, delegating to upstream Liger's `gemma4` applier with FLCE on by default so `multimodal_forward`
+    # fuses the 262,144-token LM head and avoids materializing the full logits plane.
+    LigerFamilySpec(
+        model_types=("gemma4",),
+        modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rms_norm=("Gemma4RMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("Gemma4TextMLP",),
+        flce_default=True,
+        delegates_to_upstream=True,
+        upstream_off=("geglu", "rms_norm"),
+    ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
     # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
     # declares no role: the run keeps the scoped cross-entropy. The composite's own head scales and softcaps.

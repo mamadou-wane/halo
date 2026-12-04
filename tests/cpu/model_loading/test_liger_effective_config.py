@@ -111,13 +111,13 @@ def test_flce_is_never_applied_through_a_multimodal_wrappers_text_tower(monkeypa
 
 
 def test_a_wrapper_upstream_registers_still_resolves_to_its_towers_toolkit_applier(monkeypatch):
-    """liger-kernel's `gemma4` applier runs its swaps over classes the `gemma4_text` spec takes over, so it is never
-    called."""
+    """An upstream-registered wrapper without its own toolkit spec falls back to its text tower's toolkit applier so
+    upstream never overwrites toolkit-owned classes."""
     upstream_wrapper = _RecordingApplier()
     tower = _RecordingApplier()
-    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "gemma4", upstream_wrapper)
+    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "unclaimed_gemma4_wrapper", upstream_wrapper)
     monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", tower)
-    applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
+    applied = dispatch.apply_liger_kernel(_wrapper_config("unclaimed_gemma4_wrapper", "gemma4_text"), None)
     assert tower.calls == [applied]
     assert upstream_wrapper.calls == [], "upstream's wrapper applier ran over the toolkit-owned tower"
 

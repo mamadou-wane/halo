@@ -30,6 +30,7 @@ EXPECTED_DELEGATING_TYPES = {
     "qwen3_moe",
     "gpt_oss",
     "gemma4_text",
+    "gemma4",
 }
 
 QWEN3_NEXT_MODELING = "transformers.models.qwen3_next.modeling_qwen3_next"
@@ -82,6 +83,12 @@ def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
     assert by_type["gemma4_text"].rms_norm_kernel == "native"
     assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
     assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
+    assert by_type["gemma4"].upstream_off == ("geglu", "rms_norm")
+    assert by_type["gemma4"].rms_norm == ("Gemma4RMSNorm",)
+    assert by_type["gemma4"].rms_norm_kernel == "native"
+    assert by_type["gemma4"].glu_mlp == ("Gemma4TextMLP",)
+    assert by_type["gemma4"].flce_default is True
+    assert "gemma4" in dispatch._TOOLKIT_GLU_SURVIVES_EP
     for model_type in ("qwen3_5_moe", "qwen3_next"):
         assert by_type[model_type].upstream_off == ("swiglu",)
 
@@ -112,10 +119,10 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     parameters = inspect.signature(applier).parameters
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
-    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # Liger defaults to FLCE on / CE off; the toolkit's default is the reverse unless `flce_default` opts in for a
+    # binding logits plane.
+    assert parameters["cross_entropy"].default is (not spec.flce_default)
+    assert parameters["fused_linear_cross_entropy"].default is spec.flce_default
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 
@@ -310,9 +317,11 @@ from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.liger_appliers import liger_applier
 
 failures = []
+stock_by_module = {}
 for spec in [s for s in LIGER_FAMILY_SPECS if s.delegates_to_upstream]:
     module = importlib.import_module(spec.modeling_module)
     before = {name: obj for name, obj in vars(module).items() if isinstance(obj, type)}
+    stock = stock_by_module.setdefault(spec.modeling_module, before)
     forwards_before = {name: getattr(obj, "forward", None) for name, obj in before.items()}
     rope_before = getattr(module, "apply_rotary_pos_emb", None)
     applier = liger_applier(spec.model_types[0])
@@ -329,7 +338,7 @@ for spec in [s for s in LIGER_FAMILY_SPECS if s.delegates_to_upstream]:
             failures.append(f"{spec.model_types[0]}: {name} is not the fla-bound class (role={role})")
     for name in spec.rms_norm:
         cls = getattr(module, name)
-        if getattr(cls, "_halo_liger_patched_role", None) != "rms_norm" or cls.__mro__[1] is not before[name]:
+        if getattr(cls, "_halo_liger_patched_role", None) != "rms_norm" or cls.__mro__[1] is not stock[name]:
             failures.append(f"{spec.model_types[0]}: {name} is not the toolkit's subclass of the stock norm")
     rebound = {n for n, fwd in forwards_before.items() if getattr(getattr(module, n), "forward", None) is not fwd}
     upstream_ran = bool((swapped | rebound) - toolkit_roles) or (
@@ -391,6 +400,31 @@ def test_ep_keeps_the_shared_expert_glu_a_delegating_spec_names():
     # A spec taking over a different role still loses upstream's routed-expert swap, inert under the wrapper anyway.
     gpt_oss = types.SimpleNamespace(model_type="gpt_oss", text_config=None, num_local_experts=32)
     assert dispatch.liger_ep_disables_fused_glu(True, gpt_oss) is True
+
+
+def test_gemma4_wrapper_resolves_directly_and_installs_upstream_flce_multimodal_forward():
+    """``gemma4`` resolves its own toolkit spec (not ``gemma4_text``) with FLCE on and CE off, so upstream Liger
+    installs ``multimodal_forward`` on ``Gemma4ForConditionalGeneration`` while Halo keeps native norms and GeGLU."""
+    script = """
+import types
+from liger_kernel.transformers.model.gemma4 import multimodal_forward
+from transformers.models.gemma4 import modeling_gemma4
+from halo.model_loading.liger import dispatch
+from halo.model_loading.liger.fused_modules import native_rms_norm_forward
+
+text = types.SimpleNamespace(model_type="gemma4_text")
+cfg = types.SimpleNamespace(model_type="gemma4", text_config=text, get_text_config=lambda: text)
+resolved_type, applier = dispatch._resolve_applier(*dispatch._liger_model_types(cfg))
+assert resolved_type == "gemma4", f"resolved {resolved_type!r}"
+applied = dispatch.apply_liger_kernel(cfg, None)
+assert applied["fused_linear_cross_entropy"] is True, f"flce off: {applied}"
+assert applied["cross_entropy"] is False, f"ce on: {applied}"
+assert applied["rms_norm"] is True and applied["geglu"] is True and applied["rope"] is False, f"flags: {applied}"
+assert modeling_gemma4.Gemma4ForConditionalGeneration.forward is multimodal_forward, "multimodal_forward not installed"
+assert modeling_gemma4.Gemma4RMSNorm.forward is native_rms_norm_forward, "native rms_norm not preserved"
+print("RESULT:ok")
+"""
+    assert probe_findings(script, "RESULT:") == ["ok"]
 
 
 if __name__ == "__main__":

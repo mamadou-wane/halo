@@ -44,7 +44,6 @@ _LLAMA_RMS_NORM_BODY = (
 # Wrappers carry no decoder classes; their text tower may be either sibling, or the wrapper runs its own head
 # (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong.
 RESOLVED_THROUGH_TEXT_CONFIG = {
-    "gemma4": "gemma4_text",
     "lfm2_vl": "lfm2",
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
@@ -145,9 +144,13 @@ def test_a_listed_wrapper_can_only_wrap_the_family_it_is_listed_under(subtests):
     for spec, model_type in wrappers:
         with subtests.test(f"{spec.model_types[0]}:{model_type}"):
             tower = CONFIG_MAPPING[model_type]().text_config.model_type
-            assert tower in spec.model_types, (
-                f"{model_type} is a composite wrapper whose default text tower is {tower!r}, outside this "
-                f"spec's {spec.model_types}; drop it and let dispatch resolve it through text_config"
+            same_module_types = {
+                mt for s in LIGER_FAMILY_SPECS if s.modeling_module == spec.modeling_module for mt in s.model_types
+            }
+            assert tower in same_module_types, (
+                f"{model_type} is a composite wrapper whose default text tower is {tower!r}, outside "
+                f"{sorted(same_module_types)} on {spec.modeling_module}; drop it and let dispatch resolve it through "
+                f"text_config"
             )
 
 
