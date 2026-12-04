@@ -1,26 +1,30 @@
 #!/usr/bin/env python
-"""B300 / CUDA verification for Gemma 4's fused QK-norm/proportional-RoPE, router, sandwich-norm, and overlap stack.
+"""B300 / CUDA verification for Gemma 4's fused QK-norm/proportional-RoPE, router, and sandwich-norm stack.
 
-Checks at real 16k Gemma-4-26B-A4B shapes (bf16 and fp32, forward and backward):
-- Parity against both an fp64 reference and the stock eager ops, plus bitwise repeatability (``torch.equal``).
-- Single-GPU side-stream overlap correctness (slow MLP on a side stream, plain and FSDP2) vs serial execution.
-- Zero mid-run Triton compiles after ``finalize_loaded_model`` warm-up.
+Checks at real 2k and 16k Gemma-4-26B-A4B shapes (bf16 and fp32, forward and backward):
+- Parity against both an fp64 reference and the stock eager ops (including B>1 multi-row batches), plus bitwise
+  repeatability (``torch.equal``).
+- Zero mid-run Triton compiles after ``finalize_loaded_model`` warm-up (both B=1 and B=2).
+- Real-layer forward parity on one cached sliding layer and one cached global layer of ``google/gemma-4-26B-A4B-it``
+  at 2k and 16k tokens, reporting per-module max/rel error and router top-k index flip rate.
 - Print-only 16k bf16 timing table (3 warmups, 10 iters, ``torch.cuda.Event``) comparing fused vs stock eager.
 """
 
 from __future__ import annotations
 
 import contextlib
-import copy
+import json
 import os
+from pathlib import Path
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gemma4.modeling_gemma4 as mg
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import fully_shard
-from torch.distributed.tensor import DTensor
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+from safetensors import safe_open
+from transformers import AutoConfig
+from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 from halo.kernels import gemma4_norms as norm_kernels
@@ -41,9 +45,21 @@ from halo.kernels.gemma4_router import (
     gemma4_router_topk_scale,
 )
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.models.families.gemma4 import _can_overlap_mlp_ep, apply_gemma4_patches
+from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
+from halo.models.families.gemma4 import (
+    UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_ROUTER_FORWARD,
+    _attention_unfusable_reason,
+    _decoder_norms_unfusable_reason,
+    _fused_attention_body,
+    apply_gemma4_patches,
+    gemma4_rot_half,
+)
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.models import GEMMA4_26B_A4B
 from tests.common.numerics import fro_rel_err
+
+GEMMA4_26B_A4B_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
 
 SEQ_LEN = 16384
 HIDDEN_SIZE = 2816
@@ -127,6 +143,8 @@ def test_qk_norm_rope_parity_and_repeatability() -> None:
         ("sliding_q", 1, SEQ_LEN, 16, 256, 128),
         ("sliding_k", 1, SEQ_LEN, 8, 256, 128),
         ("global_q", 1, SEQ_LEN, 16, 512, 64),
+        ("sliding_q_b2_2k", 2, 2048, 16, 256, 128),
+        ("global_q_b2_2k", 2, 2048, 16, 512, 64),
     )
     for dtype in (torch.float32, torch.bfloat16):
         fwd_tol, bwd_tol = FWD_TOL[dtype], BWD_TOL[dtype]
@@ -176,45 +194,49 @@ def test_keqv_and_vnorm_parity_and_repeatability() -> None:
     for dtype in (torch.float32, torch.bfloat16):
         fwd_tol, bwd_tol = FWD_TOL[dtype], BWD_TOL[dtype]
 
-        # 1. gemma4_keqv_norm_rope [1, 16384, 2, 512] rot=64
-        gen = torch.Generator(device="cuda").manual_seed(301)
-        x0 = torch.randn(1, SEQ_LEN, 2, 512, generator=gen, device="cuda", dtype=dtype)
-        w0 = (1.0 + 0.2 * torch.randn(512, generator=gen, device="cuda", dtype=dtype)).detach()
-        cos, sin = _make_cos_sin(1, SEQ_LEN, 512, 64, dtype, seed=302)
-        gk = torch.randn(1, 2, SEQ_LEN, 512, generator=gen, device="cuda", dtype=dtype)
-        gv = torch.randn(1, 2, SEQ_LEN, 512, generator=gen, device="cuda", dtype=dtype)
+        # 1. gemma4_keqv_norm_rope: 16k B=1 and 2k B=2 (distinct per-row cos/sin)
+        for kv_idx, (kv_tag, kv_b, kv_s) in enumerate((("keqv_16k", 1, SEQ_LEN), ("keqv_b2_2k", 2, 2048))):
+            gen = torch.Generator(device="cuda").manual_seed(301 + kv_idx * 10)
+            x0 = torch.randn(kv_b, kv_s, 2, 512, generator=gen, device="cuda", dtype=dtype)
+            w0 = (1.0 + 0.2 * torch.randn(512, generator=gen, device="cuda", dtype=dtype)).detach()
+            cos, sin = _make_cos_sin(kv_b, kv_s, 512, 64, dtype, seed=302 + kv_idx * 10)
+            gk = torch.randn(kv_b, 2, kv_s, 512, generator=gen, device="cuda", dtype=dtype)
+            gv = torch.randn(kv_b, 2, kv_s, 512, generator=gen, device="cuda", dtype=dtype)
 
-        x = x0.clone().requires_grad_(True)
-        w = w0.clone().requires_grad_(True)
-        ko, vo = gemma4_keqv_norm_rope(x, w, cos, sin, EPS, 64)
-        assert ko.is_contiguous() and vo.is_contiguous()
-        dx, dw = torch.autograd.grad((ko, vo), (x, w), (gk, gv))
+            x = x0.clone().requires_grad_(True)
+            w = w0.clone().requires_grad_(True)
+            ko, vo = gemma4_keqv_norm_rope(x, w, cos, sin, EPS, 64)
+            assert ko.is_contiguous() and vo.is_contiguous()
+            dx, dw = torch.autograd.grad((ko, vo), (x, w), (gk, gv))
 
-        x_r = x0.clone().requires_grad_(True)
-        w_r = w0.clone().requires_grad_(True)
-        ko_r, vo_r = gemma4_keqv_norm_rope(x_r, w_r, cos, sin, EPS, 64)
-        dx_r, dw_r = torch.autograd.grad((ko_r, vo_r), (x_r, w_r), (gk, gv))
-        assert torch.equal(ko, ko_r) and torch.equal(vo, vo_r) and torch.equal(dx, dx_r) and torch.equal(dw, dw_r)
+            x_r = x0.clone().requires_grad_(True)
+            w_r = w0.clone().requires_grad_(True)
+            ko_r, vo_r = gemma4_keqv_norm_rope(x_r, w_r, cos, sin, EPS, 64)
+            dx_r, dw_r = torch.autograd.grad((ko_r, vo_r), (x_r, w_r), (gk, gv))
+            assert torch.equal(ko, ko_r) and torch.equal(vo, vo_r) and torch.equal(dx, dx_r) and torch.equal(dw, dw_r)
 
-        xe = x0.clone().requires_grad_(True)
-        we = w0.clone().requires_grad_(True)
-        ke = mg.apply_rotary_pos_emb(_eager_rms_norm(xe, we, EPS), cos, sin, unsqueeze_dim=2).transpose(1, 2)
-        ve = _eager_rms_norm(xe, None, EPS).transpose(1, 2)
-        dxe, dwe = torch.autograd.grad((ke, ve), (xe, we), (gk, gv))
-        _assert_close(f"keqv[{dtype}].vs_eager.k", ko, ke, fwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_eager.v", vo, ve, fwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_eager.dx", dx, dxe, bwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_eager.dw", dw, dwe, bwd_tol)
+            xe = x0.clone().requires_grad_(True)
+            we = w0.clone().requires_grad_(True)
+            ke = mg.apply_rotary_pos_emb(_eager_rms_norm(xe, we, EPS), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+            ve = _eager_rms_norm(xe, None, EPS).transpose(1, 2)
+            dxe, dwe = torch.autograd.grad((ke, ve), (xe, we), (gk, gv))
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.k", ko, ke, fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.v", vo, ve, fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.dx", dx, dxe, bwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.dw", dw, dwe, bwd_tol)
 
-        x64 = x0.double().requires_grad_(True)
-        w64 = w0.double().requires_grad_(True)
-        k64 = _fp64_rope(_fp64_rms_norm(x64, w64, EPS), cos.double(), sin.double()).transpose(1, 2)
-        v64 = _fp64_rms_norm(x64, None, EPS).transpose(1, 2)
-        dx64, dw64 = torch.autograd.grad((k64, v64), (x64, w64), (gk.double(), gv.double()))
-        _assert_close(f"keqv[{dtype}].vs_fp64.k", ko, k64, fwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_fp64.v", vo, v64, fwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_fp64.dx", dx, dx64, bwd_tol)
-        _assert_close(f"keqv[{dtype}].vs_fp64.dw", dw, dw64, bwd_tol)
+            x64 = x0.double().requires_grad_(True)
+            w64 = w0.double().requires_grad_(True)
+            k64 = _fp64_rope(_fp64_rms_norm(x64, w64, EPS), cos.double(), sin.double()).transpose(1, 2)
+            v64 = _fp64_rms_norm(x64, None, EPS).transpose(1, 2)
+            dx64, dw64 = torch.autograd.grad((k64, v64), (x64, w64), (gk.double(), gv.double()))
+            _assert_close(f"{kv_tag}[{dtype}].vs_fp64.k", ko, k64, fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_fp64.v", vo, v64, fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_fp64.dx", dx, dx64, bwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_fp64.dw", dw, dw64, bwd_tol)
+
+            del x, w, ko, vo, dx, dw, xe, we, ke, ve, dxe, dwe, x64, w64, k64, v64, dx64, dw64
+            torch.cuda.empty_cache()
 
         # 2. gemma4_v_norm_transpose [1, 16384, 8, 256]
         xv0 = torch.randn(1, SEQ_LEN, 8, 256, generator=gen, device="cuda", dtype=dtype)
@@ -313,15 +335,17 @@ def test_router_parity_and_repeatability() -> None:
             and torch.equal(dpes, dpes_r)
         )
 
-        # In fp32, any full-router index tie flip vs eager must occur only on near-tied top-8/top-9 rows.
-        if dtype == torch.float32 and not torch.equal(idx, idx_e):
+        # Matching stock's three output-dtype roundings keeps full-router top-k flips near zero in both fp32 and bf16.
+        if not torch.equal(idx, idx_e):
             diff_rows = (idx != idx_e).any(dim=-1)
-            top9 = torch.topk(probs_e, k=TOP_K + 1, dim=-1).values
-            margins = top9[:, TOP_K - 1] - top9[:, TOP_K]
-            assert (margins[diff_rows] < 1e-5).all(), (
-                f"full router fp32 index mismatch on non-tied row (max margin={margins[diff_rows].max().item():.2e})"
-            )
-            assert diff_rows.float().mean().item() < 1e-3
+            flip_rate = diff_rows.float().mean().item()
+            assert flip_rate < 1e-3, f"full router[{dtype}] top-k flip rate too high: {flip_rate:.4%}"
+            if dtype == torch.float32:
+                top9 = torch.topk(probs_e, k=TOP_K + 1, dim=-1).values
+                margins = top9[:, TOP_K - 1] - top9[:, TOP_K]
+                assert (margins[diff_rows] < 1e-5).all(), (
+                    f"full router fp32 index mismatch on non-tied row (max margin={margins[diff_rows].max().item():.2e})"
+                )
 
         # fp64 reference evaluated on the selected top-k indices.
         x64 = x0.double().requires_grad_(True)
@@ -450,32 +474,6 @@ def test_sandwich_norms_parity_and_repeatability() -> None:
         torch.cuda.empty_cache()
 
 
-class _GpuSleepIdentity(torch.autograd.Function):
-    """Identity delaying the executing CUDA stream in both forward and backward to expose stream-sync races."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, cycles: int) -> torch.Tensor:
-        torch.cuda._sleep(cycles)
-        ctx.cycles = cycles
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        torch.cuda._sleep(ctx.cycles)
-        return grad, None
-
-
-class _SlowMLPWrapper(nn.Module):
-    def __init__(self, mlp: nn.Module, cycles: int = 40_000_000):
-        super().__init__()
-        self.mlp = mlp
-        self.cycles = cycles
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.mlp(x)
-        return _GpuSleepIdentity.apply(out, self.cycles)
-
-
 def _tiny_gemma4_moe_config() -> Gemma4TextConfig:
     cfg = Gemma4TextConfig(
         hidden_size=256,
@@ -500,103 +498,8 @@ def _tiny_gemma4_moe_config() -> Gemma4TextConfig:
         },
     )
     cfg._attn_implementation = "eager"
+    cfg._experts_implementation = "eager"
     return cfg
-
-
-def test_side_stream_overlap_correctness_plain_and_fsdp2() -> None:
-    apply_gemma4_patches()
-    cfg = _tiny_gemma4_moe_config()
-    rotary = mg.Gemma4TextRotaryEmbedding(cfg).cuda()
-    pos_ids = torch.arange(32, device="cuda").unsqueeze(0).expand(2, 32)
-
-    def _run_layer(layer: nn.Module, hs0: torch.Tensor, cotangent: torch.Tensor, *, fused_norms: str, overlap: str):
-        layer.zero_grad()
-        hs = hs0.detach().clone().requires_grad_(True)
-        pe = rotary(hs, pos_ids, "full_attention")
-        with _env_overrides(
-            HALO_GEMMA4_FUSED_ROPE="1",
-            HALO_GEMMA4_FUSED_ROUTER="1",
-            HALO_GEMMA4_FUSED_NORMS=fused_norms,
-            HALO_GEMMA4_MLP_EP_OVERLAP=overlap,
-        ):
-            out = layer(hs, shared_kv_states={}, position_embeddings=pe, position_ids=pos_ids)
-        out.backward(cotangent)
-        torch.cuda.synchronize()
-        grads = {
-            name: (p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad).detach().clone()
-            for name, p in layer.named_parameters()
-            if p.grad is not None
-        }
-        return out.detach().clone(), hs.grad.detach().clone(), grads
-
-    # 1. Plain single-GPU check (fp32 + bf16, fused norms both on and off) with forced slow side-stream MLP.
-    for dtype in (torch.float32, torch.bfloat16):
-        torch.manual_seed(601)
-        base_layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1).cuda().to(dtype)
-        with torch.no_grad():
-            base_layer.layer_scalar.fill_(0.9)
-            base_layer.router.scale.add_(0.1 * torch.randn_like(base_layer.router.scale))
-            base_layer.router.per_expert_scale.add_(0.15 * torch.randn_like(base_layer.router.per_expert_scale))
-        base_layer.mlp = _SlowMLPWrapper(base_layer.mlp, cycles=40_000_000)
-
-        hs0 = torch.randn(2, 32, cfg.hidden_size, device="cuda", dtype=dtype)
-        cot = torch.randn_like(hs0)
-
-        # Gate checks: off without ep_size > 1, off when requires_grad=False (Layer 0 / LoRA), off in eval/no_grad.
-        hs_grad = hs0.detach().clone().requires_grad_(True)
-        with _env_overrides(HALO_GEMMA4_MLP_EP_OVERLAP="1"):
-            assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must require ep_size > 1"
-            base_layer.experts.ep_size = 2
-            assert _can_overlap_mlp_ep(base_layer, hs0) is False, (
-                "overlap must stay off when hidden_states has no grad"
-            )
-            assert _can_overlap_mlp_ep(base_layer, hs_grad) is True, "overlap must activate when ep_size > 1"
-            base_layer.eval()
-            assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must stay off in eval()"
-            base_layer.train()
-            with torch.no_grad():
-                assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must stay off under no_grad()"
-
-        ov_tol = 1e-5 if dtype == torch.float32 else 5e-3
-        for fused_norms in ("1", "0"):
-            serial_out, serial_dx, serial_grads = _run_layer(
-                copy.deepcopy(base_layer), hs0, cot, fused_norms=fused_norms, overlap="0"
-            )
-            ov_out, ov_dx, ov_grads = _run_layer(
-                copy.deepcopy(base_layer), hs0, cot, fused_norms=fused_norms, overlap="1"
-            )
-            _assert_close(f"overlap[{dtype}, norms={fused_norms}].out", ov_out, serial_out, ov_tol)
-            _assert_close(f"overlap[{dtype}, norms={fused_norms}].dx", ov_dx, serial_dx, ov_tol)
-            assert ov_grads.keys() == serial_grads.keys()
-            for name, g_ref in serial_grads.items():
-                if g_ref.norm().item() > 0:
-                    _assert_close(f"overlap[{dtype}, norms={fused_norms}].grad[{name}]", ov_grads[name], g_ref, ov_tol)
-                else:
-                    assert ov_grads[name].norm().item() == 0.0
-
-    # 2. Single-GPU FSDP2 check (reshard_after_forward False and True) verifying backward sync before FSDP2 hooks.
-    torch.manual_seed(602)
-    fp32_layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1).cuda().float()
-    fp32_layer.mlp = _SlowMLPWrapper(fp32_layer.mlp, cycles=40_000_000)
-    fp32_layer.experts.ep_size = 2
-    hs_f = torch.randn(2, 32, cfg.hidden_size, device="cuda", dtype=torch.float32)
-    cot_f = torch.randn_like(hs_f)
-    ref_out, ref_dx, ref_grads = _run_layer(copy.deepcopy(fp32_layer), hs_f, cot_f, fused_norms="1", overlap="0")
-
-    mesh = DeviceMesh("cuda", [0])
-    for reshard in (False, True):
-        sharded = copy.deepcopy(fp32_layer)
-        fully_shard(sharded, mesh=mesh, reshard_after_forward=reshard)
-        assert isinstance(sharded.mlp.mlp.gate_proj.weight, DTensor)
-        sh_out, sh_dx, sh_grads = _run_layer(sharded, hs_f, cot_f, fused_norms="1", overlap="1")
-        _assert_close(f"fsdp2_overlap[reshard={reshard}].out", sh_out, ref_out, 1e-5)
-        _assert_close(f"fsdp2_overlap[reshard={reshard}].dx", sh_dx, ref_dx, 1e-5)
-        assert sh_grads.keys() == ref_grads.keys()
-        for name, g_ref in ref_grads.items():
-            if g_ref.norm().item() > 0:
-                _assert_close(f"fsdp2_overlap[reshard={reshard}].grad[{name}]", sh_grads[name], g_ref, 1e-5)
-            else:
-                assert sh_grads[name].norm().item() == 0.0
 
 
 def _compiled_binaries() -> int:
@@ -609,6 +512,10 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
     cfg = _tiny_gemma4_moe_config()
     cfg.dtype = torch.bfloat16
     model = mg.Gemma4TextModel(cfg).cuda().to(torch.bfloat16)
+    with torch.no_grad():
+        for layer in model.layers:
+            layer.experts.gate_up_proj.normal_(0.0, 0.02)
+            layer.experts.down_proj.normal_(0.0, 0.02)
 
     for router_flag in ("1", "0"):
         for fn in _ALL_TRITON_KERNELS:
@@ -619,7 +526,6 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
             HALO_GEMMA4_FUSED_ROPE="1",
             HALO_GEMMA4_FUSED_ROUTER=router_flag,
             HALO_GEMMA4_FUSED_NORMS="1",
-            HALO_GEMMA4_MLP_EP_OVERLAP="0",
         ):
             finalize_loaded_model(model)
             warm = _compiled_binaries()
@@ -628,9 +534,16 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
             for freeze_norms in (False, True):
                 for name, p in model.named_parameters():
                     p.requires_grad_(not (freeze_norms and ("norm" in name or "router" in name)))
-                for seq in (1, 37, 64):
-                    input_ids = torch.randint(0, 64, (1, seq), device="cuda")
-                    out = model(input_ids=input_ids, use_cache=False).last_hidden_state
+                for batch, seq in ((1, 1), (1, 37), (1, 64), (2, 32)):
+                    input_ids = torch.randint(0, 64, (batch, seq), device="cuda")
+                    pos_ids = (
+                        torch.stack(
+                            [torch.arange(seq, device="cuda"), torch.roll(torch.arange(seq, device="cuda"), 7)]
+                        )
+                        if batch == 2
+                        else None
+                    )
+                    out = model(input_ids=input_ids, position_ids=pos_ids, use_cache=False).last_hidden_state
                     out.float().square().mean().backward()
                     model.zero_grad()
 
@@ -641,6 +554,335 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
             assert after == warm, (
                 f"{after - warm} Triton binaries compiled mid-run after finalize_loaded_model (router={router_flag})"
             )
+
+
+def _resolve_cached_gemma4_snapshot() -> Path | None:
+    try:
+        return Path(snapshot_download(GEMMA4_26B_A4B, revision=GEMMA4_26B_A4B_REVISION, local_files_only=True))
+    except (LocalEntryNotFoundError, OSError):
+        pass
+    env_dir = os.environ.get("HALO_TEST_GEMMA4_MODEL")
+    if env_dir and Path(env_dir).is_dir():
+        return Path(env_dir)
+    return None
+
+
+def _load_weight_map(snapshot_dir: Path) -> dict[str, str]:
+    index_path = snapshot_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        return json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    single = snapshot_dir / "model.safetensors"
+    if single.is_file():
+        with safe_open(str(single), framework="pt", device="cpu") as f:
+            keys = f.keys()
+            return dict.fromkeys(keys, "model.safetensors")
+    raise FileNotFoundError(f"no safetensors weights found under {snapshot_dir}")
+
+
+def _load_real_decoder_layer(
+    snapshot_dir: Path,
+    weight_map: dict[str, str],
+    text_cfg: Gemma4TextConfig,
+    layer_idx: int,
+) -> mg.Gemma4TextDecoderLayer:
+    suffix = f".layers.{layer_idx}.router.scale"
+    match = next((k for k in weight_map if k.endswith(suffix) and "vision" not in k), None)
+    if match is None:
+        raise KeyError(f"could not find text MoE layer {layer_idx} weights in {snapshot_dir}")
+    prefix = match[: -len("router.scale")]
+
+    by_shard: dict[str, list[tuple[str, str]]] = {}
+    for full_key, shard in weight_map.items():
+        if full_key.startswith(prefix):
+            by_shard.setdefault(shard, []).append((full_key[len(prefix) :], full_key))
+
+    state: dict[str, torch.Tensor] = {}
+    for shard, pairs in by_shard.items():
+        with safe_open(str(snapshot_dir / shard), framework="pt", device="cuda") as f:
+            for local_key, full_key in pairs:
+                state[local_key] = f.get_tensor(full_key).to(torch.bfloat16)
+
+    with torch.device("meta"):
+        layer = mg.Gemma4TextDecoderLayer(text_cfg, layer_idx=layer_idx)
+    layer.load_state_dict(state, strict=True, assign=True)
+    layer.eval()
+    layer.requires_grad_(False)
+    return layer
+
+
+def _sample_real_embeddings(
+    snapshot_dir: Path,
+    weight_map: dict[str, str],
+    text_cfg: Gemma4TextConfig,
+    batch: int,
+    seq_len: int,
+    seed: int,
+) -> torch.Tensor:
+    embed_key = next(
+        (k for k in weight_map if k.endswith("embed_tokens.weight") and "vision" not in k and "per_layer" not in k),
+        None,
+    )
+    if embed_key is None:
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        return torch.randn(batch, seq_len, text_cfg.hidden_size, generator=gen, device="cuda", dtype=torch.bfloat16)
+    with safe_open(str(snapshot_dir / weight_map[embed_key]), framework="pt", device="cpu") as f:
+        table = f.get_slice(embed_key)[:4096, :].to(device="cuda", dtype=torch.bfloat16)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    ids = torch.randint(256, table.shape[0], (batch, seq_len), generator=gen, device="cuda")
+    scale = text_cfg.hidden_size**0.5
+    return (F.embedding(ids, table) * scale).to(torch.bfloat16)
+
+
+def _pair_err(got: torch.Tensor, ref: torch.Tensor) -> dict[str, float]:
+    max_abs = (got.float() - ref.float()).abs().max().item()
+    return {"max_abs": max_abs, "fro_rel": fro_rel_err(got, ref)}
+
+
+def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
+    """Load one real sliding layer and one real global layer from cached Gemma-4-26B-A4B and verify bf16 parity."""
+    snapshot_dir = _resolve_cached_gemma4_snapshot()
+    if snapshot_dir is None:
+        print(
+            f"SKIP: cached snapshot {GEMMA4_26B_A4B}@{GEMMA4_26B_A4B_REVISION[:8]} not found locally under HF_HOME",
+            flush=True,
+        )
+        return {}
+
+    apply_gemma4_patches()
+    patch_sdpa_for_wide_heads()
+    weight_map = _load_weight_map(snapshot_dir)
+    root_cfg = AutoConfig.from_pretrained(str(snapshot_dir), local_files_only=True)
+    text_cfg = getattr(root_cfg, "text_config", root_cfg)
+    text_cfg._attn_implementation = "sdpa"
+    text_cfg._experts_implementation = "eager"
+
+    sliding_idx = next(i for i, t in enumerate(text_cfg.layer_types) if t == "sliding_attention")
+    global_idx = next(i for i, t in enumerate(text_cfg.layer_types) if t == "full_attention")
+    rotary = mg.Gemma4TextRotaryEmbedding(text_cfg).to("cuda")
+    sliding_layer = _load_real_decoder_layer(snapshot_dir, weight_map, text_cfg, sliding_idx)
+    global_layer = _load_real_decoder_layer(snapshot_dir, weight_map, text_cfg, global_idx)
+
+    report: dict[str, dict] = {}
+    lines = [
+        f"\n=== Real Gemma-4-26B-A4B ({GEMMA4_26B_A4B_REVISION[:8]}) Fused vs Upstream bf16 Parity ===",
+        f"{'Case':30s} | {'Submodule':20s} | {'max_abs':>10s} | {'fro_rel':>10s}",
+        "-" * 80,
+    ]
+    cases = (("2k_b1", 1, 2048), ("2k_b2", 2, 2048), ("16k_b1", 1, SEQ_LEN))
+
+    with torch.no_grad():
+        for shape_tag, batch, seq_len in cases:
+            hs_embed = _sample_real_embeddings(
+                snapshot_dir, weight_map, text_cfg, batch, seq_len, seed=900 + seq_len + batch
+            )
+            if batch == 1:
+                pos_ids = torch.arange(seq_len, device="cuda").unsqueeze(0)
+            else:
+                half_s = seq_len // 2
+                pos_ids = torch.stack(
+                    [
+                        torch.arange(seq_len, device="cuda"),
+                        torch.cat(
+                            [torch.arange(half_s, device="cuda"), torch.arange(seq_len - half_s, device="cuda")]
+                        ),
+                    ]
+                )
+            mask_kwargs = {
+                "config": text_cfg,
+                "inputs_embeds": hs_embed,
+                "attention_mask": None,
+                "cache": None,
+                "position_ids": pos_ids,
+            }
+            masks = {
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                "full_attention": create_causal_mask(**mask_kwargs),
+            }
+
+            hs_for_global = None
+            for layer_tag, ltype, layer in (
+                (f"L{sliding_idx}_sliding", "sliding_attention", sliding_layer),
+                (f"L{global_idx}_global", "full_attention", global_layer),
+            ):
+                hs = hs_embed if ltype == "sliding_attention" else hs_for_global
+                pe = rotary(hs, pos_ids, ltype)
+                cos, sin = pe
+                mask = masks[ltype]
+                attn = layer.self_attn
+                rot_half = gemma4_rot_half(attn)
+                hidden_size = text_cfg.hidden_size
+                eps_in = layer.input_layernorm.eps
+                eps_pre = layer.post_attention_layernorm.eps
+                eps_post = layer.post_feedforward_layernorm.eps
+
+                case_key = f"{layer_tag}_{shape_tag}"
+                metrics: dict[str, object] = {}
+
+                # 1. input_layernorm
+                h_in_u = F.rms_norm(hs, (hidden_size,), layer.input_layernorm.weight, eps_in)
+                h_in_f = gemma4_rmsnorm(hs, layer.input_layernorm.weight, eps_in)
+                metrics["input_layernorm"] = _pair_err(h_in_f, h_in_u)
+
+                # 2. Q/K/V norm + RoPE
+                hidden_shape = (*hs.shape[:-1], -1, attn.head_dim)
+                raw_q = attn.q_proj(h_in_u).view(hidden_shape)
+                q_u = mg.apply_rotary_pos_emb(
+                    F.rms_norm(raw_q, (attn.head_dim,), attn.q_norm.weight, attn.q_norm.eps), cos, sin, unsqueeze_dim=2
+                ).transpose(1, 2)
+                q_f = gemma4_qk_norm_rope(raw_q, attn.q_norm.weight, cos, sin, attn.q_norm.eps, rot_half)
+                metrics["attn_q_rope"] = _pair_err(q_f, q_u)
+
+                raw_k = attn.k_proj(h_in_u).view(hidden_shape)
+                k_u = mg.apply_rotary_pos_emb(
+                    F.rms_norm(raw_k, (attn.head_dim,), attn.k_norm.weight, attn.k_norm.eps), cos, sin, unsqueeze_dim=2
+                ).transpose(1, 2)
+                if attn.v_proj is None:
+                    v_u = F.rms_norm(raw_k, (attn.head_dim,), None, attn.v_norm.eps).transpose(1, 2)
+                    k_f, v_f = gemma4_keqv_norm_rope(raw_k, attn.k_norm.weight, cos, sin, attn.k_norm.eps, rot_half)
+                else:
+                    raw_v = attn.v_proj(h_in_u).view(hidden_shape)
+                    v_u = F.rms_norm(raw_v, (attn.head_dim,), None, attn.v_norm.eps).transpose(1, 2)
+                    k_f = gemma4_qk_norm_rope(raw_k, attn.k_norm.weight, cos, sin, attn.k_norm.eps, rot_half)
+                    v_f = gemma4_v_norm_transpose(raw_v, attn.v_norm.eps)
+                metrics["attn_k_rope"] = _pair_err(k_f, k_u)
+                metrics["attn_v_norm"] = _pair_err(v_f, v_u)
+                del raw_q, raw_k, q_u, q_f, k_u, k_f, v_u, v_f
+
+                # 3. Full attention module
+                attn_u, _ = UPSTREAM_ATTENTION_FORWARD(attn, h_in_u, pe, mask, {})
+                attn_f, _ = _fused_attention_body(attn, h_in_u, pe, mask, {})
+                metrics["self_attn"] = _pair_err(attn_f, attn_u)
+
+                # 4. Post-attn split + pre-FFN norms
+                res2_u = hs + F.rms_norm(attn_u, (hidden_size,), layer.post_attention_layernorm.weight, eps_pre)
+                h_mlp_u = F.rms_norm(res2_u, (hidden_size,), layer.pre_feedforward_layernorm.weight, eps_pre)
+                res2_u_flat = res2_u.reshape(-1, hidden_size)
+                h_moe_u = F.rms_norm(res2_u_flat, (hidden_size,), layer.pre_feedforward_layernorm_2.weight, eps_pre)
+                h_r_u = (
+                    F.rms_norm(res2_u_flat, (hidden_size,), None, eps_pre)
+                    * layer.router.scale
+                    * layer.router.scalar_root_size
+                )
+
+                res2_f, h_mlp_f, h_moe_f, h_r_f = gemma4_post_attn_split_pre_ffn(
+                    hs,
+                    attn_u,
+                    layer.post_attention_layernorm.weight,
+                    layer.pre_feedforward_layernorm.weight,
+                    layer.pre_feedforward_layernorm_2.weight,
+                    layer.router.scale,
+                    layer.router.scalar_root_size,
+                    eps_pre,
+                )
+                metrics["post_attn_res2"] = _pair_err(res2_f, res2_u)
+                metrics["pre_ffn_mlp"] = _pair_err(h_mlp_f, h_mlp_u)
+                metrics["pre_ffn_moe"] = _pair_err(h_moe_f, h_moe_u)
+                metrics["pre_ffn_router"] = _pair_err(h_r_f, h_r_u)
+
+                # 5. Router logits, probs, weights, and top-k index flip rate
+                logits_u = layer.router.proj(h_r_u)
+                logits_f = layer.router.proj(h_r_f)
+                probs_u, w_u, idx_u = UPSTREAM_ROUTER_FORWARD(layer.router, res2_u_flat)
+                probs_f, w_f, idx_f = gemma4_router_topk_scale(
+                    logits_f, layer.router.per_expert_scale, text_cfg.top_k_experts
+                )
+                metrics["router_logits"] = _pair_err(logits_f, logits_u)
+                metrics["router_probs"] = _pair_err(probs_f, probs_u)
+                metrics["router_weights"] = _pair_err(w_f, w_u)
+                exact_flip = (idx_f != idx_u).any(dim=-1).float().mean().item()
+                set_flip = (idx_f.sort(dim=-1).values != idx_u.sort(dim=-1).values).any(dim=-1).float().mean().item()
+                metrics["router_topk_exact_flip_rate"] = exact_flip
+                metrics["router_topk_set_flip_rate"] = set_flip
+
+                # 6. Post-FFN sandwich (on identical mlp_out & moe_out)
+                mlp_out = layer.mlp(h_mlp_u)
+                moe_out = layer.experts(h_moe_u, idx_u, w_u).reshape(res2_u.shape)
+                h1_u = F.rms_norm(mlp_out, (hidden_size,), layer.post_feedforward_layernorm_1.weight, eps_post)
+                h2_u = F.rms_norm(moe_out, (hidden_size,), layer.post_feedforward_layernorm_2.weight, eps_post)
+                hp_u = F.rms_norm(h1_u + h2_u, (hidden_size,), layer.post_feedforward_layernorm.weight, eps_post)
+                sand_u = (res2_u + hp_u) * layer.layer_scalar
+                sand_f = gemma4_post_ffn_sandwich(
+                    res2_u,
+                    mlp_out,
+                    moe_out,
+                    layer.post_feedforward_layernorm_1.weight,
+                    layer.post_feedforward_layernorm_2.weight,
+                    layer.post_feedforward_layernorm.weight,
+                    layer.layer_scalar,
+                    eps_post,
+                )
+                metrics["post_ffn_sandwich"] = _pair_err(sand_f, sand_u)
+                del mlp_out, moe_out, h1_u, h2_u, hp_u, sand_u, sand_f
+
+                # 7. End-to-end decoder layer (all fused knobs ON vs all OFF)
+                with _env_overrides(
+                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
+                ):
+                    out_u = layer(
+                        hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids
+                    )
+                with _env_overrides(
+                    HALO_GEMMA4_FUSED_ROPE="1", HALO_GEMMA4_FUSED_ROUTER="1", HALO_GEMMA4_FUSED_NORMS="1"
+                ):
+                    assert _decoder_norms_unfusable_reason(layer, hs) is None, (
+                        f"{case_key}: decoder norms unexpectedly fell back: {_decoder_norms_unfusable_reason(layer, hs)}"
+                    )
+                    assert _attention_unfusable_reason(attn, h_in_u, pe) is None, (
+                        f"{case_key}: attention RoPE unexpectedly fell back: {_attention_unfusable_reason(attn, h_in_u, pe)}"
+                    )
+                    out_f = layer(
+                        hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids
+                    )
+                metrics["full_decoder_layer"] = _pair_err(out_f, out_u)
+                if ltype == "sliding_attention":
+                    hs_for_global = out_u.detach()
+
+                report[case_key] = metrics
+                for sub_name, sub_val in metrics.items():
+                    if isinstance(sub_val, dict):
+                        lines.append(
+                            f"{case_key:30s} | {sub_name:20s} | {sub_val['max_abs']:10.3e} | {sub_val['fro_rel']:10.3e}"
+                        )
+                lines.append(
+                    f"{case_key:30s} | {'router_topk_flips':20s} | exact={exact_flip:7.3%} | set={set_flip:7.3%}"
+                )
+
+                for sub_name in (
+                    "input_layernorm",
+                    "attn_q_rope",
+                    "attn_k_rope",
+                    "attn_v_norm",
+                    "self_attn",
+                    "post_attn_res2",
+                    "pre_ffn_mlp",
+                    "pre_ffn_moe",
+                    "pre_ffn_router",
+                    "router_logits",
+                    "router_probs",
+                    "post_ffn_sandwich",
+                ):
+                    rel = metrics[sub_name]["fro_rel"]
+                    assert rel <= 2e-3, f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3"
+                assert set_flip <= 0.01, f"{case_key}: router top-k set flip rate {set_flip:.3%} > 1.0%"
+                layer_rel = metrics["full_decoder_layer"]["fro_rel"]
+                assert layer_rel <= 5e-3, f"{case_key}.full_decoder_layer: fro_rel={layer_rel:.3e} > 5.0e-3"
+
+                del h_in_u, h_in_f, attn_u, attn_f, res2_u, h_mlp_u, h_moe_u, h_r_u, res2_f, h_mlp_f, h_moe_f, h_r_f
+                del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, out_f
+                torch.cuda.empty_cache()
+
+            del hs_embed, hs_for_global, masks
+            torch.cuda.empty_cache()
+
+    lines.append("-" * 80)
+    print("\n".join(lines), flush=True)
+    del sliding_layer, global_layer, rotary
+    torch.cuda.empty_cache()
+    return report
+
+
+def test_real_gemma4_26b_layers_fused_vs_upstream() -> None:
+    _eval_real_gemma4_26b_layers_fused_vs_upstream()
 
 
 def _time_cuda_ms(fn, *, warmups: int = 3, iters: int = 10) -> float:
@@ -842,14 +1084,19 @@ def benchmark_16k_timings() -> dict[str, dict[str, float]]:
 @gpu_test_main(exact_world_size=1, prefix="gemma4_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
+    real_metrics: dict[str, dict] = {}
     record_check(checks, "qk_norm_rope_16k_parity", test_qk_norm_rope_parity_and_repeatability)
     record_check(checks, "keqv_and_vnorm_16k_parity", test_keqv_and_vnorm_parity_and_repeatability)
     record_check(checks, "router_16k_parity", test_router_parity_and_repeatability)
     record_check(checks, "sandwich_norms_16k_parity", test_sandwich_norms_parity_and_repeatability)
-    record_check(checks, "side_stream_overlap_plain_and_fsdp2", test_side_stream_overlap_correctness_plain_and_fsdp2)
     record_check(checks, "warmup_zero_mid_run_compiles", test_warmup_leaves_zero_mid_run_compiles)
+
+    def _run_real_layers() -> None:
+        real_metrics.update(_eval_real_gemma4_26b_layers_fused_vs_upstream())
+
+    record_check(checks, "real_gemma4_26b_layers_fused_vs_upstream", _run_real_layers)
     timings = benchmark_16k_timings()
-    return {"checks": checks, "metrics": {"timings": timings}}
+    return {"checks": checks, "metrics": {"real_26b_layers": real_metrics, "timings": timings}}
 
 
 if __name__ == "__main__":

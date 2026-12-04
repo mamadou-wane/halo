@@ -62,7 +62,7 @@ def _gemma4_rmsnorm_fwd_kernel(
 
     x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
+    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / HIDDEN + eps))
     tl.store(rstd_ptr + row, rstd)
     y = (x * rstd) * w
     tl.store(out_ptr + row * stride_or + offs, y.to(out_ptr.dtype.element_ty), mask=valid)
@@ -138,23 +138,23 @@ def _post_attn_split_pre_ffn_fwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     valid = offs < HIDDEN
-    inv_h = 1.0 / HIDDEN
     out_dtype = res2_ptr.dtype.element_ty
 
     res = tl.load(res_ptr + row * stride_res + offs, mask=valid, other=0.0).to(tl.float32)
     attn = tl.load(attn_ptr + row * stride_attn + offs, mask=valid, other=0.0).to(tl.float32)
     w_pa = tl.load(w_pa_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-    rstd_a = tl.rsqrt(tl.sum(attn * attn, axis=0) * inv_h + eps)
+    rstd_a = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(attn * attn, axis=0) / HIDDEN + eps))
     tl.store(rstd_attn_ptr + row, rstd_a)
 
-    # Round residual_2 to out_dtype before computing rstd_res2 so backward uses the exact saved residual_2 values.
-    res2_val = (res + (attn * rstd_a) * w_pa).to(out_dtype)
+    # Match stock intermediate out_dtype roundings: post_attention_layernorm(attn), then residual + normed.
+    pa_val = ((attn * rstd_a) * w_pa).to(out_dtype).to(tl.float32)
+    res2_val = (res + pa_val).to(out_dtype)
     row_off = row * stride_out
     tl.store(res2_ptr + row_off + offs, res2_val, mask=valid)
 
     res2_f = res2_val.to(tl.float32)
-    rstd_r = tl.rsqrt(tl.sum(res2_f * res2_f, axis=0) * inv_h + eps)
+    rstd_r = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(res2_f * res2_f, axis=0) / HIDDEN + eps))
     tl.store(rstd_res2_ptr + row, rstd_r)
 
     n_res2 = res2_f * rstd_r
@@ -163,7 +163,11 @@ def _post_attn_split_pre_ffn_fwd_kernel(
     w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
     tl.store(h_moe_ptr + row_off + offs, (n_res2 * w_ff2).to(out_dtype), mask=valid)
     w_r = tl.load(w_r_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    tl.store(h_router_ptr + row_off + offs, (n_res2 * (w_r * router_root_size)).to(out_dtype), mask=valid)
+    # Match stock Gemma4TextRouter's three out_dtype roundings (norm -> *scale -> *router_root_size).
+    n_r_q = n_res2.to(out_dtype).to(tl.float32)
+    ns_q = (n_r_q * w_r).to(out_dtype).to(tl.float32)
+    h_r_q = (ns_q * router_root_size).to(out_dtype)
+    tl.store(h_router_ptr + row_off + offs, h_r_q, mask=valid)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_programs"])
@@ -309,30 +313,32 @@ def _post_ffn_sandwich_fwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     valid = offs < HIDDEN
-    inv_h = 1.0 / HIDDEN
+    out_dtype = out_ptr.dtype.element_ty
 
     mlp = tl.load(mlp_ptr + row * stride_mlp + offs, mask=valid, other=0.0).to(tl.float32)
     w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    r1 = tl.rsqrt(tl.sum(mlp * mlp, axis=0) * inv_h + eps)
+    r1 = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(mlp * mlp, axis=0) / HIDDEN + eps))
     tl.store(rstd1_ptr + row, r1)
-    h1 = (mlp * r1) * w_ff1
+    h1 = ((mlp * r1) * w_ff1).to(out_dtype).to(tl.float32)
 
     moe = tl.load(moe_ptr + row * stride_moe + offs, mask=valid, other=0.0).to(tl.float32)
     w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    r2 = tl.rsqrt(tl.sum(moe * moe, axis=0) * inv_h + eps)
+    r2 = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(moe * moe, axis=0) / HIDDEN + eps))
     tl.store(rstd2_ptr + row, r2)
-    h2 = (moe * r2) * w_ff2
+    h2 = ((moe * r2) * w_ff2).to(out_dtype).to(tl.float32)
 
-    comb = h1 + h2
-    rc = tl.rsqrt(tl.sum(comb * comb, axis=0) * inv_h + eps)
+    comb = (h1 + h2).to(out_dtype).to(tl.float32)
+    rc = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(comb * comb, axis=0) / HIDDEN + eps))
     tl.store(rstdc_ptr + row, rc)
 
     w_ff = tl.load(w_ff_ptr + offs, mask=valid, other=0.0).to(tl.float32)
     res2 = tl.load(res2_ptr + row * stride_res2 + offs, mask=valid, other=0.0).to(tl.float32)
     lscale = tl.load(layer_scalar_ptr).to(tl.float32)
 
-    out = (res2 + (comb * rc) * w_ff) * lscale
-    tl.store(out_ptr + row * stride_out + offs, out.to(out_ptr.dtype.element_ty), mask=valid)
+    hp = ((comb * rc) * w_ff).to(out_dtype).to(tl.float32)
+    hs = (res2 + hp).to(out_dtype).to(tl.float32)
+    out = (hs * lscale).to(out_dtype)
+    tl.store(out_ptr + row * stride_out + offs, out, mask=valid)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_programs"])
@@ -394,7 +400,11 @@ def _post_ffn_sandwich_bwd_kernel(
         w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
         rc = tl.load(rstdc_ptr + row)
-        nc = (n1 * w_ff1 + n2 * w_ff2) * rc
+        out_dtype = d_res2_out_ptr.dtype.element_ty
+        h1_q = (n1 * w_ff1).to(out_dtype).to(tl.float32)
+        h2_q = (n2 * w_ff2).to(out_dtype).to(tl.float32)
+        comb_q = (h1_q + h2_q).to(out_dtype).to(tl.float32)
+        nc = comb_q * rc
         if COMPUTE_DW_FF:
             dw_ff_acc += d_unscaled * nc
 

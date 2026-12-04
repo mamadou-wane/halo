@@ -83,21 +83,17 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     monkeypatch.setenv("HALO_GEMMA4_FUSED_ROPE", "0")
     monkeypatch.setenv("HALO_GEMMA4_FUSED_ROUTER", "0")
     monkeypatch.setenv("HALO_GEMMA4_FUSED_NORMS", "0")
-    monkeypatch.setenv("HALO_GEMMA4_MLP_EP_OVERLAP", "0")
     assert gemma4_family.uses_gemma4_fused_rope() is False
     assert gemma4_family.uses_gemma4_fused_router() is False
     assert gemma4_family.uses_gemma4_fused_norms() is False
-    assert gemma4_family.uses_gemma4_mlp_ep_overlap() is False
 
-    # Defaults: rope/router/norms default on, side-stream overlap defaults off.
+    # Defaults: rope/router/norms default on and respond immediately to env toggles through the cache.
     monkeypatch.delenv("HALO_GEMMA4_FUSED_ROPE")
     monkeypatch.delenv("HALO_GEMMA4_FUSED_ROUTER")
     monkeypatch.delenv("HALO_GEMMA4_FUSED_NORMS")
-    monkeypatch.delenv("HALO_GEMMA4_MLP_EP_OVERLAP")
     assert gemma4_family.uses_gemma4_fused_rope() is True
     assert gemma4_family.uses_gemma4_fused_router() is True
     assert gemma4_family.uses_gemma4_fused_norms() is True
-    assert gemma4_family.uses_gemma4_mlp_ep_overlap() is False
 
     rotary = mg.Gemma4TextRotaryEmbedding(cfg)
     hs = torch.randn(1, 4, 64)
@@ -106,19 +102,6 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     assert gemma4_family._attention_unfusable_reason(attn, hs, pe) == gemma4_family._EXPECTED_FALLBACK
     assert gemma4_family._router_unfusable_reason(router, hs.reshape(-1, 64)) == gemma4_family._EXPECTED_FALLBACK
     assert gemma4_family._decoder_norms_unfusable_reason(layer, hs) == gemma4_family._EXPECTED_FALLBACK
-    assert gemma4_family._can_overlap_mlp_ep(layer, hs) is False
-
-    # Overlap gate requires opt-in flag, active EP (ep_size > 1), training mode, and grad enabled.
-    monkeypatch.setenv("HALO_GEMMA4_MLP_EP_OVERLAP", "1")
-    assert gemma4_family._can_overlap_mlp_ep(layer, hs) is False
-    layer.experts.ep_size = 2
-    layer.eval()
-    assert gemma4_family._can_overlap_mlp_ep(layer, hs) is False
-    layer.train()
-    with torch.no_grad():
-        assert gemma4_family._can_overlap_mlp_ep(layer, hs) is False
-    monkeypatch.delenv("HALO_GEMMA4_MLP_EP_OVERLAP")
-    delattr(layer.experts, "ep_size")
 
     # Fused wrappers produce exact upstream outputs on CPU via fallback.
     out_a, _ = gemma4_family._gemma4_attention_forward(attn, hs, pe, None, {})
@@ -137,15 +120,20 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     )
     assert torch.equal(out_l, ref_l)
 
-    # _SideStreamBackwardSync is an exact identity on CPU tensors and propagates gradients unchanged.
-    x_sync = torch.randn(2, 4, requires_grad=True)
-    y_sync = gemma4_family._SideStreamBackwardSync.apply(x_sync, None)
-    assert torch.equal(y_sync, x_sync)
-    g_sync = torch.randn_like(y_sync)
-    (dx_sync,) = torch.autograd.grad(y_sync, (x_sync,), g_sync)
-    assert torch.equal(dx_sync, g_sync)
+    # Per-module structural eligibility plans cache once per module instance and reject mismatched config.
+    attn_plan = gemma4_family._attention_static_plan(attn)
+    assert attn_plan[0] is None and gemma4_family._attention_static_plan(attn) is attn_plan
+    router_plan = gemma4_family._router_static_plan(router)
+    assert router_plan[0] is None and gemma4_family._router_static_plan(router) is router_plan
+    norms_plan = gemma4_family._decoder_norms_static_plan(layer)
+    assert norms_plan[0] is None and gemma4_family._decoder_norms_static_plan(layer) is norms_plan
 
-    # Hook guard rejects modules with registered hooks or PEFT ModulesToSave wrappers.
+    bad_layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1)
+    bad_layer.post_feedforward_layernorm_1.eps = 1e-4
+    bad_plan = gemma4_family._decoder_norms_static_plan(bad_layer)
+    assert bad_plan[0] is not None and "epsilons" in bad_plan[0]
+
+    # Hook guard rejects modules with registered hooks or PEFT ModulesToSave wrappers even after caching.
     handle = router.norm.register_forward_hook(lambda m, inp, out: out)
     try:
         assert gemma4_family._has_hooks(router.norm) is True
@@ -156,6 +144,7 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
         assert gemma4_family._has_hooks(router.norm) is True
     finally:
         delattr(router.norm, "modules_to_save")
+    assert gemma4_family._has_hooks(router.norm) is False
 
     # Warmup is a clean no-op on CPU / non-Gemma models.
     gemma4_family.warm_gemma4_kernels(torch.nn.Linear(4, 4))
@@ -174,7 +163,6 @@ def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
     monkeypatch.setattr(mg.Gemma4TextRouter, "forward", gemma4_family._gemma4_router_forward)
     monkeypatch.setattr(gemma4_family, "_decoder_norms_unfusable_reason", lambda *_a, **_k: None)
     monkeypatch.setattr(gemma4_family, "_router_unfusable_reason", lambda *_a, **_k: None)
-    monkeypatch.setattr(gemma4_family, "_can_overlap_mlp_ep", lambda *_a, **_k: False)
 
     counts = {"fused_norms": 0, "fused_topk": 0, "fused_router_body": 0, "upstream_router": 0}
 
@@ -247,6 +235,8 @@ def test_gemma4_kernels_reject_grad_on_cos_sin_and_layer_scalar():
     sin = torch.zeros(1, 2, 16)
     with pytest.raises(ValueError, match="cos and sin"):
         gemma4_qk_norm_rope(x, w, cos, sin, 1e-6, 4)
+    with pytest.raises(ValueError, match="cos dtype"):
+        gemma4_qk_norm_rope(x, w, torch.ones(1, 2, 16, dtype=torch.bfloat16), sin, 1e-6, 4)
 
     h = torch.randn(1, 2, 16)
     nw = torch.ones(16)

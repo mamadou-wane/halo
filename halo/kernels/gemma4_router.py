@@ -60,11 +60,16 @@ def _router_norm_scale_fwd_kernel(
     x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
     scale = tl.load(scale_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
+    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / HIDDEN + eps))
     tl.store(rstd_ptr + row, rstd)
 
-    y = (x * rstd) * scale * scalar_root_size
-    tl.store(out_ptr + row * stride_or + offs, y.to(out_ptr.dtype.element_ty), mask=valid)
+    # Match stock Gemma4TextRouter's three output-dtype roundings (norm -> *scale -> *scalar_root_size)
+    # so bf16 router logits do not flip near-tied top-k expert selections.
+    out_dtype = out_ptr.dtype.element_ty
+    n_q = (x * rstd).to(out_dtype).to(tl.float32)
+    ns_q = (n_q * scale).to(out_dtype).to(tl.float32)
+    y = (ns_q * scalar_root_size).to(out_dtype)
+    tl.store(out_ptr + row * stride_or + offs, y, mask=valid)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_programs"])
@@ -146,9 +151,10 @@ def _router_renorm_scale_fwd_kernel(
     ).to(tl.int64)
     pes = tl.load(pes_ptr + idx, mask=mask, other=0.0).to(tl.float32)
 
-    denom = tl.sum(vals, axis=1)
-    inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
-    out = (vals * inv_denom[:, None]) * pes
+    denom = tl.sum(vals, axis=1)[:, None]
+    safe_denom = tl.where(denom > 0.0, denom, 1.0)
+    norm_vals = tl.where(denom > 0.0, tl.div_rn(vals, safe_denom), 0.0)
+    out = norm_vals * pes
     tl.store(
         weights_out_ptr + r_offs[:, None] * stride_wr + k_offs[None, :],
         out.to(weights_out_ptr.dtype.element_ty),

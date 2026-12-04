@@ -144,6 +144,7 @@ if y_empty.shape != (1, 2, 0, 64) or dx_e.shape != x_empty.shape or not torch.eq
     findings.append("empty-token qk_norm_rope shape/grad mismatch")
 
 # 3. End-to-end parity of _fused_attention_body vs UPSTREAM_ATTENTION_FORWARD on real Gemma4TextAttention
+# Use distinct per-row position_ids (B=2) to exercise batch-indexed cos/sin strides.
 cfg = Gemma4TextConfig(
     hidden_size=128,
     intermediate_size=256,
@@ -163,7 +164,7 @@ cfg = Gemma4TextConfig(
 )
 cfg._attn_implementation = "eager"
 rotary = mg.Gemma4TextRotaryEmbedding(cfg)
-pos_ids = torch.arange(6).unsqueeze(0).expand(2, 6)
+pos_ids = torch.stack([torch.arange(6), torch.tensor([0, 1, 2, 0, 1, 2])])
 for layer_idx, ltype in enumerate(cfg.layer_types):
     attn = mg.Gemma4TextAttention(cfg, layer_idx=layer_idx)
     hs = torch.randn(2, 6, 128, dtype=torch.float32, requires_grad=True)
@@ -510,10 +511,12 @@ cfg = Gemma4TextConfig(
 )
 cfg._attn_implementation = "eager"
 rotary = mg.Gemma4TextRotaryEmbedding(cfg)
-pos_ids = torch.arange(5).unsqueeze(0).expand(2, 5)
+pos_ids = torch.stack([torch.arange(5), torch.tensor([0, 1, 0, 1, 2])])
 for layer_idx, ltype in enumerate(cfg.layer_types):
     layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=layer_idx)
     with torch.no_grad():
+        layer.experts.gate_up_proj.normal_(0.0, 0.05)
+        layer.experts.down_proj.normal_(0.0, 0.05)
         layer.layer_scalar.fill_(0.9)
         layer.router.scale.add_(0.1 * torch.randn_like(layer.router.scale))
         layer.router.per_expert_scale.add_(0.15 * torch.randn_like(layer.router.per_expert_scale))
@@ -537,7 +540,6 @@ for layer_idx, ltype in enumerate(cfg.layer_types):
             shared_kv_states={{}},
             position_ids=pos_ids,
             cache=None,
-            overlap_mlp_ep=False,
         )
         grads_fused = torch.autograd.grad(out_fused, (hs_run, *params), g, allow_unused=True)
         check_rel(f"e2e_layer_{{ltype}}[router={{router_flag}}].out", out_fused, out_ref, 1e-4)

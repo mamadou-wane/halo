@@ -52,6 +52,8 @@ def _validate_head_inputs(
         raise ValueError(f"rot_half must satisfy 0 < rot_half <= {half}, got {rot_half}")
     if cos.requires_grad or sin.requires_grad:
         raise ValueError("cos and sin must not require gradients")
+    if cos.dtype != sin.dtype:
+        raise ValueError(f"cos dtype {cos.dtype} and sin dtype {sin.dtype} must match")
     if cos.ndim != 3 or cos.shape[0] not in (1, batch) or cos.shape[1:] != (seq_len, head_dim):
         raise ValueError(f"cos must have shape {(batch, seq_len, head_dim)} (or batch 1), got {tuple(cos.shape)}")
     if sin.ndim != 3 or sin.shape[0] not in (1, batch) or sin.shape[1:] != (seq_len, head_dim):
@@ -106,7 +108,7 @@ def _qk_norm_rope_fwd_kernel(
     c = tl.load(cos_ptr + c_base + offs, mask=rot_mask, other=1.0).to(tl.float32)
     sn = tl.load(sin_ptr + s_base + offs, mask=rot_mask, other=0.0).to(tl.float32)
 
-    inv_dim = 1.0 / (2.0 * HALF)
+    dim_f = 2.0 * HALF
     out_dtype = out_ptr.dtype.element_ty
 
     x_tok_base = b * stride_xb + s * stride_xs
@@ -121,17 +123,22 @@ def _qk_norm_rope_fwd_kernel(
         x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
 
         sq = tl.sum(x1 * x1 + x2 * x2, axis=0)
-        rstd = tl.rsqrt(sq * inv_dim + eps)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(sq / dim_f + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
 
-        u1 = x1 * rstd * w1
-        u2 = x2 * rstd * w2
-        y1 = tl.where(rot_mask, u1 * c - u2 * sn, u1)
-        y2 = tl.where(rot_mask, u2 * c + u1 * sn, u2)
+        # Match stock q/k_norm -> out_dtype and apply_rotary_pos_emb bf16 mul/add roundings.
+        u1_q = ((x1 * rstd) * w1).to(out_dtype)
+        u2_q = ((x2 * rstd) * w2).to(out_dtype)
+        u1_f = u1_q.to(tl.float32)
+        u2_f = u2_q.to(tl.float32)
+        y1_rot = ((u1_f * c).to(out_dtype).to(tl.float32) + ((-u2_f) * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        y2_rot = ((u2_f * c).to(out_dtype).to(tl.float32) + (u1_f * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        y1 = tl.where(rot_mask, y1_rot, u1_q)
+        y2 = tl.where(rot_mask, y2_rot, u2_q)
 
         o_base = o_tok_base + h64 * stride_oh
-        tl.store(out_ptr + o_base + offs, y1.to(out_dtype), mask=valid)
-        tl.store(out_ptr + o_base + HALF + offs, y2.to(out_dtype), mask=valid)
+        tl.store(out_ptr + o_base + offs, y1, mask=valid)
+        tl.store(out_ptr + o_base + HALF + offs, y2, mask=valid)
         h += 1
 
 
@@ -275,7 +282,7 @@ def _keqv_norm_rope_fwd_kernel(
     c = tl.load(cos_ptr + c_base + offs, mask=rot_mask, other=1.0).to(tl.float32)
     sn = tl.load(sin_ptr + s_base + offs, mask=rot_mask, other=0.0).to(tl.float32)
 
-    inv_dim = 1.0 / (2.0 * HALF)
+    dim_f = 2.0 * HALF
     out_dtype = k_out_ptr.dtype.element_ty
 
     x_tok_base = b * stride_xb + s * stride_xs
@@ -290,7 +297,7 @@ def _keqv_norm_rope_fwd_kernel(
         x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
 
         sq = tl.sum(x1 * x1 + x2 * x2, axis=0)
-        rstd = tl.rsqrt(sq * inv_dim + eps)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(sq / dim_f + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
 
         n1 = x1 * rstd
@@ -300,12 +307,16 @@ def _keqv_norm_rope_fwd_kernel(
         tl.store(v_out_ptr + o_base + offs, n1.to(out_dtype), mask=valid)
         tl.store(v_out_ptr + o_base + HALF + offs, n2.to(out_dtype), mask=valid)
 
-        u1 = n1 * w1
-        u2 = n2 * w2
-        k1 = tl.where(rot_mask, u1 * c - u2 * sn, u1)
-        k2 = tl.where(rot_mask, u2 * c + u1 * sn, u2)
-        tl.store(k_out_ptr + o_base + offs, k1.to(out_dtype), mask=valid)
-        tl.store(k_out_ptr + o_base + HALF + offs, k2.to(out_dtype), mask=valid)
+        u1_q = (n1 * w1).to(out_dtype)
+        u2_q = (n2 * w2).to(out_dtype)
+        u1_f = u1_q.to(tl.float32)
+        u2_f = u2_q.to(tl.float32)
+        k1_rot = ((u1_f * c).to(out_dtype).to(tl.float32) + ((-u2_f) * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        k2_rot = ((u2_f * c).to(out_dtype).to(tl.float32) + (u1_f * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        k1 = tl.where(rot_mask, k1_rot, u1_q)
+        k2 = tl.where(rot_mask, k2_rot, u2_q)
+        tl.store(k_out_ptr + o_base + offs, k1, mask=valid)
+        tl.store(k_out_ptr + o_base + HALF + offs, k2, mask=valid)
         h += 1
 
 
@@ -447,7 +458,6 @@ def _v_norm_transpose_fwd_kernel(
 
     offs = tl.arange(0, BLOCK_DIM)
     valid = offs < DIM
-    inv_dim = 1.0 / DIM
     out_dtype = out_ptr.dtype.element_ty
 
     x_tok_base = b * stride_xb + s * stride_xs
@@ -459,7 +469,7 @@ def _v_norm_transpose_fwd_kernel(
         h64 = tl.full((), 0, dtype=tl.int64) + h
         x_base = x_tok_base + h64 * stride_xh
         x = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_dim + eps)
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / DIM + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
         o_base = o_tok_base + h64 * stride_oh
         tl.store(out_ptr + o_base + offs, (x * rstd).to(out_dtype), mask=valid)
