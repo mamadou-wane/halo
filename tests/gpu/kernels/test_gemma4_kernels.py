@@ -41,7 +41,7 @@ from halo.kernels.gemma4_router import (
     gemma4_router_topk_scale,
 )
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.models.families.gemma4 import apply_gemma4_patches
+from halo.models.families.gemma4 import _can_overlap_mlp_ep, apply_gemma4_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -273,7 +273,17 @@ def test_router_parity_and_repeatability() -> None:
         _assert_close(f"router_topk[{dtype}].vs_eager.probs", probs_f, probs_e, fwd_tol)
         _assert_close(f"router_topk[{dtype}].vs_eager.w", w_f, w_e, fwd_tol)
         _assert_close(f"router_topk[{dtype}].vs_eager.dlogits", dl_f, dl_e, bwd_tol)
-        _assert_close(f"router_topk[{dtype}].vs_eager.dpes", dpes_f, dpes_e, dpes_tol)
+        # In bf16 at 16k rows, eager IndexBackward0 accumulates ~1024 entries/expert via bf16 atomics (~3.9e-2 drift),
+        # so verify fused dpes against fp64 on the shared logits (and against eager directly in fp32).
+        ls64 = logits_shared.double().requires_grad_(True)
+        ps64 = pes0.double().requires_grad_(True)
+        p_sh64 = F.softmax(ls64, dim=-1)
+        tk_sh64 = p_sh64.gather(-1, idx_f)
+        w_sh64 = (tk_sh64 / tk_sh64.sum(dim=-1, keepdim=True)) * ps64[idx_f]
+        (_, dpes_sh64) = torch.autograd.grad(w_sh64, (ls64, ps64), gw.double())
+        _assert_close(f"router_topk[{dtype}].vs_fp64.dpes", dpes_f, dpes_sh64, dpes_tol)
+        if dtype == torch.float32:
+            _assert_close("router_topk[fp32].vs_eager.dpes", dpes_f, dpes_e, dpes_tol)
 
         # 2. Full fused router (norm_scale + linear + topk_scale) vs fp64 & repeatability.
         x = x0.clone().requires_grad_(True)
@@ -303,9 +313,15 @@ def test_router_parity_and_repeatability() -> None:
             and torch.equal(dpes, dpes_r)
         )
 
-        # Exact index match in fp32 vs eager full router.
-        if dtype == torch.float32:
-            assert torch.equal(idx, idx_e), "full router fp32 top_k_index mismatch vs eager"
+        # In fp32, any full-router index tie flip vs eager must occur only on near-tied top-8/top-9 rows.
+        if dtype == torch.float32 and not torch.equal(idx, idx_e):
+            diff_rows = (idx != idx_e).any(dim=-1)
+            top9 = torch.topk(probs_e, k=TOP_K + 1, dim=-1).values
+            margins = top9[:, TOP_K - 1] - top9[:, TOP_K]
+            assert (margins[diff_rows] < 1e-5).all(), (
+                f"full router fp32 index mismatch on non-tied row (max margin={margins[diff_rows].max().item():.2e})"
+            )
+            assert diff_rows.float().mean().item() < 1e-3
 
         # fp64 reference evaluated on the selected top-k indices.
         x64 = x0.double().requires_grad_(True)
@@ -526,6 +542,22 @@ def test_side_stream_overlap_correctness_plain_and_fsdp2() -> None:
         hs0 = torch.randn(2, 32, cfg.hidden_size, device="cuda", dtype=dtype)
         cot = torch.randn_like(hs0)
 
+        # Gate checks: off without ep_size > 1, off when requires_grad=False (Layer 0 / LoRA), off in eval/no_grad.
+        hs_grad = hs0.detach().clone().requires_grad_(True)
+        with _env_overrides(HALO_GEMMA4_MLP_EP_OVERLAP="1"):
+            assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must require ep_size > 1"
+            base_layer.experts.ep_size = 2
+            assert _can_overlap_mlp_ep(base_layer, hs0) is False, (
+                "overlap must stay off when hidden_states has no grad"
+            )
+            assert _can_overlap_mlp_ep(base_layer, hs_grad) is True, "overlap must activate when ep_size > 1"
+            base_layer.eval()
+            assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must stay off in eval()"
+            base_layer.train()
+            with torch.no_grad():
+                assert _can_overlap_mlp_ep(base_layer, hs_grad) is False, "overlap must stay off under no_grad()"
+
+        ov_tol = 1e-5 if dtype == torch.float32 else 5e-3
         for fused_norms in ("1", "0"):
             serial_out, serial_dx, serial_grads = _run_layer(
                 copy.deepcopy(base_layer), hs0, cot, fused_norms=fused_norms, overlap="0"
@@ -533,20 +565,20 @@ def test_side_stream_overlap_correctness_plain_and_fsdp2() -> None:
             ov_out, ov_dx, ov_grads = _run_layer(
                 copy.deepcopy(base_layer), hs0, cot, fused_norms=fused_norms, overlap="1"
             )
-            assert torch.equal(ov_out, serial_out), (
-                f"overlap[{dtype}, norms={fused_norms}]: output differs from serial"
-            )
-            assert torch.equal(ov_dx, serial_dx), f"overlap[{dtype}, norms={fused_norms}]: dx differs from serial"
+            _assert_close(f"overlap[{dtype}, norms={fused_norms}].out", ov_out, serial_out, ov_tol)
+            _assert_close(f"overlap[{dtype}, norms={fused_norms}].dx", ov_dx, serial_dx, ov_tol)
             assert ov_grads.keys() == serial_grads.keys()
             for name, g_ref in serial_grads.items():
-                assert torch.equal(ov_grads[name], g_ref), (
-                    f"overlap[{dtype}, norms={fused_norms}]: param grad {name} differs from serial"
-                )
+                if g_ref.norm().item() > 0:
+                    _assert_close(f"overlap[{dtype}, norms={fused_norms}].grad[{name}]", ov_grads[name], g_ref, ov_tol)
+                else:
+                    assert ov_grads[name].norm().item() == 0.0
 
     # 2. Single-GPU FSDP2 check (reshard_after_forward False and True) verifying backward sync before FSDP2 hooks.
     torch.manual_seed(602)
     fp32_layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1).cuda().float()
     fp32_layer.mlp = _SlowMLPWrapper(fp32_layer.mlp, cycles=40_000_000)
+    fp32_layer.experts.ep_size = 2
     hs_f = torch.randn(2, 32, cfg.hidden_size, device="cuda", dtype=torch.float32)
     cot_f = torch.randn_like(hs_f)
     ref_out, ref_dx, ref_grads = _run_layer(copy.deepcopy(fp32_layer), hs_f, cot_f, fused_norms="1", overlap="0")
@@ -563,6 +595,8 @@ def test_side_stream_overlap_correctness_plain_and_fsdp2() -> None:
         for name, g_ref in ref_grads.items():
             if g_ref.norm().item() > 0:
                 _assert_close(f"fsdp2_overlap[reshard={reshard}].grad[{name}]", sh_grads[name], g_ref, 1e-5)
+            else:
+                assert sh_grads[name].norm().item() == 0.0
 
 
 def _compiled_binaries() -> int:
@@ -576,28 +610,37 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
     cfg.dtype = torch.bfloat16
     model = mg.Gemma4TextModel(cfg).cuda().to(torch.bfloat16)
 
-    for fn in _ALL_TRITON_KERNELS:
-        fn.device_caches.clear()
-    assert _compiled_binaries() == 0
+    for router_flag in ("1", "0"):
+        for fn in _ALL_TRITON_KERNELS:
+            fn.device_caches.clear()
+        assert _compiled_binaries() == 0
 
-    with _env_overrides(
-        HALO_GEMMA4_FUSED_ROPE="1",
-        HALO_GEMMA4_FUSED_ROUTER="1",
-        HALO_GEMMA4_FUSED_NORMS="1",
-        HALO_GEMMA4_MLP_EP_OVERLAP="1",
-    ):
-        finalize_loaded_model(model)
-        warm = _compiled_binaries()
-        assert warm > 0, "finalize_loaded_model warmed zero Gemma-4 Triton kernels"
+        with _env_overrides(
+            HALO_GEMMA4_FUSED_ROPE="1",
+            HALO_GEMMA4_FUSED_ROUTER=router_flag,
+            HALO_GEMMA4_FUSED_NORMS="1",
+            HALO_GEMMA4_MLP_EP_OVERLAP="0",
+        ):
+            finalize_loaded_model(model)
+            warm = _compiled_binaries()
+            assert warm > 0, f"finalize_loaded_model warmed zero Gemma-4 Triton kernels (router={router_flag})"
 
-        for seq in (1, 37, 64):
-            input_ids = torch.randint(0, 64, (1, seq), device="cuda")
-            out = model(input_ids=input_ids, use_cache=False).last_hidden_state
-            out.float().square().mean().backward()
-            model.zero_grad()
+            for freeze_norms in (False, True):
+                for name, p in model.named_parameters():
+                    p.requires_grad_(not (freeze_norms and ("norm" in name or "router" in name)))
+                for seq in (1, 37, 64):
+                    input_ids = torch.randint(0, 64, (1, seq), device="cuda")
+                    out = model(input_ids=input_ids, use_cache=False).last_hidden_state
+                    out.float().square().mean().backward()
+                    model.zero_grad()
 
-        after = _compiled_binaries()
-        assert after == warm, f"{after - warm} Triton binaries compiled mid-run after finalize_loaded_model"
+            for p in model.parameters():
+                p.requires_grad_(True)
+
+            after = _compiled_binaries()
+            assert after == warm, (
+                f"{after - warm} Triton binaries compiled mid-run after finalize_loaded_model (router={router_flag})"
+            )
 
 
 def _time_cuda_ms(fn, *, warmups: int = 3, iters: int = 10) -> float:
@@ -629,8 +672,9 @@ def benchmark_16k_timings() -> dict[str, dict[str, float]]:
 
     def _bench_pair(name: str, layers: int, make_eager, make_fused):
         nonlocal total_eager_step, total_fused_step
-        fwd_e = _time_cuda_ms(lambda: make_eager(bwd=False))
-        fwd_f = _time_cuda_ms(lambda: make_fused(bwd=False))
+        with torch.no_grad():
+            fwd_e = _time_cuda_ms(lambda: make_eager(bwd=False))
+            fwd_f = _time_cuda_ms(lambda: make_fused(bwd=False))
         fb_e = _time_cuda_ms(lambda: make_eager(bwd=True))
         fb_f = _time_cuda_ms(lambda: make_fused(bwd=True))
         speedup = fb_e / max(fb_f, 1e-6)

@@ -5,12 +5,34 @@ with persistent atomic-free ``d_weight`` backward kernels."""
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_MAX_PERSISTENT_CTAS = 256
+_sm_counts: dict[int, int] = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 8
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _sm_counts.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_counts[idx] = count
+    return count
+
+
+def _device_ctx(device: torch.device):
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
+def _rope_num_warps(block_width: int) -> int:
+    # A single warp covers HALF<=256 with 64/128-bit vector loads and warp-shuffle reductions (zero bar.sync).
+    return 1 if block_width <= 256 else 4
 
 
 def _validate_head_inputs(
@@ -28,9 +50,11 @@ def _validate_head_inputs(
     half = head_dim // 2
     if not (0 < rot_half <= half):
         raise ValueError(f"rot_half must satisfy 0 < rot_half <= {half}, got {rot_half}")
-    if cos.shape[0] not in (1, batch) or cos.shape[1:] != (seq_len, head_dim):
+    if cos.requires_grad or sin.requires_grad:
+        raise ValueError("cos and sin must not require gradients")
+    if cos.ndim != 3 or cos.shape[0] not in (1, batch) or cos.shape[1:] != (seq_len, head_dim):
         raise ValueError(f"cos must have shape {(batch, seq_len, head_dim)} (or batch 1), got {tuple(cos.shape)}")
-    if sin.shape[0] not in (1, batch) or sin.shape[1:] != (seq_len, head_dim):
+    if sin.ndim != 3 or sin.shape[0] not in (1, batch) or sin.shape[1:] != (seq_len, head_dim):
         raise ValueError(f"sin must have shape {(batch, seq_len, head_dim)} (or batch 1), got {tuple(sin.shape)}")
     if weight is not None and weight.shape != (head_dim,):
         raise ValueError(f"weight must have shape ({head_dim},), got {tuple(weight.shape)}")
@@ -182,20 +206,19 @@ def _qk_norm_rope_bwd_kernel(
             du2 = tl.where(rot_mask, dy2 * c - dy1 * sn, dy2)
 
             x_base = x_tok_base + h64 * stride_xh
-            x1 = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32)
-            x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
             rstd = tl.load(rstd_ptr + rstd_tok_base + h64)
+            n1 = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32) * rstd
+            n2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32) * rstd
 
             if COMPUTE_DW:
-                dw1_acc += du1 * (x1 * rstd)
-                dw2_acc += du2 * (x2 * rstd)
+                dw1_acc += du1 * n1
+                dw2_acc += du2 * n2
 
             g1 = du1 * w1
             g2 = du2 * w2
-            dot = tl.sum(g1 * x1 + g2 * x2, axis=0) * inv_dim
-            coeff = rstd * rstd * dot
-            dx1 = (g1 - x1 * coeff) * rstd
-            dx2 = (g2 - x2 * coeff) * rstd
+            dot = tl.sum(g1 * n1 + g2 * n2, axis=0) * inv_dim
+            dx1 = (g1 - n1 * dot) * rstd
+            dx2 = (g2 - n2 * dot) * rstd
 
             dx_base = dx_tok_base + h64 * stride_dxh
             tl.store(dx_ptr + dx_base + offs, dx1.to(dx_dtype), mask=valid)
@@ -320,6 +343,8 @@ def _keqv_norm_rope_bwd_kernel(
     HALF: tl.constexpr,
     ROT_HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    HAS_DK: tl.constexpr,
+    HAS_DV: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -340,10 +365,11 @@ def _keqv_norm_rope_bwd_kernel(
         b = token // seq_len
         s = token % seq_len
 
-        c_base = b * stride_cb + s * stride_cs
-        s_base = b * stride_sb + s * stride_ss
-        c = tl.load(cos_ptr + c_base + offs, mask=rot_mask, other=1.0).to(tl.float32)
-        sn = tl.load(sin_ptr + s_base + offs, mask=rot_mask, other=0.0).to(tl.float32)
+        if HAS_DK:
+            c_base = b * stride_cb + s * stride_cs
+            s_base = b * stride_sb + s * stride_ss
+            c = tl.load(cos_ptr + c_base + offs, mask=rot_mask, other=1.0).to(tl.float32)
+            sn = tl.load(sin_ptr + s_base + offs, mask=rot_mask, other=0.0).to(tl.float32)
 
         k_tok_base = b * stride_kb + s * stride_ks
         v_tok_base = b * stride_vb + s * stride_vs
@@ -354,32 +380,36 @@ def _keqv_norm_rope_bwd_kernel(
         h = 0
         while h < num_heads:
             h64 = tl.full((), 0, dtype=tl.int64) + h
-            k_base = k_tok_base + h64 * stride_kh
-            dk1 = tl.load(dk_ptr + k_base + offs, mask=valid, other=0.0).to(tl.float32)
-            dk2 = tl.load(dk_ptr + k_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
-
-            du1 = tl.where(rot_mask, dk1 * c + dk2 * sn, dk1)
-            du2 = tl.where(rot_mask, dk2 * c - dk1 * sn, dk2)
-
-            v_base = v_tok_base + h64 * stride_vh
-            dv1 = tl.load(dv_ptr + v_base + offs, mask=valid, other=0.0).to(tl.float32)
-            dv2 = tl.load(dv_ptr + v_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
-
             x_base = x_tok_base + h64 * stride_xh
-            x1 = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32)
-            x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
             rstd = tl.load(rstd_ptr + rstd_tok_base + h64)
+            n1 = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32) * rstd
+            n2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32) * rstd
 
-            if COMPUTE_DW:
-                dw1_acc += du1 * (x1 * rstd)
-                dw2_acc += du2 * (x2 * rstd)
+            if HAS_DK:
+                k_base = k_tok_base + h64 * stride_kh
+                dk1 = tl.load(dk_ptr + k_base + offs, mask=valid, other=0.0).to(tl.float32)
+                dk2 = tl.load(dk_ptr + k_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
+                du1 = tl.where(rot_mask, dk1 * c + dk2 * sn, dk1)
+                du2 = tl.where(rot_mask, dk2 * c - dk1 * sn, dk2)
+                if COMPUTE_DW:
+                    dw1_acc += du1 * n1
+                    dw2_acc += du2 * n2
+                g1 = du1 * w1
+                g2 = du2 * w2
+            else:
+                g1 = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+                g2 = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
 
-            g1 = du1 * w1 + dv1
-            g2 = du2 * w2 + dv2
-            dot = tl.sum(g1 * x1 + g2 * x2, axis=0) * inv_dim
-            coeff = rstd * rstd * dot
-            dx1 = (g1 - x1 * coeff) * rstd
-            dx2 = (g2 - x2 * coeff) * rstd
+            if HAS_DV:
+                v_base = v_tok_base + h64 * stride_vh
+                dv1 = tl.load(dv_ptr + v_base + offs, mask=valid, other=0.0).to(tl.float32)
+                dv2 = tl.load(dv_ptr + v_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
+                g1 += dv1
+                g2 += dv2
+
+            dot = tl.sum(g1 * n1 + g2 * n2, axis=0) * inv_dim
+            dx1 = (g1 - n1 * dot) * rstd
+            dx2 = (g2 - n2 * dot) * rstd
 
             dx_base = dx_tok_base + h64 * stride_dxh
             tl.store(dx_ptr + dx_base + offs, dx1.to(dx_dtype), mask=valid)
@@ -476,10 +506,10 @@ def _v_norm_transpose_bwd_kernel(
         g_base = g_tok_base + h64 * stride_gh
         x_base = x_tok_base + h64 * stride_xh
         dy = tl.load(dy_ptr + g_base + offs, mask=valid, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + rstd_tok_base + h64)
-        dot = tl.sum(dy * x, axis=0) * inv_dim
-        dx = (dy - x * (rstd * rstd * dot)) * rstd
+        n = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32) * rstd
+        dot = tl.sum(dy * n, axis=0) * inv_dim
+        dx = (dy - n * dot) * rstd
         dx_base = dx_tok_base + h64 * stride_dxh
         tl.store(dx_ptr + dx_base + offs, dx.to(dx_dtype), mask=valid)
         h += 1
@@ -509,32 +539,33 @@ class _Gemma4QKNormRope(torch.autograd.Function):
         out = torch.empty((batch, num_heads, seq_len, head_dim), device=x.device, dtype=x.dtype)
         rstd = torch.empty((total_tokens, num_heads), device=x.device, dtype=torch.float32)
 
-        if total_tokens > 0:
-            _qk_norm_rope_fwd_kernel[(total_tokens,)](
-                x,
-                weight,
-                cos,
-                sin,
-                out,
-                rstd,
-                x.stride(0),
-                x.stride(1),
-                x.stride(2),
-                cos.stride(0),
-                cos.stride(1),
-                sin.stride(0),
-                sin.stride(1),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                seq_len,
-                num_heads,
-                eps,
-                HALF=half,
-                ROT_HALF=rot_half,
-                BLOCK_HALF=block_half,
-                num_warps=4 if block_half <= 128 else 8,
-            )
+        if total_tokens > 0 and num_heads > 0:
+            with _device_ctx(x.device):
+                _qk_norm_rope_fwd_kernel[(total_tokens,)](
+                    x,
+                    weight,
+                    cos,
+                    sin,
+                    out,
+                    rstd,
+                    x.stride(0),
+                    x.stride(1),
+                    x.stride(2),
+                    cos.stride(0),
+                    cos.stride(1),
+                    sin.stride(0),
+                    sin.stride(1),
+                    out.stride(0),
+                    out.stride(1),
+                    out.stride(2),
+                    seq_len,
+                    num_heads,
+                    eps,
+                    HALF=half,
+                    ROT_HALF=rot_half,
+                    BLOCK_HALF=block_half,
+                    num_warps=_rope_num_warps(block_half),
+                )
         ctx.save_for_backward(x, weight, cos, sin, rstd)
         ctx.rot_half = rot_half
         return out
@@ -550,50 +581,51 @@ class _Gemma4QKNormRope(torch.autograd.Function):
 
         dx = torch.empty((batch, seq_len, num_heads, head_dim), device=x.device, dtype=x.dtype)
         compute_dw = bool(ctx.needs_input_grad[1])
-        if total_tokens == 0:
+        if total_tokens == 0 or num_heads == 0:
             dw = torch.zeros_like(weight) if compute_dw else None
             return dx if ctx.needs_input_grad[0] else None, dw, None, None, None, None
 
         grad_out = _ensure_last_contiguous(grad_out)
-        num_programs = min(total_tokens, _MAX_PERSISTENT_CTAS)
+        num_programs = min(total_tokens, _sm_count(x.device) * 16)
         partial_dw = (
             torch.empty((num_programs, head_dim), device=x.device, dtype=torch.float32)
             if compute_dw
             else torch.empty((1,), device=x.device, dtype=torch.float32)
         )
 
-        _qk_norm_rope_bwd_kernel[(num_programs,)](
-            grad_out,
-            x,
-            weight,
-            cos,
-            sin,
-            rstd,
-            dx,
-            partial_dw,
-            grad_out.stride(0),
-            grad_out.stride(1),
-            grad_out.stride(2),
-            x.stride(0),
-            x.stride(1),
-            x.stride(2),
-            cos.stride(0),
-            cos.stride(1),
-            sin.stride(0),
-            sin.stride(1),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            total_tokens,
-            seq_len,
-            num_heads,
-            num_programs,
-            HALF=half,
-            ROT_HALF=ctx.rot_half,
-            BLOCK_HALF=block_half,
-            COMPUTE_DW=compute_dw,
-            num_warps=4 if block_half <= 128 else 8,
-        )
+        with _device_ctx(x.device):
+            _qk_norm_rope_bwd_kernel[(num_programs,)](
+                grad_out,
+                x,
+                weight,
+                cos,
+                sin,
+                rstd,
+                dx,
+                partial_dw,
+                grad_out.stride(0),
+                grad_out.stride(1),
+                grad_out.stride(2),
+                x.stride(0),
+                x.stride(1),
+                x.stride(2),
+                cos.stride(0),
+                cos.stride(1),
+                sin.stride(0),
+                sin.stride(1),
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                total_tokens,
+                seq_len,
+                num_heads,
+                num_programs,
+                HALF=half,
+                ROT_HALF=ctx.rot_half,
+                BLOCK_HALF=block_half,
+                COMPUTE_DW=compute_dw,
+                num_warps=_rope_num_warps(block_half),
+            )
         dw = partial_dw.sum(dim=0).to(weight.dtype) if compute_dw else None
         return dx if ctx.needs_input_grad[0] else None, dw, None, None, None, None
 
@@ -623,33 +655,35 @@ class _Gemma4KEqVNormRope(torch.autograd.Function):
         v_out = torch.empty((batch, num_heads, seq_len, head_dim), device=raw_k.device, dtype=raw_k.dtype)
         rstd = torch.empty((total_tokens, num_heads), device=raw_k.device, dtype=torch.float32)
 
-        if total_tokens > 0:
-            _keqv_norm_rope_fwd_kernel[(total_tokens,)](
-                raw_k,
-                k_weight,
-                cos,
-                sin,
-                k_out,
-                v_out,
-                rstd,
-                raw_k.stride(0),
-                raw_k.stride(1),
-                raw_k.stride(2),
-                cos.stride(0),
-                cos.stride(1),
-                sin.stride(0),
-                sin.stride(1),
-                k_out.stride(0),
-                k_out.stride(1),
-                k_out.stride(2),
-                seq_len,
-                num_heads,
-                eps,
-                HALF=half,
-                ROT_HALF=rot_half,
-                BLOCK_HALF=block_half,
-                num_warps=4 if block_half <= 128 else 8,
-            )
+        if total_tokens > 0 and num_heads > 0:
+            with _device_ctx(raw_k.device):
+                _keqv_norm_rope_fwd_kernel[(total_tokens,)](
+                    raw_k,
+                    k_weight,
+                    cos,
+                    sin,
+                    k_out,
+                    v_out,
+                    rstd,
+                    raw_k.stride(0),
+                    raw_k.stride(1),
+                    raw_k.stride(2),
+                    cos.stride(0),
+                    cos.stride(1),
+                    sin.stride(0),
+                    sin.stride(1),
+                    k_out.stride(0),
+                    k_out.stride(1),
+                    k_out.stride(2),
+                    seq_len,
+                    num_heads,
+                    eps,
+                    HALF=half,
+                    ROT_HALF=rot_half,
+                    BLOCK_HALF=block_half,
+                    num_warps=_rope_num_warps(block_half),
+                )
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(raw_k, k_weight, cos, sin, rstd)
         ctx.rot_half = rot_half
         return k_out, v_out
@@ -657,6 +691,11 @@ class _Gemma4KEqVNormRope(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        has_dk = grad_k is not None
+        has_dv = grad_v is not None
+        if not (has_dk or has_dv):
+            return None, None, None, None, None, None
+
         raw_k, k_weight, cos, sin, rstd = ctx.saved_tensors
         batch, seq_len, num_heads, head_dim = raw_k.shape
         half = head_dim // 2
@@ -664,63 +703,61 @@ class _Gemma4KEqVNormRope(torch.autograd.Function):
         total_tokens = batch * seq_len
 
         dx = torch.empty((batch, seq_len, num_heads, head_dim), device=raw_k.device, dtype=raw_k.dtype)
-        compute_dw = bool(ctx.needs_input_grad[1])
-        if total_tokens == 0:
+        compute_dw = bool(ctx.needs_input_grad[1]) and has_dk
+        if total_tokens == 0 or num_heads == 0:
             dw = torch.zeros_like(k_weight) if compute_dw else None
             return dx if ctx.needs_input_grad[0] else None, dw, None, None, None, None
 
-        if grad_k is None:
-            grad_k = torch.zeros((batch, num_heads, seq_len, head_dim), device=raw_k.device, dtype=raw_k.dtype)
-        else:
-            grad_k = _ensure_last_contiguous(grad_k)
-        if grad_v is None:
-            grad_v = torch.zeros((batch, num_heads, seq_len, head_dim), device=raw_k.device, dtype=raw_k.dtype)
-        else:
-            grad_v = _ensure_last_contiguous(grad_v)
+        dummy = torch.empty((1,), device=raw_k.device, dtype=raw_k.dtype)
+        gk_t = _ensure_last_contiguous(grad_k) if has_dk else dummy
+        gv_t = _ensure_last_contiguous(grad_v) if has_dv else dummy
 
-        num_programs = min(total_tokens, _MAX_PERSISTENT_CTAS)
+        num_programs = min(total_tokens, _sm_count(raw_k.device) * 16)
         partial_dw = (
             torch.empty((num_programs, head_dim), device=raw_k.device, dtype=torch.float32)
             if compute_dw
             else torch.empty((1,), device=raw_k.device, dtype=torch.float32)
         )
 
-        _keqv_norm_rope_bwd_kernel[(num_programs,)](
-            grad_k,
-            grad_v,
-            raw_k,
-            k_weight,
-            cos,
-            sin,
-            rstd,
-            dx,
-            partial_dw,
-            grad_k.stride(0),
-            grad_k.stride(1),
-            grad_k.stride(2),
-            grad_v.stride(0),
-            grad_v.stride(1),
-            grad_v.stride(2),
-            raw_k.stride(0),
-            raw_k.stride(1),
-            raw_k.stride(2),
-            cos.stride(0),
-            cos.stride(1),
-            sin.stride(0),
-            sin.stride(1),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            total_tokens,
-            seq_len,
-            num_heads,
-            num_programs,
-            HALF=half,
-            ROT_HALF=ctx.rot_half,
-            BLOCK_HALF=block_half,
-            COMPUTE_DW=compute_dw,
-            num_warps=4 if block_half <= 128 else 8,
-        )
+        with _device_ctx(raw_k.device):
+            _keqv_norm_rope_bwd_kernel[(num_programs,)](
+                gk_t,
+                gv_t,
+                raw_k,
+                k_weight,
+                cos,
+                sin,
+                rstd,
+                dx,
+                partial_dw,
+                gk_t.stride(0) if has_dk else 0,
+                gk_t.stride(1) if has_dk else 0,
+                gk_t.stride(2) if has_dk else 0,
+                gv_t.stride(0) if has_dv else 0,
+                gv_t.stride(1) if has_dv else 0,
+                gv_t.stride(2) if has_dv else 0,
+                raw_k.stride(0),
+                raw_k.stride(1),
+                raw_k.stride(2),
+                cos.stride(0),
+                cos.stride(1),
+                sin.stride(0),
+                sin.stride(1),
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                total_tokens,
+                seq_len,
+                num_heads,
+                num_programs,
+                HALF=half,
+                ROT_HALF=ctx.rot_half,
+                BLOCK_HALF=block_half,
+                HAS_DK=has_dk,
+                HAS_DV=has_dv,
+                COMPUTE_DW=compute_dw,
+                num_warps=_rope_num_warps(block_half),
+            )
         dw = partial_dw.sum(dim=0).to(k_weight.dtype) if compute_dw else None
         return dx if ctx.needs_input_grad[0] else None, dw, None, None, None, None
 
@@ -731,6 +768,8 @@ class _Gemma4VNormTranspose(torch.autograd.Function):
         if raw_v.ndim != 4:
             raise ValueError(f"expected 4D [B, S, H, D] tensor, got shape {tuple(raw_v.shape)}")
         batch, seq_len, num_heads, head_dim = raw_v.shape
+        if head_dim <= 0:
+            raise ValueError(f"head_dim must be positive, got {head_dim}")
         raw_v = _ensure_last_contiguous(raw_v)
         block_dim = triton.next_power_of_2(head_dim)
         total_tokens = batch * seq_len
@@ -738,23 +777,25 @@ class _Gemma4VNormTranspose(torch.autograd.Function):
         out = torch.empty((batch, num_heads, seq_len, head_dim), device=raw_v.device, dtype=raw_v.dtype)
         rstd = torch.empty((total_tokens, num_heads), device=raw_v.device, dtype=torch.float32)
 
-        if total_tokens > 0:
-            _v_norm_transpose_fwd_kernel[(total_tokens,)](
-                raw_v,
-                out,
-                rstd,
-                raw_v.stride(0),
-                raw_v.stride(1),
-                raw_v.stride(2),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                seq_len,
-                num_heads,
-                eps,
-                DIM=head_dim,
-                BLOCK_DIM=block_dim,
-            )
+        if total_tokens > 0 and num_heads > 0:
+            with _device_ctx(raw_v.device):
+                _v_norm_transpose_fwd_kernel[(total_tokens,)](
+                    raw_v,
+                    out,
+                    rstd,
+                    raw_v.stride(0),
+                    raw_v.stride(1),
+                    raw_v.stride(2),
+                    out.stride(0),
+                    out.stride(1),
+                    out.stride(2),
+                    seq_len,
+                    num_heads,
+                    eps,
+                    DIM=head_dim,
+                    BLOCK_DIM=block_dim,
+                    num_warps=_rope_num_warps(block_dim),
+                )
         ctx.save_for_backward(raw_v, rstd)
         return out
 
@@ -767,30 +808,32 @@ class _Gemma4VNormTranspose(torch.autograd.Function):
         total_tokens = batch * seq_len
 
         dx = torch.empty((batch, seq_len, num_heads, head_dim), device=raw_v.device, dtype=raw_v.dtype)
-        if total_tokens == 0:
+        if total_tokens == 0 or num_heads == 0:
             return dx if ctx.needs_input_grad[0] else None, None
 
         grad_out = _ensure_last_contiguous(grad_out)
 
-        _v_norm_transpose_bwd_kernel[(total_tokens,)](
-            grad_out,
-            raw_v,
-            rstd,
-            dx,
-            grad_out.stride(0),
-            grad_out.stride(1),
-            grad_out.stride(2),
-            raw_v.stride(0),
-            raw_v.stride(1),
-            raw_v.stride(2),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            seq_len,
-            num_heads,
-            DIM=head_dim,
-            BLOCK_DIM=block_dim,
-        )
+        with _device_ctx(raw_v.device):
+            _v_norm_transpose_bwd_kernel[(total_tokens,)](
+                grad_out,
+                raw_v,
+                rstd,
+                dx,
+                grad_out.stride(0),
+                grad_out.stride(1),
+                grad_out.stride(2),
+                raw_v.stride(0),
+                raw_v.stride(1),
+                raw_v.stride(2),
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                seq_len,
+                num_heads,
+                DIM=head_dim,
+                BLOCK_DIM=block_dim,
+                num_warps=_rope_num_warps(block_dim),
+            )
         return dx if ctx.needs_input_grad[0] else None, None
 
 
@@ -802,7 +845,12 @@ def gemma4_qk_norm_rope(
     eps: float,
     rot_half: int,
 ) -> torch.Tensor:
-    """Fused Gemma-4 RMSNorm + (proportional) RoPE + ``[B, S, H, D] -> [B, H, S, D]`` transpose."""
+    """Fused Gemma-4 RMSNorm + proportional RoPE + ``[B, S, H, D] -> [B, H, S, D]`` transpose.
+
+    Assumes HF's ``cat(freqs, freqs)`` layout (``cos[..., :half] == cos[..., half:]``) and unit-scaling proportional
+    RoPE (``cos=1, sin=0`` past ``rot_half``), skipping ``cos``/``sin`` loads on unrotated lanes. ``cos`` and ``sin``
+    must not require gradients.
+    """
     return _Gemma4QKNormRope.apply(x, weight, cos, sin, eps, rot_half)
 
 
@@ -814,7 +862,11 @@ def gemma4_keqv_norm_rope(
     eps: float,
     rot_half: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused Gemma-4 ``k_eq_v`` shared-KV kernel: single RMSNorm pass emitting transposed ``(K, V)``."""
+    """Fused Gemma-4 ``k_eq_v`` shared-KV kernel: single RMSNorm pass emitting transposed ``(K, V)``.
+
+    Assumes HF's ``cat(freqs, freqs)`` layout and unit-scaling proportional RoPE (``cos``/``sin`` must not require
+    gradients), skipping ``cos``/``sin`` loads past ``rot_half``.
+    """
     return _Gemma4KEqVNormRope.apply(raw_k, k_weight, cos, sin, eps, rot_half)
 
 

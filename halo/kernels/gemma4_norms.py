@@ -5,12 +5,29 @@ atomic-free ``dX``/``dW`` backward passes to reduce HBM traffic and activation m
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_MAX_PERSISTENT_CTAS = 256
+_sm_counts: dict[int, int] = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 8
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _sm_counts.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_counts[idx] = count
+    return count
+
+
+def _device_ctx(device: torch.device):
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
 
 
 def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -24,7 +41,7 @@ def _num_warps_for_block(block_h: int, *, heavy: bool = False) -> int:
         return 8 if heavy else 4
     if block_h <= 2048:
         return 8
-    return 16 if heavy else 8
+    return 16
 
 
 @triton.jit
@@ -80,15 +97,15 @@ def _gemma4_rmsnorm_bwd_kernel(
     row = pid
     while row < num_rows:
         dy = tl.load(dy_ptr + row * stride_gr + offs, mask=valid, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
+        n = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32) * rstd
 
         if COMPUTE_DW:
-            dw_acc += dy * (x * rstd)
+            dw_acc += dy * n
 
         g = dy * w
-        dot = tl.sum(g * x, axis=0) * inv_h
-        dx = (g - x * (rstd * rstd * dot)) * rstd
+        dot = tl.sum(g * n, axis=0) * inv_h
+        dx = (g - n * dot) * rstd
         tl.store(dx_ptr + row * stride_dxr + offs, dx.to(dx_dtype), mask=valid)
         row += num_programs
 
@@ -133,8 +150,8 @@ def _post_attn_split_pre_ffn_fwd_kernel(
 
     # Round residual_2 to out_dtype before computing rstd_res2 so backward uses the exact saved residual_2 values.
     res2_val = (res + (attn * rstd_a) * w_pa).to(out_dtype)
-    out_base = row * stride_out + offs
-    tl.store(res2_ptr + out_base, res2_val, mask=valid)
+    row_off = row * stride_out
+    tl.store(res2_ptr + row_off + offs, res2_val, mask=valid)
 
     res2_f = res2_val.to(tl.float32)
     rstd_r = tl.rsqrt(tl.sum(res2_f * res2_f, axis=0) * inv_h + eps)
@@ -142,12 +159,11 @@ def _post_attn_split_pre_ffn_fwd_kernel(
 
     n_res2 = res2_f * rstd_r
     w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    tl.store(h_mlp_ptr + row_off + offs, (n_res2 * w_ff1).to(out_dtype), mask=valid)
     w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    tl.store(h_moe_ptr + row_off + offs, (n_res2 * w_ff2).to(out_dtype), mask=valid)
     w_r = tl.load(w_r_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-
-    tl.store(h_mlp_ptr + out_base, (n_res2 * w_ff1).to(out_dtype), mask=valid)
-    tl.store(h_moe_ptr + out_base, (n_res2 * w_ff2).to(out_dtype), mask=valid)
-    tl.store(h_router_ptr + out_base, (n_res2 * (w_r * router_root_size)).to(out_dtype), mask=valid)
+    tl.store(h_router_ptr + row_off + offs, (n_res2 * (w_r * router_root_size)).to(out_dtype), mask=valid)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_programs"])
@@ -193,13 +209,9 @@ def _post_attn_split_pre_ffn_bwd_kernel(
     offs = tl.arange(0, BLOCK_H)
     valid = offs < HIDDEN
     inv_h = 1.0 / HIDDEN
-    out_dtype = d_res_out_ptr.dtype.element_ty
 
-    w_pa = tl.load(w_pa_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    w_r_eff = tl.load(w_r_ptr + offs, mask=valid, other=0.0).to(tl.float32) * router_root_size
-
+    # Reload the 5.6 KB weight vectors from L1 inside the loop and compute RMSNorm bwd in normalized n = x * rstd form
+    # so 4x BLOCK_H=4096 accumulators fit under SM103's 128-reg cap with 0 spills and no rstd^2 overflow.
     dw_pa_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     dw_ff1_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     dw_ff2_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -207,43 +219,58 @@ def _post_attn_split_pre_ffn_bwd_kernel(
 
     row = pid
     while row < num_rows:
-        res2 = tl.load(res2_ptr + row * stride_res2 + offs, mask=valid, other=0.0).to(tl.float32)
-        rstd_r = tl.load(rstd_res2_ptr + row)
-        n_res2 = res2 * rstd_r
+        if HAS_D_MLP or HAS_D_MOE or HAS_D_ROUTER:
+            rstd_r = tl.load(rstd_res2_ptr + row)
+            n_res2 = tl.load(res2_ptr + row * stride_res2 + offs, mask=valid, other=0.0).to(tl.float32) * rstd_r
 
-        g_pre = tl.zeros((BLOCK_H,), dtype=tl.float32)
-        if HAS_D_MLP:
-            d_mlp = tl.load(d_mlp_ptr + row * stride_dmlp + offs, mask=valid, other=0.0).to(tl.float32)
-            if COMPUTE_DW_FF1:
-                dw_ff1_acc += d_mlp * n_res2
-            g_pre += d_mlp * w_ff1
-        if HAS_D_MOE:
-            d_moe = tl.load(d_moe_ptr + row * stride_dmoe + offs, mask=valid, other=0.0).to(tl.float32)
-            if COMPUTE_DW_FF2:
-                dw_ff2_acc += d_moe * n_res2
-            g_pre += d_moe * w_ff2
-        if HAS_D_ROUTER:
-            d_router = tl.load(d_router_ptr + row * stride_drouter + offs, mask=valid, other=0.0).to(tl.float32)
-            if COMPUTE_DW_R:
-                dw_r_acc += d_router * (n_res2 * router_root_size)
-            g_pre += d_router * w_r_eff
+            g_pre = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            if HAS_D_MLP:
+                d_mlp = tl.load(d_mlp_ptr + row * stride_dmlp + offs, mask=valid, other=0.0).to(tl.float32)
+                if COMPUTE_DW_FF1:
+                    dw_ff1_acc += d_mlp * n_res2
+                w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+                g_pre += d_mlp * w_ff1
+            if HAS_D_MOE:
+                d_moe = tl.load(d_moe_ptr + row * stride_dmoe + offs, mask=valid, other=0.0).to(tl.float32)
+                if COMPUTE_DW_FF2:
+                    dw_ff2_acc += d_moe * n_res2
+                w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+                g_pre += d_moe * w_ff2
+            if HAS_D_ROUTER:
+                d_router = tl.load(d_router_ptr + row * stride_drouter + offs, mask=valid, other=0.0).to(tl.float32)
+                if COMPUTE_DW_R:
+                    dw_r_acc += d_router * n_res2
+                w_r_eff = tl.load(w_r_ptr + offs, mask=valid, other=0.0).to(tl.float32) * router_root_size
+                g_pre += d_router * w_r_eff
 
-        dot_pre = tl.sum(g_pre * res2, axis=0) * inv_h
-        d_res2_tot = (g_pre - res2 * (rstd_r * rstd_r * dot_pre)) * rstd_r
+            dot_pre = tl.sum(g_pre * n_res2, axis=0) * inv_h
+            d_res2_tot = (g_pre - n_res2 * dot_pre) * rstd_r
+        else:
+            d_res2_tot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
         if HAS_D_RES2:
             d_res2_tot += tl.load(d_res2_ptr + row * stride_dr2 + offs, mask=valid, other=0.0).to(tl.float32)
 
-        tl.store(d_res_out_ptr + row * stride_dres_out + offs, d_res2_tot.to(out_dtype), mask=valid)
+        tl.store(
+            d_res_out_ptr + row * stride_dres_out + offs,
+            d_res2_tot.to(d_res_out_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
-        attn = tl.load(attn_ptr + row * stride_attn + offs, mask=valid, other=0.0).to(tl.float32)
         rstd_a = tl.load(rstd_attn_ptr + row)
+        n_attn = tl.load(attn_ptr + row * stride_attn + offs, mask=valid, other=0.0).to(tl.float32) * rstd_a
         if COMPUTE_DW_PA:
-            dw_pa_acc += d_res2_tot * (attn * rstd_a)
+            dw_pa_acc += d_res2_tot * n_attn
 
+        w_pa = tl.load(w_pa_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         g_attn = d_res2_tot * w_pa
-        dot_a = tl.sum(g_attn * attn, axis=0) * inv_h
-        d_attn = (g_attn - attn * (rstd_a * rstd_a * dot_a)) * rstd_a
-        tl.store(d_attn_out_ptr + row * stride_dattn_out + offs, d_attn.to(out_dtype), mask=valid)
+        dot_a = tl.sum(g_attn * n_attn, axis=0) * inv_h
+        d_attn = (g_attn - n_attn * dot_a) * rstd_a
+        tl.store(
+            d_attn_out_ptr + row * stride_dattn_out + offs,
+            d_attn.to(d_attn_out_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
         row += num_programs
 
@@ -255,7 +282,7 @@ def _post_attn_split_pre_ffn_bwd_kernel(
     if COMPUTE_DW_FF2:
         tl.store(partial_dw_ptr + base + 2 * HIDDEN + offs, dw_ff2_acc, mask=valid)
     if COMPUTE_DW_R:
-        tl.store(partial_dw_ptr + base + 3 * HIDDEN + offs, dw_r_acc, mask=valid)
+        tl.store(partial_dw_ptr + base + 3 * HIDDEN + offs, dw_r_acc * router_root_size, mask=valid)
 
 
 @triton.jit
@@ -342,11 +369,7 @@ def _post_ffn_sandwich_bwd_kernel(
     offs = tl.arange(0, BLOCK_H)
     valid = offs < HIDDEN
     inv_h = 1.0 / HIDDEN
-    out_dtype = d_res2_out_ptr.dtype.element_ty
 
-    w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    w_ff = tl.load(w_ff_ptr + offs, mask=valid, other=0.0).to(tl.float32)
     lscale = tl.load(layer_scalar_ptr).to(tl.float32)
 
     dw_ff1_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -356,38 +379,51 @@ def _post_ffn_sandwich_bwd_kernel(
     row = pid
     while row < num_rows:
         d_unscaled = tl.load(d_out_ptr + row * stride_dout + offs, mask=valid, other=0.0).to(tl.float32) * lscale
-        tl.store(d_res2_out_ptr + row * stride_dres2 + offs, d_unscaled.to(out_dtype), mask=valid)
+        tl.store(
+            d_res2_out_ptr + row * stride_dres2 + offs,
+            d_unscaled.to(d_res2_out_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
-        mlp = tl.load(mlp_ptr + row * stride_mlp + offs, mask=valid, other=0.0).to(tl.float32)
         r1 = tl.load(rstd1_ptr + row)
-        n1 = mlp * r1
+        n1 = tl.load(mlp_ptr + row * stride_mlp + offs, mask=valid, other=0.0).to(tl.float32) * r1
+        w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-        moe = tl.load(moe_ptr + row * stride_moe + offs, mask=valid, other=0.0).to(tl.float32)
         r2 = tl.load(rstd2_ptr + row)
-        n2 = moe * r2
+        n2 = tl.load(moe_ptr + row * stride_moe + offs, mask=valid, other=0.0).to(tl.float32) * r2
+        w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-        comb = n1 * w_ff1 + n2 * w_ff2
         rc = tl.load(rstdc_ptr + row)
+        nc = (n1 * w_ff1 + n2 * w_ff2) * rc
         if COMPUTE_DW_FF:
-            dw_ff_acc += d_unscaled * (comb * rc)
+            dw_ff_acc += d_unscaled * nc
 
+        w_ff = tl.load(w_ff_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         gc = d_unscaled * w_ff
-        dot_c = tl.sum(gc * comb, axis=0) * inv_h
-        d_comb = (gc - comb * (rc * rc * dot_c)) * rc
+        dot_c = tl.sum(gc * nc, axis=0) * inv_h
+        d_comb = (gc - nc * dot_c) * rc
 
         if COMPUTE_DW_FF1:
             dw_ff1_acc += d_comb * n1
         g1 = d_comb * w_ff1
-        dot_1 = tl.sum(g1 * mlp, axis=0) * inv_h
-        d_mlp = (g1 - mlp * (r1 * r1 * dot_1)) * r1
-        tl.store(d_mlp_out_ptr + row * stride_dmlp + offs, d_mlp.to(out_dtype), mask=valid)
+        dot_1 = tl.sum(g1 * n1, axis=0) * inv_h
+        d_mlp = (g1 - n1 * dot_1) * r1
+        tl.store(
+            d_mlp_out_ptr + row * stride_dmlp + offs,
+            d_mlp.to(d_mlp_out_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
         if COMPUTE_DW_FF2:
             dw_ff2_acc += d_comb * n2
         g2 = d_comb * w_ff2
-        dot_2 = tl.sum(g2 * moe, axis=0) * inv_h
-        d_moe = (g2 - moe * (r2 * r2 * dot_2)) * r2
-        tl.store(d_moe_out_ptr + row * stride_dmoe + offs, d_moe.to(out_dtype), mask=valid)
+        dot_2 = tl.sum(g2 * n2, axis=0) * inv_h
+        d_moe = (g2 - n2 * dot_2) * r2
+        tl.store(
+            d_moe_out_ptr + row * stride_dmoe + offs,
+            d_moe.to(d_moe_out_ptr.dtype.element_ty),
+            mask=valid,
+        )
 
         row += num_programs
 
@@ -403,8 +439,12 @@ def _post_ffn_sandwich_bwd_kernel(
 class _Gemma4RMSNormFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        if x.ndim < 1:
+            raise ValueError(f"expected tensor with ndim >= 1, got shape {tuple(x.shape)}")
         orig_shape = x.shape
         hidden = orig_shape[-1]
+        if hidden <= 0:
+            raise ValueError(f"hidden size must be positive, got {hidden}")
         if weight.shape != (hidden,):
             raise ValueError(f"weight must have shape ({hidden},), got {tuple(weight.shape)}")
         x2d = _ensure_last_contiguous(x).reshape(-1, hidden)
@@ -415,18 +455,19 @@ class _Gemma4RMSNormFn(torch.autograd.Function):
         out = torch.empty_like(x2d)
         rstd = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
         if num_rows > 0:
-            _gemma4_rmsnorm_fwd_kernel[(num_rows,)](
-                x2d,
-                weight,
-                out,
-                rstd,
-                x2d.stride(0),
-                out.stride(0),
-                eps,
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                num_warps=_num_warps_for_block(block_h),
-            )
+            with _device_ctx(x.device):
+                _gemma4_rmsnorm_fwd_kernel[(num_rows,)](
+                    x2d,
+                    weight,
+                    out,
+                    rstd,
+                    x2d.stride(0),
+                    out.stride(0),
+                    eps,
+                    HIDDEN=hidden,
+                    BLOCK_H=block_h,
+                    num_warps=_num_warps_for_block(block_h),
+                )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.orig_shape = orig_shape
         return out.reshape(orig_shape)
@@ -445,29 +486,30 @@ class _Gemma4RMSNormFn(torch.autograd.Function):
             return dx.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None, dw, None
 
         dy2d = _ensure_last_contiguous(grad_out).reshape(-1, hidden)
-        num_programs = min(num_rows, _MAX_PERSISTENT_CTAS)
+        num_programs = min(num_rows, _sm_count(x2d.device) * 2)
         partial_dw = (
             torch.empty((num_programs, hidden), device=x2d.device, dtype=torch.float32)
             if compute_dw
             else torch.empty((1,), device=x2d.device, dtype=torch.float32)
         )
-        _gemma4_rmsnorm_bwd_kernel[(num_programs,)](
-            dy2d,
-            x2d,
-            weight,
-            rstd,
-            dx,
-            partial_dw,
-            dy2d.stride(0),
-            x2d.stride(0),
-            dx.stride(0),
-            num_rows,
-            num_programs,
-            HIDDEN=hidden,
-            BLOCK_H=block_h,
-            COMPUTE_DW=compute_dw,
-            num_warps=_num_warps_for_block(block_h),
-        )
+        with _device_ctx(x2d.device):
+            _gemma4_rmsnorm_bwd_kernel[(num_programs,)](
+                dy2d,
+                x2d,
+                weight,
+                rstd,
+                dx,
+                partial_dw,
+                dy2d.stride(0),
+                x2d.stride(0),
+                dx.stride(0),
+                num_rows,
+                num_programs,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                COMPUTE_DW=compute_dw,
+                num_warps=_num_warps_for_block(block_h),
+            )
         dw = partial_dw.sum(dim=0).to(weight.dtype) if compute_dw else None
         return dx.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None, dw, None
 
@@ -485,10 +527,15 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         router_root_size: float,
         eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if residual.shape != attn_out.shape:
+        if residual.ndim < 1 or residual.shape != attn_out.shape:
             raise ValueError(f"residual {tuple(residual.shape)} and attn_out {tuple(attn_out.shape)} shapes differ")
         orig_shape = residual.shape
         hidden = orig_shape[-1]
+        if hidden <= 0:
+            raise ValueError(f"hidden size must be positive, got {hidden}")
+        for w in (w_post_attn, w_pre_ff1, w_pre_ff2, w_router_scale):
+            if w.shape != (hidden,):
+                raise ValueError(f"norm/scale weight must have shape ({hidden},), got {tuple(w.shape)}")
         res2d = _ensure_last_contiguous(residual).reshape(-1, hidden)
         attn2d = _ensure_last_contiguous(attn_out).reshape(-1, hidden)
         w_pa = w_post_attn.contiguous()
@@ -507,30 +554,33 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         rstd_res2 = torch.empty((num_rows,), device=residual.device, dtype=torch.float32)
 
         if num_rows > 0:
-            _post_attn_split_pre_ffn_fwd_kernel[(num_rows,)](
-                res2d,
-                attn2d,
-                w_pa,
-                w_ff1,
-                w_ff2,
-                w_r,
-                res2,
-                h_mlp,
-                h_moe,
-                h_router,
-                rstd_attn,
-                rstd_res2,
-                res2d.stride(0),
-                attn2d.stride(0),
-                res2.stride(0),
-                router_root_size,
-                eps,
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                num_warps=_num_warps_for_block(block_h, heavy=True),
-            )
+            with _device_ctx(residual.device):
+                _post_attn_split_pre_ffn_fwd_kernel[(num_rows,)](
+                    res2d,
+                    attn2d,
+                    w_pa,
+                    w_ff1,
+                    w_ff2,
+                    w_r,
+                    res2,
+                    h_mlp,
+                    h_moe,
+                    h_router,
+                    rstd_attn,
+                    rstd_res2,
+                    res2d.stride(0),
+                    attn2d.stride(0),
+                    res2.stride(0),
+                    router_root_size,
+                    eps,
+                    HIDDEN=hidden,
+                    BLOCK_H=block_h,
+                    num_warps=_num_warps_for_block(block_h, heavy=True),
+                )
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(attn2d, res2, rstd_attn, rstd_res2, w_pa, w_ff1, w_ff2, w_r)
         ctx.orig_shape = orig_shape
+        ctx.res_dtype = residual.dtype
         ctx.router_root_size = router_root_size
         return res2.reshape(orig_shape), h_mlp.reshape(orig_shape), h_moe, h_router
 
@@ -543,6 +593,9 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         d_moe: torch.Tensor | None,
         d_router: torch.Tensor | None,
     ):
+        if d_res2 is None and d_mlp is None and d_moe is None and d_router is None:
+            return None, None, None, None, None, None, None, None
+
         attn2d, res2, rstd_attn, rstd_res2, w_pa, w_ff1, w_ff2, w_r = ctx.saved_tensors
         num_rows, hidden = attn2d.shape
         block_h = triton.next_power_of_2(hidden)
@@ -552,7 +605,7 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         c_ff2 = bool(ctx.needs_input_grad[4]) and d_moe is not None
         c_r = bool(ctx.needs_input_grad[5]) and d_router is not None
 
-        d_res_out = torch.empty_like(attn2d)
+        d_res_out = torch.empty((num_rows, hidden), device=attn2d.device, dtype=ctx.res_dtype)
         d_attn_out = torch.empty_like(attn2d)
         if num_rows == 0:
             return (
@@ -572,56 +625,58 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         dmoe_t = _ensure_last_contiguous(d_moe).reshape(-1, hidden) if d_moe is not None else dummy
         drouter_t = _ensure_last_contiguous(d_router).reshape(-1, hidden) if d_router is not None else dummy
 
-        num_programs = min(num_rows, _MAX_PERSISTENT_CTAS)
+        num_programs = min(num_rows, _sm_count(attn2d.device))
         any_dw = c_pa or c_ff1 or c_ff2 or c_r
         partial_dw = (
             torch.empty((num_programs, 4, hidden), device=attn2d.device, dtype=torch.float32)
             if any_dw
             else torch.empty((1,), device=attn2d.device, dtype=torch.float32)
         )
-        _post_attn_split_pre_ffn_bwd_kernel[(num_programs,)](
-            dr2_t,
-            dmlp_t,
-            dmoe_t,
-            drouter_t,
-            attn2d,
-            res2,
-            rstd_attn,
-            rstd_res2,
-            w_pa,
-            w_ff1,
-            w_ff2,
-            w_r,
-            d_res_out,
-            d_attn_out,
-            partial_dw,
-            dr2_t.stride(0) if d_res2 is not None else 0,
-            dmlp_t.stride(0) if d_mlp is not None else 0,
-            dmoe_t.stride(0) if d_moe is not None else 0,
-            drouter_t.stride(0) if d_router is not None else 0,
-            attn2d.stride(0),
-            res2.stride(0),
-            d_res_out.stride(0),
-            d_attn_out.stride(0),
-            num_rows,
-            num_programs,
-            ctx.router_root_size,
-            HIDDEN=hidden,
-            BLOCK_H=block_h,
-            HAS_D_RES2=d_res2 is not None,
-            HAS_D_MLP=d_mlp is not None,
-            HAS_D_MOE=d_moe is not None,
-            HAS_D_ROUTER=d_router is not None,
-            COMPUTE_DW_PA=c_pa,
-            COMPUTE_DW_FF1=c_ff1,
-            COMPUTE_DW_FF2=c_ff2,
-            COMPUTE_DW_R=c_r,
-            num_warps=_num_warps_for_block(block_h, heavy=True),
-        )
-        dw_pa = partial_dw[:, 0, :].sum(dim=0).to(w_pa.dtype) if c_pa else None
-        dw_ff1 = partial_dw[:, 1, :].sum(dim=0).to(w_ff1.dtype) if c_ff1 else None
-        dw_ff2 = partial_dw[:, 2, :].sum(dim=0).to(w_ff2.dtype) if c_ff2 else None
-        dw_r = partial_dw[:, 3, :].sum(dim=0).to(w_r.dtype) if c_r else None
+        with _device_ctx(attn2d.device):
+            _post_attn_split_pre_ffn_bwd_kernel[(num_programs,)](
+                dr2_t,
+                dmlp_t,
+                dmoe_t,
+                drouter_t,
+                attn2d,
+                res2,
+                rstd_attn,
+                rstd_res2,
+                w_pa,
+                w_ff1,
+                w_ff2,
+                w_r,
+                d_res_out,
+                d_attn_out,
+                partial_dw,
+                dr2_t.stride(0) if d_res2 is not None else 0,
+                dmlp_t.stride(0) if d_mlp is not None else 0,
+                dmoe_t.stride(0) if d_moe is not None else 0,
+                drouter_t.stride(0) if d_router is not None else 0,
+                attn2d.stride(0),
+                res2.stride(0),
+                d_res_out.stride(0),
+                d_attn_out.stride(0),
+                num_rows,
+                num_programs,
+                ctx.router_root_size,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                HAS_D_RES2=d_res2 is not None,
+                HAS_D_MLP=d_mlp is not None,
+                HAS_D_MOE=d_moe is not None,
+                HAS_D_ROUTER=d_router is not None,
+                COMPUTE_DW_PA=c_pa,
+                COMPUTE_DW_FF1=c_ff1,
+                COMPUTE_DW_FF2=c_ff2,
+                COMPUTE_DW_R=c_r,
+                num_warps=_num_warps_for_block(block_h, heavy=True),
+            )
+        dw_sum = partial_dw.sum(dim=0) if any_dw else None
+        dw_pa = dw_sum[0].to(w_pa.dtype) if c_pa else None
+        dw_ff1 = dw_sum[1].to(w_ff1.dtype) if c_ff1 else None
+        dw_ff2 = dw_sum[2].to(w_ff2.dtype) if c_ff2 else None
+        dw_r = dw_sum[3].to(w_r.dtype) if c_r else None
         return (
             d_res_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
             d_attn_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
@@ -647,13 +702,22 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
         layer_scalar: torch.Tensor,
         eps: float,
     ) -> torch.Tensor:
-        if residual_2.shape != mlp_out.shape or residual_2.shape != moe_out.shape:
+        if residual_2.ndim < 1 or residual_2.shape != mlp_out.shape or residual_2.shape != moe_out.shape:
             raise ValueError(
                 f"shapes must match: residual_2={tuple(residual_2.shape)}, "
                 f"mlp_out={tuple(mlp_out.shape)}, moe_out={tuple(moe_out.shape)}"
             )
+        if layer_scalar.requires_grad:
+            raise ValueError("layer_scalar must not require gradients")
+        if layer_scalar.numel() != 1:
+            raise ValueError(f"layer_scalar must have exactly 1 element, got {layer_scalar.numel()}")
         orig_shape = residual_2.shape
         hidden = orig_shape[-1]
+        if hidden <= 0:
+            raise ValueError(f"hidden size must be positive, got {hidden}")
+        for w in (w_post_ff1, w_post_ff2, w_post_ff):
+            if w.shape != (hidden,):
+                raise ValueError(f"norm weight must have shape ({hidden},), got {tuple(w.shape)}")
         res2_2d = _ensure_last_contiguous(residual_2).reshape(-1, hidden)
         mlp_2d = _ensure_last_contiguous(mlp_out).reshape(-1, hidden)
         moe_2d = _ensure_last_contiguous(moe_out).reshape(-1, hidden)
@@ -671,29 +735,31 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
         rstdc = torch.empty((num_rows,), device=residual_2.device, dtype=torch.float32)
 
         if num_rows > 0:
-            _post_ffn_sandwich_fwd_kernel[(num_rows,)](
-                res2_2d,
-                mlp_2d,
-                moe_2d,
-                w1,
-                w2,
-                wf,
-                lscale,
-                out,
-                rstd1,
-                rstd2,
-                rstdc,
-                res2_2d.stride(0),
-                mlp_2d.stride(0),
-                moe_2d.stride(0),
-                out.stride(0),
-                eps,
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                num_warps=_num_warps_for_block(block_h, heavy=True),
-            )
+            with _device_ctx(residual_2.device):
+                _post_ffn_sandwich_fwd_kernel[(num_rows,)](
+                    res2_2d,
+                    mlp_2d,
+                    moe_2d,
+                    w1,
+                    w2,
+                    wf,
+                    lscale,
+                    out,
+                    rstd1,
+                    rstd2,
+                    rstdc,
+                    res2_2d.stride(0),
+                    mlp_2d.stride(0),
+                    moe_2d.stride(0),
+                    out.stride(0),
+                    eps,
+                    HIDDEN=hidden,
+                    BLOCK_H=block_h,
+                    num_warps=_num_warps_for_block(block_h, heavy=True),
+                )
         ctx.save_for_backward(mlp_2d, moe_2d, rstd1, rstd2, rstdc, w1, w2, wf, lscale)
         ctx.orig_shape = orig_shape
+        ctx.res2_dtype = residual_2.dtype
         return out.reshape(orig_shape)
 
     @staticmethod
@@ -707,7 +773,7 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
         c2 = bool(ctx.needs_input_grad[4])
         cf = bool(ctx.needs_input_grad[5])
 
-        d_res2 = torch.empty_like(mlp_2d)
+        d_res2 = torch.empty((num_rows, hidden), device=mlp_2d.device, dtype=ctx.res2_dtype)
         d_mlp = torch.empty_like(mlp_2d)
         d_moe = torch.empty_like(moe_2d)
         if num_rows == 0:
@@ -723,46 +789,48 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
             )
 
         dout_2d = _ensure_last_contiguous(grad_out).reshape(-1, hidden)
-        num_programs = min(num_rows, _MAX_PERSISTENT_CTAS)
+        num_programs = min(num_rows, _sm_count(mlp_2d.device))
         any_dw = c1 or c2 or cf
         partial_dw = (
             torch.empty((num_programs, 3, hidden), device=mlp_2d.device, dtype=torch.float32)
             if any_dw
             else torch.empty((1,), device=mlp_2d.device, dtype=torch.float32)
         )
-        _post_ffn_sandwich_bwd_kernel[(num_programs,)](
-            dout_2d,
-            mlp_2d,
-            moe_2d,
-            rstd1,
-            rstd2,
-            rstdc,
-            w1,
-            w2,
-            wf,
-            lscale,
-            d_res2,
-            d_mlp,
-            d_moe,
-            partial_dw,
-            dout_2d.stride(0),
-            mlp_2d.stride(0),
-            moe_2d.stride(0),
-            d_res2.stride(0),
-            d_mlp.stride(0),
-            d_moe.stride(0),
-            num_rows,
-            num_programs,
-            HIDDEN=hidden,
-            BLOCK_H=block_h,
-            COMPUTE_DW_FF1=c1,
-            COMPUTE_DW_FF2=c2,
-            COMPUTE_DW_FF=cf,
-            num_warps=_num_warps_for_block(block_h, heavy=True),
-        )
-        dw1 = partial_dw[:, 0, :].sum(dim=0).to(w1.dtype) if c1 else None
-        dw2 = partial_dw[:, 1, :].sum(dim=0).to(w2.dtype) if c2 else None
-        dwf = partial_dw[:, 2, :].sum(dim=0).to(wf.dtype) if cf else None
+        with _device_ctx(mlp_2d.device):
+            _post_ffn_sandwich_bwd_kernel[(num_programs,)](
+                dout_2d,
+                mlp_2d,
+                moe_2d,
+                rstd1,
+                rstd2,
+                rstdc,
+                w1,
+                w2,
+                wf,
+                lscale,
+                d_res2,
+                d_mlp,
+                d_moe,
+                partial_dw,
+                dout_2d.stride(0),
+                mlp_2d.stride(0),
+                moe_2d.stride(0),
+                d_res2.stride(0),
+                d_mlp.stride(0),
+                d_moe.stride(0),
+                num_rows,
+                num_programs,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                COMPUTE_DW_FF1=c1,
+                COMPUTE_DW_FF2=c2,
+                COMPUTE_DW_FF=cf,
+                num_warps=_num_warps_for_block(block_h, heavy=True),
+            )
+        dw_sum = partial_dw.sum(dim=0) if any_dw else None
+        dw1 = dw_sum[0].to(w1.dtype) if c1 else None
+        dw2 = dw_sum[1].to(w2.dtype) if c2 else None
+        dwf = dw_sum[2].to(wf.dtype) if cf else None
         return (
             d_res2.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
             d_mlp.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
@@ -821,6 +889,7 @@ def warm_gemma4_norm_kernels(
     eps: float,
     *,
     weights_require_grad: bool = True,
+    warm_router_branch: bool = True,
 ) -> None:
     """Compile forward and backward Gemma-4 sandwich-norm kernels for one ``(hidden_size, dtype, weight_dtype)``."""
     x = torch.zeros(1, 2, hidden_size, device=device, dtype=dtype, requires_grad=True)
@@ -840,8 +909,12 @@ def warm_gemma4_norm_kernels(
     res2, h_mlp, h_moe, h_router = gemma4_post_attn_split_pre_ffn(
         x, attn, ws[1], ws[2], ws[3], ws[4], hidden_size**-0.5, eps
     )
-    targets_b = [x, attn, *(ws[1:5] if weights_require_grad else [])]
-    torch.autograd.grad(res2.sum() + h_mlp.sum() + h_moe.sum() + h_router.sum(), targets_b)
+    if warm_router_branch:
+        targets_b = [x, attn, *(ws[1:5] if weights_require_grad else [])]
+        torch.autograd.grad(res2.sum() + h_mlp.sum() + h_moe.sum() + h_router.sum(), targets_b)
+    else:
+        targets_b = [x, attn, *(ws[1:4] if weights_require_grad else [])]
+        torch.autograd.grad(res2.sum() + h_mlp.sum() + h_moe.sum(), targets_b)
 
     out = gemma4_post_ffn_sandwich(x, mlp, moe, ws[5], ws[6], ws[7], lscale, eps)
     targets_c = [x, mlp, moe, *(ws[5:8] if weights_require_grad else [])]

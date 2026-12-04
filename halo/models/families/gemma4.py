@@ -71,8 +71,8 @@ def uses_gemma4_fused_norms() -> bool:
 
 
 def uses_gemma4_mlp_ep_overlap() -> bool:
-    """Read per call so tests and A/B benchmarks toggle without reinstalling."""
-    return env_flag("HALO_GEMMA4_MLP_EP_OVERLAP", True)
+    """Read per call so tests and A/B benchmarks toggle without reinstalling (opt-in until B300 A/B passes)."""
+    return env_flag("HALO_GEMMA4_MLP_EP_OVERLAP", False)
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -82,9 +82,17 @@ def _is_plain_tensor(tensor: torch.Tensor) -> bool:
     return type(tensor) is torch.Tensor or (type(tensor) is nn.Parameter and type(tensor.data) is torch.Tensor)
 
 
+def _is_fusable_param(tensor: torch.Tensor, device: torch.device) -> bool:
+    return _is_plain_tensor(tensor) and tensor.device == device and tensor.dtype in _SUPPORTED_DTYPES
+
+
 def _has_hooks(module: nn.Module) -> bool:
     return bool(
-        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or hasattr(module, "modules_to_save")
     )
 
 
@@ -117,11 +125,10 @@ def _mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 class _SideStreamBackwardSync(torch.autograd.Function):
-    """Zero-copy identity whose backward joins ``side`` back onto the current stream before layer post-backward hooks.
+    """Zero-copy identity whose backward joins ``side`` back onto the current stream at layer backward end.
 
-    Placed at the entry of ``Gemma4TextDecoderLayer.forward`` so its backward runs last in the layer's backward graph
-    (after ``self_attn`` and ``input_layernorm``), letting ``self.mlp`` backward overlap freely with DeepEP on ``side``
-    while guaranteeing all ``mlp`` weight gradients complete before FSDP2's post-backward reduce-scatter hook runs.
+    Placed at the entry of ``Gemma4TextDecoderLayer.forward`` so its backward runs last in the layer's backward graph,
+    covering gradients accumulated on the side stream (e.g., gradient accumulation) before FSDP2 post-backward hooks.
     """
 
     @staticmethod
@@ -180,12 +187,20 @@ def _attention_unfusable_reason(
     if gemma4_rot_half(attn) is None:
         return f"unsupported head_dim/rope configuration (head_dim={head_dim})"
     q_norm = attn.q_norm
-    if not getattr(q_norm, "with_scale", False) or _has_hooks(q_norm) or not _is_plain_tensor(q_norm.weight):
-        return "q_norm has hooks, non-plain weight, or disabled scale"
+    if (
+        not getattr(q_norm, "with_scale", False)
+        or _has_hooks(q_norm)
+        or not _is_fusable_param(q_norm.weight, hidden_states.device)
+    ):
+        return "q_norm has hooks, unsupported weight, or disabled scale"
     if not attn.is_kv_shared_layer:
         k_norm, v_norm = attn.k_norm, attn.v_norm
-        if not getattr(k_norm, "with_scale", False) or _has_hooks(k_norm) or not _is_plain_tensor(k_norm.weight):
-            return "k_norm has hooks, non-plain weight, or disabled scale"
+        if (
+            not getattr(k_norm, "with_scale", False)
+            or _has_hooks(k_norm)
+            or not _is_fusable_param(k_norm.weight, hidden_states.device)
+        ):
+            return "k_norm has hooks, unsupported weight, or disabled scale"
         if getattr(v_norm, "with_scale", True) or _has_hooks(v_norm):
             return "v_norm has hooks or unexpected scale weight"
     return None
@@ -266,8 +281,9 @@ def _gemma4_attention_forward(
         return UPSTREAM_ATTENTION_FORWARD(
             self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
         )
-    if cache is None and "past_key_values" in kwargs:
-        cache = kwargs.pop("past_key_values")
+    past_kv = kwargs.pop("past_key_values", None)
+    if cache is None:
+        cache = past_kv
     return _fused_attention_body(
         self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
     )
@@ -280,10 +296,14 @@ def _router_unfusable_reason(router: nn.Module, hidden_states: torch.Tensor) -> 
         return f"dtype {hidden_states.dtype} incompatible with fused kernel or active autocast"
     if hidden_states.shape[-1] != router.hidden_size:
         return _EXPECTED_FALLBACK
-    if getattr(router.norm, "with_scale", True) or _has_hooks(router.norm):
-        return "router.norm has hooks or unexpected scale weight"
-    if not _is_plain_tensor(router.scale) or not _is_plain_tensor(router.per_expert_scale):
-        return "router scale parameters are not plain tensors"
+    if _has_hooks(router) or getattr(router.norm, "with_scale", True) or _has_hooks(router.norm):
+        return "router or router.norm has hooks or unexpected scale weight"
+    if not _is_fusable_param(router.scale, hidden_states.device) or not _is_fusable_param(
+        router.per_expert_scale, hidden_states.device
+    ):
+        return "router scale parameters are not fusable plain tensors"
+    if router.scale.dtype != hidden_states.dtype:
+        return f"router.scale dtype {router.scale.dtype} differs from hidden_states dtype {hidden_states.dtype}"
     num_experts = router.config.num_experts
     top_k = router.config.top_k_experts
     if num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
@@ -328,13 +348,21 @@ def _decoder_norms_unfusable_reason(layer: nn.Module, hidden_states: torch.Tenso
         layer.post_feedforward_layernorm,
     )
     for norm in norms:
-        if not getattr(norm, "with_scale", False) or _has_hooks(norm) or not _is_plain_tensor(norm.weight):
-            return "decoder norm has hooks, non-plain weight, or disabled scale"
+        if (
+            not getattr(norm, "with_scale", False)
+            or _has_hooks(norm)
+            or not _is_fusable_param(norm.weight, hidden_states.device)
+        ):
+            return "decoder norm has hooks, unsupported weight, or disabled scale"
     router = layer.router
     if _has_hooks(router) or _has_hooks(router.norm) or getattr(router.norm, "with_scale", True):
         return "router or router.norm has hooks or unexpected scale"
-    if not _is_plain_tensor(router.scale) or not _is_plain_tensor(router.per_expert_scale):
-        return "router scale parameters are not plain tensors"
+    if not _is_fusable_param(router.scale, hidden_states.device) or not _is_fusable_param(
+        router.per_expert_scale, hidden_states.device
+    ):
+        return "router scale parameters are not fusable plain tensors"
+    if uses_gemma4_fused_router() and router.scale.dtype != hidden_states.dtype:
+        return f"router.scale dtype {router.scale.dtype} differs from hidden_states dtype {hidden_states.dtype}"
     num_experts = router.config.num_experts
     top_k = router.config.top_k_experts
     if num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
@@ -353,19 +381,59 @@ def _decoder_norms_unfusable_reason(layer: nn.Module, hidden_states: torch.Tenso
     if len(pre_eps) != 1 or len(post_eps) != 1:
         return "mismatched norm epsilons across sandwich block"
     lscale = layer.layer_scalar
-    if not _is_plain_tensor(lscale) or lscale.numel() != 1 or lscale.requires_grad:
-        return "layer_scalar is non-plain, non-scalar, or requires grad"
+    if not _is_fusable_param(lscale, hidden_states.device) or lscale.numel() != 1 or lscale.requires_grad:
+        return "layer_scalar is unsupported, non-scalar, or requires grad"
     return None
 
 
-def _can_overlap_mlp_ep(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
-    return (
+def _can_overlap_mlp_ep(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    include_norms: bool = False,
+) -> bool:
+    experts = getattr(layer, "experts", None)
+    if not (
         uses_gemma4_mlp_ep_overlap()
         and bool(getattr(layer, "enable_moe_block", False))
+        and layer.training
+        and torch.is_grad_enabled()
+        and hidden_states.requires_grad
+        and getattr(experts, "ep_size", 1) > 1
         and hidden_states.is_cuda
         and hidden_states.numel() > 0
         and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    roots = (
+        (layer.pre_feedforward_layernorm, layer.mlp, layer.post_feedforward_layernorm_1)
+        if include_norms
+        else (layer.mlp,)
     )
+    for root in roots:
+        for mod in root.modules():
+            if any(cls.__name__ == "FSDPModule" for cls in type(mod).__mro__):
+                return False
+        for param in root.parameters():
+            if not param.is_cuda or not _is_plain_tensor(param):
+                return False
+    return True
+
+
+def _route_fused_or_upstream(
+    layer: nn.Module,
+    residual_2: torch.Tensor,
+    h_router: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run fused top-k routing on ``h_router`` when enabled, else delegate to ``layer.router`` (keeping flags independent)."""
+    if uses_gemma4_fused_router():
+        expert_scores = layer.router.proj(h_router)
+        _, top_k_weights, top_k_index = gemma4_router_topk_scale(
+            expert_scores, layer.router.per_expert_scale, layer.router.config.top_k_experts
+        )
+        return top_k_weights, top_k_index
+    _, top_k_weights, top_k_index = layer.router(residual_2.reshape(-1, residual_2.shape[-1]))
+    return top_k_weights, top_k_index
 
 
 def _fused_decoder_layer_body(
@@ -406,27 +474,18 @@ def _fused_decoder_layer_body(
         self.post_attention_layernorm.eps,
     )
 
+    top_k_weights, top_k_index = _route_fused_or_upstream(self, residual_2, h_router)
     if side is not None:
         current = torch.cuda.current_stream(h_mlp.device)
         side.wait_stream(current)
         h_mlp.record_stream(side)
-        for param in self.mlp.parameters():
-            param.record_stream(side)
         with torch.cuda.stream(side):
             mlp_out = self.mlp(h_mlp)
-        expert_scores = self.router.proj(h_router)
-        _, top_k_weights, top_k_index = gemma4_router_topk_scale(
-            expert_scores, self.router.per_expert_scale, self.router.config.top_k_experts
-        )
         moe_out = self.experts(h_moe, top_k_index, top_k_weights).reshape(residual_2.shape)
         current.wait_stream(side)
         mlp_out.record_stream(current)
     else:
         mlp_out = self.mlp(h_mlp)
-        expert_scores = self.router.proj(h_router)
-        _, top_k_weights, top_k_index = gemma4_router_topk_scale(
-            expert_scores, self.router.per_expert_scale, self.router.config.top_k_experts
-        )
         moe_out = self.experts(h_moe, top_k_index, top_k_weights).reshape(residual_2.shape)
 
     return gemma4_post_ffn_sandwich(
@@ -472,18 +531,16 @@ def _overlap_only_decoder_layer_body(
     hidden_states = residual + hidden_states
     residual = hidden_states
 
-    current = torch.cuda.current_stream(residual.device)
-    side.wait_stream(current)
-    residual.record_stream(side)
-    for mod in (self.pre_feedforward_layernorm, self.mlp, self.post_feedforward_layernorm_1):
-        for param in mod.parameters():
-            param.record_stream(side)
-    with torch.cuda.stream(side):
-        hidden_states_1 = self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(residual)))
-
     hidden_states_flat = residual.reshape(-1, residual.shape[-1])
     _, top_k_weights, top_k_index = self.router(hidden_states_flat)
     hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+
+    current = torch.cuda.current_stream(residual.device)
+    side.wait_stream(current)
+    residual.record_stream(side)
+    with torch.cuda.stream(side):
+        hidden_states_1 = self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(residual)))
+
     hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
     hidden_states_2 = hidden_states_2.reshape(residual.shape)
     hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
@@ -519,13 +576,12 @@ def _gemma4_decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    if cache is None and "past_key_values" in kwargs:
-        cache = kwargs.pop("past_key_values")
-    overlap_active = _can_overlap_mlp_ep(self, hidden_states)
-
     if uses_gemma4_fused_norms():
         reason = _decoder_norms_unfusable_reason(self, hidden_states)
         if reason is None:
+            past_kv = kwargs.pop("past_key_values", None)
+            if cache is None:
+                cache = past_kv
             return _fused_decoder_layer_body(
                 self,
                 hidden_states,
@@ -534,12 +590,15 @@ def _gemma4_decoder_layer_forward(
                 shared_kv_states,
                 position_ids,
                 cache,
-                overlap_mlp_ep=overlap_active,
+                overlap_mlp_ep=_can_overlap_mlp_ep(self, hidden_states, include_norms=False),
                 **kwargs,
             )
         _log_fallback("decoder_norms", reason)
 
-    if overlap_active:
+    if _can_overlap_mlp_ep(self, hidden_states, include_norms=True):
+        past_kv = kwargs.pop("past_key_values", None)
+        if cache is None:
+            cache = past_kv
         return _overlap_only_decoder_layer_body(
             self,
             hidden_states,
@@ -565,20 +624,23 @@ def _gemma4_decoder_layer_forward(
     )
 
 
-def _resolve_compute_dtype(model: nn.Module) -> torch.dtype:
-    cfg = text_config(getattr(model, "config", None))
-    for attr in ("dtype", "torch_dtype"):
-        val = getattr(cfg, attr, None)
-        if isinstance(val, torch.dtype) and val in _SUPPORTED_DTYPES:
-            return val
+def _resolve_compute_dtypes(model: nn.Module) -> tuple[torch.dtype, ...]:
+    dtypes: list[torch.dtype] = []
     if torch.is_autocast_enabled("cuda"):
         dt = torch.get_autocast_dtype("cuda")
         if dt in _SUPPORTED_DTYPES:
-            return dt
+            dtypes.append(dt)
     for param in model.parameters():
         if param.dtype in _SUPPORTED_DTYPES:
-            return param.dtype
-    return torch.bfloat16
+            if param.dtype not in dtypes:
+                dtypes.append(param.dtype)
+            break
+    cfg = text_config(getattr(model, "config", None))
+    for attr in ("dtype", "torch_dtype"):
+        val = getattr(cfg, attr, None)
+        if isinstance(val, torch.dtype) and val in _SUPPORTED_DTYPES and val not in dtypes:
+            dtypes.append(val)
+    return tuple(dtypes) if dtypes else (torch.bfloat16,)
 
 
 def warm_gemma4_kernels(model: nn.Module) -> None:
@@ -594,103 +656,125 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
     device = next((p.device for p in model.parameters() if p.is_cuda), None)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    compute_dtype = _resolve_compute_dtype(model)
+    compute_dtypes = _resolve_compute_dtypes(model)
 
     if uses_gemma4_fused_rope() and attns:
-        seen_rope: set[tuple[int, int, bool, float, torch.dtype, bool]] = set()
-        for attn in attns:
-            rot_half = gemma4_rot_half(attn)
-            if rot_half is None:
-                continue
-            w_dtype = attn.q_norm.weight.dtype if attn.q_norm.weight.dtype in _SUPPORTED_DTYPES else compute_dtype
-            q_grad = bool(attn.q_norm.weight.requires_grad)
-            q_key = (attn.head_dim, rot_half, False, attn.q_norm.eps, w_dtype, q_grad)
-            if q_key not in seen_rope:
-                seen_rope.add(q_key)
-                warm_gemma4_rope_kernels(
-                    device,
-                    compute_dtype,
-                    w_dtype,
-                    ((1, attn.head_dim, rot_half, False, attn.q_norm.eps),),
-                    weight_requires_grad=q_grad,
-                )
-            if not attn.is_kv_shared_layer and attn.v_proj is None and attn.k_norm.eps == attn.v_norm.eps:
-                kw_dtype = attn.k_norm.weight.dtype if attn.k_norm.weight.dtype in _SUPPORTED_DTYPES else compute_dtype
-                k_grad = bool(attn.k_norm.weight.requires_grad)
-                kv_key = (attn.head_dim, rot_half, True, attn.k_norm.eps, kw_dtype, k_grad)
-                if kv_key not in seen_rope:
-                    seen_rope.add(kv_key)
-                    warm_gemma4_rope_kernels(
-                        device,
-                        compute_dtype,
-                        kw_dtype,
-                        ((1, attn.head_dim, rot_half, True, attn.k_norm.eps),),
-                        weight_requires_grad=k_grad,
-                    )
+        seen_rope: set[tuple[int, int, bool, float, torch.dtype, torch.dtype, bool]] = set()
+        for compute_dtype in compute_dtypes:
+            for attn in attns:
+                rot_half = gemma4_rot_half(attn)
+                if rot_half is None:
+                    continue
+                q_wdtypes = {compute_dtype}
+                if attn.q_norm.weight.dtype in _SUPPORTED_DTYPES:
+                    q_wdtypes.add(attn.q_norm.weight.dtype)
+                if not attn.is_kv_shared_layer and attn.k_norm.weight.dtype in _SUPPORTED_DTYPES:
+                    q_wdtypes.add(attn.k_norm.weight.dtype)
+                for w_dtype in q_wdtypes:
+                    for w_grad in (True, False):
+                        q_key = (attn.head_dim, rot_half, False, attn.q_norm.eps, compute_dtype, w_dtype, w_grad)
+                        if q_key not in seen_rope:
+                            seen_rope.add(q_key)
+                            warm_gemma4_rope_kernels(
+                                device,
+                                compute_dtype,
+                                w_dtype,
+                                ((1, attn.head_dim, rot_half, False, attn.q_norm.eps),),
+                                weight_requires_grad=w_grad,
+                            )
+                if not attn.is_kv_shared_layer and attn.v_proj is None and attn.k_norm.eps == attn.v_norm.eps:
+                    k_wdtypes = {compute_dtype}
+                    if attn.k_norm.weight.dtype in _SUPPORTED_DTYPES:
+                        k_wdtypes.add(attn.k_norm.weight.dtype)
+                    for kw_dtype in k_wdtypes:
+                        for k_grad in (True, False):
+                            kv_key = (attn.head_dim, rot_half, True, attn.k_norm.eps, compute_dtype, kw_dtype, k_grad)
+                            if kv_key not in seen_rope:
+                                seen_rope.add(kv_key)
+                                warm_gemma4_rope_kernels(
+                                    device,
+                                    compute_dtype,
+                                    kw_dtype,
+                                    ((1, attn.head_dim, rot_half, True, attn.k_norm.eps),),
+                                    weight_requires_grad=k_grad,
+                                )
 
     if uses_gemma4_fused_router() and routers:
-        seen_router: set[tuple[int, int, int, float, torch.dtype, torch.dtype, bool, bool]] = set()
-        for router in routers:
-            num_experts = router.config.num_experts
-            top_k = router.config.top_k_experts
-            if num_experts > _MAX_FUSED_EXPERTS:
-                continue
-            s_dtype = router.scale.dtype if router.scale.dtype in _SUPPORTED_DTYPES else compute_dtype
-            p_dtype = (
-                router.per_expert_scale.dtype if router.per_expert_scale.dtype in _SUPPORTED_DTYPES else compute_dtype
-            )
-            r_key = (
-                router.hidden_size,
-                num_experts,
-                top_k,
-                router.norm.eps,
-                s_dtype,
-                p_dtype,
-                bool(router.scale.requires_grad),
-                bool(router.per_expert_scale.requires_grad),
-            )
-            if r_key not in seen_router:
-                seen_router.add(r_key)
-                warm_gemma4_router_kernels(
-                    device,
-                    compute_dtype,
-                    s_dtype,
-                    p_dtype,
-                    router.hidden_size,
-                    num_experts,
-                    top_k,
-                    router.norm.eps,
-                    scale_requires_grad=bool(router.scale.requires_grad),
-                    pes_requires_grad=bool(router.per_expert_scale.requires_grad),
-                )
+        seen_router: set[tuple[int, int, int, float, torch.dtype, torch.dtype, torch.dtype, bool]] = set()
+        for compute_dtype in compute_dtypes:
+            for router in routers:
+                num_experts = router.config.num_experts
+                top_k = router.config.top_k_experts
+                if num_experts > _MAX_FUSED_EXPERTS:
+                    continue
+                s_dtype = router.scale.dtype if router.scale.dtype in _SUPPORTED_DTYPES else compute_dtype
+                p_dtypes = {compute_dtype}
+                if router.per_expert_scale.dtype in _SUPPORTED_DTYPES:
+                    p_dtypes.add(router.per_expert_scale.dtype)
+                for p_dtype in p_dtypes:
+                    for grad_flag in (True, False):
+                        r_key = (
+                            router.hidden_size,
+                            num_experts,
+                            top_k,
+                            router.norm.eps,
+                            compute_dtype,
+                            s_dtype,
+                            p_dtype,
+                            grad_flag,
+                        )
+                        if r_key not in seen_router:
+                            seen_router.add(r_key)
+                            warm_gemma4_router_kernels(
+                                device,
+                                compute_dtype,
+                                s_dtype,
+                                p_dtype,
+                                router.hidden_size,
+                                num_experts,
+                                top_k,
+                                router.norm.eps,
+                                scale_requires_grad=grad_flag,
+                                pes_requires_grad=grad_flag,
+                            )
 
     if uses_gemma4_fused_norms() and layers:
-        seen_norms: set[tuple[int, float, torch.dtype, torch.dtype, bool]] = set()
-        for layer in layers:
-            if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
-                continue
-            hidden_size = layer.hidden_size
-            if hidden_size > _MAX_FUSED_HIDDEN:
-                continue
-            w_dtype = (
-                layer.input_layernorm.weight.dtype
-                if layer.input_layernorm.weight.dtype in _SUPPORTED_DTYPES
-                else compute_dtype
-            )
-            l_dtype = layer.layer_scalar.dtype if layer.layer_scalar.dtype in _SUPPORTED_DTYPES else compute_dtype
-            w_grad = bool(layer.input_layernorm.weight.requires_grad)
-            n_key = (hidden_size, layer.input_layernorm.eps, w_dtype, l_dtype, w_grad)
-            if n_key not in seen_norms:
-                seen_norms.add(n_key)
-                warm_gemma4_norm_kernels(
-                    device,
-                    compute_dtype,
-                    w_dtype,
-                    l_dtype,
-                    hidden_size,
-                    layer.input_layernorm.eps,
-                    weights_require_grad=w_grad,
-                )
+        router_fused = uses_gemma4_fused_router()
+        seen_norms: set[tuple[int, float, torch.dtype, torch.dtype, torch.dtype, bool, bool]] = set()
+        for compute_dtype in compute_dtypes:
+            for layer in layers:
+                if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
+                    continue
+                hidden_size = layer.hidden_size
+                if hidden_size > _MAX_FUSED_HIDDEN:
+                    continue
+                w_dtypes = {compute_dtype}
+                if layer.input_layernorm.weight.dtype in _SUPPORTED_DTYPES:
+                    w_dtypes.add(layer.input_layernorm.weight.dtype)
+                l_dtype = layer.layer_scalar.dtype if layer.layer_scalar.dtype in _SUPPORTED_DTYPES else compute_dtype
+                for w_dtype in w_dtypes:
+                    for w_grad in (True, False):
+                        n_key = (
+                            hidden_size,
+                            layer.input_layernorm.eps,
+                            compute_dtype,
+                            w_dtype,
+                            l_dtype,
+                            w_grad,
+                            router_fused,
+                        )
+                        if n_key not in seen_norms:
+                            seen_norms.add(n_key)
+                            warm_gemma4_norm_kernels(
+                                device,
+                                compute_dtype,
+                                w_dtype,
+                                l_dtype,
+                                hidden_size,
+                                layer.input_layernorm.eps,
+                                weights_require_grad=w_grad,
+                                warm_router_branch=router_fused,
+                            )
 
 
 def apply_gemma4_patches() -> None:

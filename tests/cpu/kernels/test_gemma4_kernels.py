@@ -37,47 +37,60 @@ def check_rel(label, got, ref, tol):
 torch.manual_seed(0)
 
 # 1. Direct kernel parity vs fp64 (sliding D=256 rot=128, global D=512 rot=64, broadcast cos, mixed fp32 weight)
+# For bf16 cases, Triton's CPU interpreter truncates fp32->bf16 rather than RTNE; we therefore also run the kernel in
+# fp32 on bf16-valued inputs and apply PyTorch RTNE rounding at a tight 3e-3 bound (real bf16 coverage runs on GPU).
 cases = [
     ("sliding_fp32", 2, 7, 4, 256, 128, torch.float32, torch.float32, False, 1e-5),
-    ("sliding_bf16", 2, 7, 4, 256, 128, torch.bfloat16, torch.bfloat16, False, 1.5e-2),
+    ("sliding_bf16_rtne", 2, 7, 4, 256, 128, torch.bfloat16, torch.bfloat16, False, 3e-3),
     ("global_fp32", 2, 7, 2, 512, 64, torch.float32, torch.float32, False, 1e-5),
-    ("global_bf16", 2, 7, 2, 512, 64, torch.bfloat16, torch.bfloat16, False, 1.5e-2),
-    ("bcast_cos_bf16", 3, 5, 2, 512, 64, torch.bfloat16, torch.bfloat16, True, 1.5e-2),
-    ("mixed_w_fp32", 2, 5, 2, 512, 64, torch.bfloat16, torch.float32, False, 1.5e-2),
+    ("global_bf16_rtne", 2, 7, 2, 512, 64, torch.bfloat16, torch.bfloat16, False, 3e-3),
+    ("bcast_cos_bf16_rtne", 3, 5, 2, 512, 64, torch.bfloat16, torch.bfloat16, True, 3e-3),
+    ("mixed_w_fp32_rtne", 2, 5, 2, 512, 64, torch.bfloat16, torch.float32, False, 3e-3),
 ]
 eps = 1e-6
 for name, b, s, h, d, rot_half, dtype, w_dtype, bcast_cos, tol in cases:
-    x = torch.randn(b, s, h, d, dtype=dtype, requires_grad=True)
-    w = (1.0 + 0.2 * torch.randn(d, dtype=w_dtype)).detach().requires_grad_(True)
+    rtne = dtype == torch.bfloat16
+    x_raw = torch.randn(b, s, h, d, dtype=dtype)
+    w_raw = 1.0 + 0.2 * torch.randn(d, dtype=w_dtype)
     cb = 1 if bcast_cos else b
     freqs = torch.randn(cb, s, d // 2, dtype=torch.float32)
     if rot_half < d // 2:
         freqs[..., rot_half:] = 0.0
     emb = torch.cat((freqs, freqs), dim=-1)
-    cos = emb.cos().to(dtype)
-    sin = emb.sin().to(dtype)
+    cos_raw = emb.cos().to(dtype)
+    sin_raw = emb.sin().to(dtype)
 
-    x64 = x.detach().double().requires_grad_(True)
-    w64 = w.detach().double().requires_grad_(True)
-    c64 = cos.double().unsqueeze(2)
-    s64 = sin.double().unsqueeze(2)
+    x = (x_raw.float() if rtne else x_raw).detach().requires_grad_(True)
+    w = (w_raw.float() if rtne and w_dtype == torch.bfloat16 else w_raw).detach().requires_grad_(True)
+    cos = cos_raw.float() if rtne else cos_raw
+    sin = sin_raw.float() if rtne else sin_raw
+
+    x64 = x_raw.detach().double().requires_grad_(True)
+    w64 = w_raw.detach().double().requires_grad_(True)
+    c64 = cos_raw.double().unsqueeze(2)
+    s64 = sin_raw.double().unsqueeze(2)
     rstd64 = torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + eps)
     v_ref = (x64 * rstd64).transpose(1, 2)
     u64 = x64 * rstd64 * w64
     rot_u = torch.cat((-u64[..., d // 2 :], u64[..., : d // 2]), dim=-1)
     k_ref = (u64 * c64 + rot_u * s64).transpose(1, 2)
 
-    gk = torch.randn_like(k_ref, dtype=dtype)
-    gv = torch.randn_like(v_ref, dtype=dtype)
+    gk_raw = torch.randn_like(k_ref, dtype=dtype)
+    gv_raw = torch.randn_like(v_ref, dtype=dtype)
+    gk = gk_raw.float() if rtne else gk_raw
+    gv = gv_raw.float() if rtne else gv_raw
+
+    def _round_out(t, target_dtype):
+        return t.to(target_dtype) if rtne else t
 
     y = gemma4_qk_norm_rope(x, w, cos, sin, eps, rot_half)
     if not y.is_contiguous():
         findings.append(f"{{name}}: qk output not contiguous")
     dx, dw = torch.autograd.grad(y, (x, w), gk)
-    dx_r, dw_r = torch.autograd.grad(k_ref, (x64, w64), gk.double(), retain_graph=True)
-    check_rel(f"{{name}}.qk.y", y, k_ref, tol)
-    check_rel(f"{{name}}.qk.dx", dx, dx_r, tol)
-    check_rel(f"{{name}}.qk.dw", dw, dw_r, tol)
+    dx_r, dw_r = torch.autograd.grad(k_ref, (x64, w64), gk_raw.double(), retain_graph=True)
+    check_rel(f"{{name}}.qk.y", _round_out(y, dtype), k_ref, tol)
+    check_rel(f"{{name}}.qk.dx", _round_out(dx, dtype), dx_r, tol)
+    check_rel(f"{{name}}.qk.dw", _round_out(dw, w_dtype), dw_r, tol)
 
     # Bitwise repeatability on deterministic reduction
     y_rep = gemma4_qk_norm_rope(x, w, cos, sin, eps, rot_half)
@@ -92,21 +105,33 @@ for name, b, s, h, d, rot_half, dtype, w_dtype, bcast_cos, tol in cases:
     if not torch.equal(dx_f, dx):
         findings.append(f"{{name}}: frozen-weight dx differs from trained-weight dx")
 
-    # Shared-KV k_eq_v kernel
+    # Shared-KV k_eq_v kernel (both outputs, plus v-only grad_k=None and k-only grad_v=None)
     k_out, v_out = gemma4_keqv_norm_rope(x, w, cos, sin, eps, rot_half)
     dx_kv, dw_kv = torch.autograd.grad((k_out, v_out), (x, w), (gk, gv))
-    dx_kv_r, dw_kv_r = torch.autograd.grad((k_ref, v_ref), (x64, w64), (gk.double(), gv.double()), retain_graph=True)
-    check_rel(f"{{name}}.keqv.k", k_out, k_ref, tol)
-    check_rel(f"{{name}}.keqv.v", v_out, v_ref, tol)
-    check_rel(f"{{name}}.keqv.dx", dx_kv, dx_kv_r, tol)
-    check_rel(f"{{name}}.keqv.dw", dw_kv, dw_kv_r, tol)
+    dx_kv_r, dw_kv_r = torch.autograd.grad((k_ref, v_ref), (x64, w64), (gk_raw.double(), gv_raw.double()), retain_graph=True)
+    check_rel(f"{{name}}.keqv.k", _round_out(k_out, dtype), k_ref, tol)
+    check_rel(f"{{name}}.keqv.v", _round_out(v_out, dtype), v_ref, tol)
+    check_rel(f"{{name}}.keqv.dx", _round_out(dx_kv, dtype), dx_kv_r, tol)
+    check_rel(f"{{name}}.keqv.dw", _round_out(dw_kv, w_dtype), dw_kv_r, tol)
+
+    k_vonly, v_vonly = gemma4_keqv_norm_rope(x, w, cos, sin, eps, rot_half)
+    dx_vo, dw_vo = torch.autograd.grad(v_vonly, (x, w), gv, allow_unused=True)
+    if dw_vo is not None:
+        findings.append(f"{{name}}.keqv.v_only: expected dw is None when grad_k=None")
+    (dx_vo_r,) = torch.autograd.grad(v_ref, (x64,), gv_raw.double(), retain_graph=True)
+    check_rel(f"{{name}}.keqv.v_only.dx", _round_out(dx_vo, dtype), dx_vo_r, tol)
+
+    k_konly, _ = gemma4_keqv_norm_rope(x, w, cos, sin, eps, rot_half)
+    dx_ko, dw_ko = torch.autograd.grad(k_konly, (x, w), gk)
+    check_rel(f"{{name}}.keqv.k_only.dx", _round_out(dx_ko, dtype), dx_r, tol)
+    check_rel(f"{{name}}.keqv.k_only.dw", _round_out(dw_ko, w_dtype), dw_r, tol)
 
     # Weightless v_norm transpose kernel
     v_only = gemma4_v_norm_transpose(x, eps)
     (dx_v,) = torch.autograd.grad(v_only, (x,), gv)
-    (dx_v_r,) = torch.autograd.grad(v_ref, (x64,), gv.double())
-    check_rel(f"{{name}}.vnorm.v", v_only, v_ref, tol)
-    check_rel(f"{{name}}.vnorm.dx", dx_v, dx_v_r, tol)
+    (dx_v_r,) = torch.autograd.grad(v_ref, (x64,), gv_raw.double())
+    check_rel(f"{{name}}.vnorm.v", _round_out(v_only, dtype), v_ref, tol)
+    check_rel(f"{{name}}.vnorm.dx", _round_out(dx_v, dtype), dx_v_r, tol)
 
 # 2. Empty sequence guard (zero-token forward + backward)
 x_empty = torch.empty(1, 0, 2, 64, dtype=torch.float32, requires_grad=True)
@@ -180,14 +205,20 @@ torch.manual_seed(7)
 for name, n, h, e, k, dtype, tol in [
     ("small_fp32", 19, 128, 32, 4, torch.float32, 1e-5),
     ("gemma4_fp32", 17, 2816, 128, 8, torch.float32, 1e-5),
-    ("gemma4_bf16", 17, 2816, 128, 8, torch.bfloat16, 2e-2),
+    ("gemma4_bf16_rtne", 17, 2816, 128, 8, torch.bfloat16, 3e-3),
 ]:
     eps = 1e-6
     root_s = h ** -0.5
-    x = torch.randn(n, h, dtype=dtype, requires_grad=True)
-    scale = (1.0 + 0.1 * torch.randn(h, dtype=dtype)).detach().requires_grad_(True)
-    proj_w = (0.02 * torch.randn(e, h, dtype=dtype)).detach().requires_grad_(True)
-    pes = (1.0 + 0.2 * torch.randn(e, dtype=dtype)).detach().requires_grad_(True)
+    rtne = dtype == torch.bfloat16
+    x_raw = torch.randn(n, h, dtype=dtype)
+    scale_raw = 1.0 + 0.1 * torch.randn(h, dtype=dtype)
+    proj_w_raw = 0.02 * torch.randn(e, h, dtype=dtype)
+    pes_raw = 1.0 + 0.2 * torch.randn(e, dtype=dtype)
+
+    x = (x_raw.float() if rtne else x_raw).detach().requires_grad_(True)
+    scale = (scale_raw.float() if rtne else scale_raw).detach().requires_grad_(True)
+    proj_w = (proj_w_raw.float() if rtne else proj_w_raw).detach().requires_grad_(True)
+    pes = (pes_raw.float() if rtne else pes_raw).detach().requires_grad_(True)
 
     xs = gemma4_router_norm_scale(x, scale, root_s, eps)
     logits = F.linear(xs, proj_w)
@@ -196,8 +227,12 @@ for name, n, h, e, k, dtype, tol in [
     gw = torch.randn_like(weights)
     gp = torch.randn_like(probs)
 
-    # Grad through top_k_weights only (normal decoder-layer path)
+    # Grad through top_k_weights only (normal decoder-layer path; grad_probs=None with set_materialize_grads(False))
     dx1, ds1, dpw1, dpes1 = torch.autograd.grad(weights, (x, scale, proj_w, pes), gw, retain_graph=True)
+    # Grad through router_probabilities only (grad_weights=None -> dpes must be None)
+    dx_p, dpes_p = torch.autograd.grad(probs, (x, pes), gp, retain_graph=True, allow_unused=True)
+    if dpes_p is not None:
+        findings.append(f"{{name}}: expected dpes is None when grad_weights=None")
     # Grad through BOTH router_probabilities and top_k_weights
     dx2, ds2, dpw2, dpes2 = torch.autograd.grad((probs, weights), (x, scale, proj_w, pes), (gp, gw))
 
@@ -215,10 +250,10 @@ for name, n, h, e, k, dtype, tol in [
         findings.append(f"{{name}}: router kernels not bitwise repeatable")
 
     # fp64 reference using same topk indices
-    x64 = x.detach().double().requires_grad_(True)
-    s64 = scale.detach().double().requires_grad_(True)
-    pw64 = proj_w.detach().double().requires_grad_(True)
-    pes64 = pes.detach().double().requires_grad_(True)
+    x64 = x_raw.detach().double().requires_grad_(True)
+    s64 = scale_raw.detach().double().requires_grad_(True)
+    pw64 = proj_w_raw.detach().double().requires_grad_(True)
+    pes64 = pes_raw.detach().double().requires_grad_(True)
     rstd64 = torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + eps)
     logits64 = F.linear(x64 * rstd64 * s64 * root_s, pw64)
     probs64 = F.softmax(logits64, dim=-1)
@@ -226,16 +261,21 @@ for name, n, h, e, k, dtype, tol in [
     w64 = (tk_vals64 / tk_vals64.sum(-1, keepdim=True)) * pes64[idx]
 
     dx1_r, ds1_r, dpw1_r, dpes1_r = torch.autograd.grad(w64, (x64, s64, pw64, pes64), gw.double(), retain_graph=True)
+    (dx_p_r,) = torch.autograd.grad(probs64, (x64,), gp.double(), retain_graph=True)
     dx2_r, ds2_r, dpw2_r, dpes2_r = torch.autograd.grad((probs64, w64), (x64, s64, pw64, pes64), (gp.double(), gw.double()))
+
+    def _round_r(t):
+        return t.to(dtype) if rtne else t
 
     check_rel(f"{{name}}.probs", probs, probs64, tol)
     check_rel(f"{{name}}.weights", weights, w64, tol)
-    check_rel(f"{{name}}.w_only.dx", dx1, dx1_r, tol)
-    check_rel(f"{{name}}.w_only.ds", ds1, ds1_r, tol)
-    check_rel(f"{{name}}.w_only.dpw", dpw1, dpw1_r, tol)
-    check_rel(f"{{name}}.w_only.dpes", dpes1, dpes1_r, tol)
-    check_rel(f"{{name}}.both.dx", dx2, dx2_r, tol)
-    check_rel(f"{{name}}.both.dpes", dpes2, dpes2_r, tol)
+    check_rel(f"{{name}}.w_only.dx", _round_r(dx1), dx1_r, tol)
+    check_rel(f"{{name}}.w_only.ds", _round_r(ds1), ds1_r, tol)
+    check_rel(f"{{name}}.w_only.dpw", _round_r(dpw1), dpw1_r, tol)
+    check_rel(f"{{name}}.w_only.dpes", _round_r(dpes1), dpes1_r, tol)
+    check_rel(f"{{name}}.p_only.dx", _round_r(dx_p), dx_p_r, tol)
+    check_rel(f"{{name}}.both.dx", _round_r(dx2), dx2_r, tol)
+    check_rel(f"{{name}}.both.dpes", _round_r(dpes2), dpes2_r, tol)
 
     # Frozen parameter path (COMPUTE_DSCALE=False, COMPUTE_DPES=False)
     xs_f = gemma4_router_norm_scale(x, scale.detach(), root_s, eps)
@@ -311,33 +351,46 @@ eps = 1e-6
 for name, b, s, h, dtype, tol in [
     ("small_fp32", 2, 5, 128, torch.float32, 1e-5),
     ("gemma4_fp32", 2, 5, 2816, torch.float32, 1e-5),
-    ("gemma4_bf16", 2, 5, 2816, torch.bfloat16, 1.5e-2),
+    ("gemma4_bf16_rtne", 2, 5, 2816, torch.bfloat16, 3e-3),
 ]:
     root_s = h ** -0.5
-    res = torch.randn(b, s, h, dtype=dtype, requires_grad=True)
-    attn = torch.randn(b, s, h, dtype=dtype, requires_grad=True)
-    mlp = torch.randn(b, s, h, dtype=dtype, requires_grad=True)
-    moe = torch.randn(b, s, h, dtype=dtype, requires_grad=True)
-    ws = [(1.0 + 0.15 * torch.randn(h, dtype=dtype)).detach().requires_grad_(True) for _ in range(8)]
-    lscale = torch.tensor([0.85], dtype=dtype)
+    rtne = dtype == torch.bfloat16
+    res_raw = torch.randn(b, s, h, dtype=dtype)
+    attn_raw = torch.randn(b, s, h, dtype=dtype)
+    mlp_raw = torch.randn(b, s, h, dtype=dtype)
+    moe_raw = torch.randn(b, s, h, dtype=dtype)
+    ws_raw = [1.0 + 0.15 * torch.randn(h, dtype=dtype) for _ in range(8)]
+    lscale_raw = torch.tensor([0.85], dtype=dtype)
+
+    res = (res_raw.float() if rtne else res_raw).detach().requires_grad_(True)
+    attn = (attn_raw.float() if rtne else attn_raw).detach().requires_grad_(True)
+    mlp = (mlp_raw.float() if rtne else mlp_raw).detach().requires_grad_(True)
+    moe = (moe_raw.float() if rtne else moe_raw).detach().requires_grad_(True)
+    ws = [(w.float() if rtne else w).detach().requires_grad_(True) for w in ws_raw]
+    lscale = lscale_raw.float() if rtne else lscale_raw
+
+    def _round_n(t):
+        return t.to(dtype) if rtne else t
 
     # Kernel A: gemma4_rmsnorm
     ya = gemma4_rmsnorm(res, ws[0], eps)
-    ga = torch.randn_like(ya)
+    ga_raw = torch.randn_like(res_raw)
+    ga = ga_raw.float() if rtne else ga_raw
     dxa, dwa = torch.autograd.grad(ya, (res, ws[0]), ga)
-    r64 = res.detach().double().requires_grad_(True)
-    w0_64 = ws[0].detach().double().requires_grad_(True)
+    r64 = res_raw.detach().double().requires_grad_(True)
+    w0_64 = ws_raw[0].detach().double().requires_grad_(True)
     ya64 = rms64(r64, w0_64, eps)
-    dxa64, dwa64 = torch.autograd.grad(ya64, (r64, w0_64), ga.double())
-    check_rel(f"{{name}}.A.y", ya, ya64, tol)
-    check_rel(f"{{name}}.A.dx", dxa, dxa64, tol)
-    check_rel(f"{{name}}.A.dw", dwa, dwa64, tol)
+    dxa64, dwa64 = torch.autograd.grad(ya64, (r64, w0_64), ga_raw.double())
+    check_rel(f"{{name}}.A.y", _round_n(ya), ya64, tol)
+    check_rel(f"{{name}}.A.dx", _round_n(dxa), dxa64, tol)
+    check_rel(f"{{name}}.A.dw", _round_n(dwa), dwa64, tol)
 
     # Kernel B: gemma4_post_attn_split_pre_ffn
     res2, h_mlp, h_moe, h_router = gemma4_post_attn_split_pre_ffn(
         res, attn, ws[1], ws[2], ws[3], ws[4], root_s, eps
     )
-    gr2, gm1, gm2, grt = [torch.randn_like(t) for t in (res2, h_mlp, h_moe, h_router)]
+    gr2_raw, gm1_raw, gm2_raw, grt_raw = [torch.randn_like(t, dtype=dtype) for t in (res2, h_mlp, h_moe, h_router)]
+    gr2, gm1, gm2, grt = [g.float() if rtne else g for g in (gr2_raw, gm1_raw, gm2_raw, grt_raw)]
     gb = torch.autograd.grad((res2, h_mlp, h_moe, h_router), (res, attn, *ws[1:5]), (gr2, gm1, gm2, grt))
     # Bitwise repeatability
     res2_r, hm_r, he_r, hr_r = gemma4_post_attn_split_pre_ffn(
@@ -347,9 +400,9 @@ for name, b, s, h, dtype, tol in [
     if not (torch.equal(res2, res2_r) and all(torch.equal(a, b_) for a, b_ in zip(gb, gb_r, strict=True))):
         findings.append(f"{{name}}.B: not bitwise repeatable")
 
-    r64b = res.detach().double().requires_grad_(True)
-    a64b = attn.detach().double().requires_grad_(True)
-    w1_64, w2_64, w3_64, w4_64 = [w.detach().double().requires_grad_(True) for w in ws[1:5]]
+    r64b = res_raw.detach().double().requires_grad_(True)
+    a64b = attn_raw.detach().double().requires_grad_(True)
+    w1_64, w2_64, w3_64, w4_64 = [w.detach().double().requires_grad_(True) for w in ws_raw[1:5]]
     res2_64 = r64b + rms64(a64b, w1_64, eps)
     res2_flat = res2_64.reshape(-1, h)
     hm_64 = rms64(res2_64, w2_64, eps)
@@ -358,33 +411,71 @@ for name, b, s, h, dtype, tol in [
     gb64 = torch.autograd.grad(
         (res2_64, hm_64, he_64, hr_64),
         (r64b, a64b, w1_64, w2_64, w3_64, w4_64),
-        (gr2.double(), gm1.double(), gm2.double(), grt.double()),
+        (gr2_raw.double(), gm1_raw.double(), gm2_raw.double(), grt_raw.double()),
+        retain_graph=True,
     )
     for k, (got, ref) in enumerate(zip((res2, h_mlp, h_moe, h_router), (res2_64, hm_64, he_64, hr_64), strict=True)):
-        check_rel(f"{{name}}.B.out_{{k}}", got, ref, tol)
+        check_rel(f"{{name}}.B.out_{{k}}", _round_n(got), ref, tol)
     for k, (got, ref) in enumerate(zip(gb, gb64, strict=True)):
-        check_rel(f"{{name}}.B.grad_{{k}}", got, ref, tol)
+        check_rel(f"{{name}}.B.grad_{{k}}", _round_n(got), ref, tol)
+
+    # Partial None-grad paths (set_materialize_grads(False)): d_router=None (FUSED_ROUTER=0) and d_res2-only.
+    r2_nr, hm_nr, he_nr, _ = gemma4_post_attn_split_pre_ffn(res, attn, ws[1], ws[2], ws[3], ws[4], root_s, eps)
+    gb_nr = torch.autograd.grad((r2_nr, hm_nr, he_nr), (res, attn, *ws[1:5]), (gr2, gm1, gm2), allow_unused=True)
+    if gb_nr[5] is not None:
+        findings.append(f"{{name}}.B.no_router: expected dw_r is None when d_router=None")
+    gb64_nr = torch.autograd.grad(
+        (res2_64, hm_64, he_64),
+        (r64b, a64b, w1_64, w2_64, w3_64),
+        (gr2_raw.double(), gm1_raw.double(), gm2_raw.double()),
+        retain_graph=True,
+    )
+    for k, (got, ref) in enumerate(zip(gb_nr[:5], gb64_nr, strict=True)):
+        check_rel(f"{{name}}.B.no_router.grad_{{k}}", _round_n(got), ref, tol)
+
+    r2_only, _, _, _ = gemma4_post_attn_split_pre_ffn(res, attn, ws[1], ws[2], ws[3], ws[4], root_s, eps)
+    gb_r2 = torch.autograd.grad(r2_only, (res, attn, *ws[1:5]), gr2, allow_unused=True)
+    if any(g is not None for g in gb_r2[3:]):
+        findings.append(f"{{name}}.B.res2_only: expected unused weight grads to be None")
+    gb64_r2 = torch.autograd.grad(res2_64, (r64b, a64b, w1_64), gr2_raw.double())
+    for k, (got, ref) in enumerate(zip(gb_r2[:3], gb64_r2, strict=True)):
+        check_rel(f"{{name}}.B.res2_only.grad_{{k}}", _round_n(got), ref, tol)
 
     # Kernel C: gemma4_post_ffn_sandwich
     yc = gemma4_post_ffn_sandwich(res, mlp, moe, ws[5], ws[6], ws[7], lscale, eps)
-    gc = torch.randn_like(yc)
+    gc_raw = torch.randn_like(res_raw)
+    gc = gc_raw.float() if rtne else gc_raw
     gc_grads = torch.autograd.grad(yc, (res, mlp, moe, *ws[5:8]), gc)
-    r64c = res.detach().double().requires_grad_(True)
-    m64c = mlp.detach().double().requires_grad_(True)
-    e64c = moe.detach().double().requires_grad_(True)
-    w5_64, w6_64, w7_64 = [w.detach().double().requires_grad_(True) for w in ws[5:8]]
+    r64c = res_raw.detach().double().requires_grad_(True)
+    m64c = mlp_raw.detach().double().requires_grad_(True)
+    e64c = moe_raw.detach().double().requires_grad_(True)
+    w5_64, w6_64, w7_64 = [w.detach().double().requires_grad_(True) for w in ws_raw[5:8]]
     comb64 = rms64(m64c, w5_64, eps) + rms64(e64c, w6_64, eps)
-    yc64 = (r64c + rms64(comb64, w7_64, eps)) * lscale.double()
-    gc64 = torch.autograd.grad(yc64, (r64c, m64c, e64c, w5_64, w6_64, w7_64), gc.double())
-    check_rel(f"{{name}}.C.y", yc, yc64, tol)
+    yc64 = (r64c + rms64(comb64, w7_64, eps)) * lscale_raw.double()
+    gc64 = torch.autograd.grad(yc64, (r64c, m64c, e64c, w5_64, w6_64, w7_64), gc_raw.double())
+    check_rel(f"{{name}}.C.y", _round_n(yc), yc64, tol)
     for k, (got, ref) in enumerate(zip(gc_grads, gc64, strict=True)):
-        check_rel(f"{{name}}.C.grad_{{k}}", got, ref, tol)
+        check_rel(f"{{name}}.C.grad_{{k}}", _round_n(got), ref, tol)
 
     # Frozen weights check (COMPUTE_DW=False)
     yc_f = gemma4_post_ffn_sandwich(res, mlp, moe, ws[5].detach(), ws[6].detach(), ws[7].detach(), lscale, eps)
     d_r_f, d_m_f, d_e_f = torch.autograd.grad(yc_f, (res, mlp, moe), gc)
     if not (torch.equal(d_r_f, gc_grads[0]) and torch.equal(d_m_f, gc_grads[1]) and torch.equal(d_e_f, gc_grads[2])):
         findings.append(f"{{name}}.C: frozen-weight input grads differ")
+
+# 1b. Mixed-dtype gradient preservation (residual fp32, branches bf16)
+res_mx = torch.randn(1, 3, 64, dtype=torch.float32, requires_grad=True)
+mlp_mx = torch.randn(1, 3, 64, dtype=torch.bfloat16, requires_grad=True)
+moe_mx = torch.randn(1, 3, 64, dtype=torch.float32, requires_grad=True)
+w_mx = [torch.ones(64, dtype=torch.bfloat16) for _ in range(4)]
+r2_mx, _, _, _ = gemma4_post_attn_split_pre_ffn(res_mx, mlp_mx, w_mx[0], w_mx[1], w_mx[2], w_mx[3], 64**-0.5, eps)
+dr_mx, da_mx = torch.autograd.grad(r2_mx.sum(), (res_mx, mlp_mx))
+if dr_mx.dtype != torch.float32 or da_mx.dtype != torch.bfloat16:
+    findings.append(f"mixed-dtype split grad dtypes wrong: {{dr_mx.dtype}}, {{da_mx.dtype}}")
+ys_mx = gemma4_post_ffn_sandwich(res_mx, mlp_mx, moe_mx, w_mx[0], w_mx[1], w_mx[2], torch.ones(1), eps)
+drs_mx, dm_mx, de_mx = torch.autograd.grad(ys_mx.sum(), (res_mx, mlp_mx, moe_mx))
+if drs_mx.dtype != torch.float32 or dm_mx.dtype != torch.bfloat16 or de_mx.dtype != torch.float32:
+    findings.append(f"mixed-dtype sandwich grad dtypes wrong: {{drs_mx.dtype}}, {{dm_mx.dtype}}, {{de_mx.dtype}}")
 
 # 2. Empty sequence guard
 x0 = torch.empty(1, 0, 64, dtype=torch.float32, requires_grad=True)
@@ -435,23 +526,27 @@ for layer_idx, ltype in enumerate(cfg.layer_types):
     g = torch.randn_like(out_ref)
     params = list(layer.parameters())
     grads_ref = torch.autograd.grad(out_ref, (hs_ref, *params), g, allow_unused=True)
-    out_fused = _fused_decoder_layer_body(
-        layer,
-        hs,
-        position_embeddings=pe,
-        attention_mask=None,
-        shared_kv_states={{}},
-        position_ids=pos_ids,
-        cache=None,
-        overlap_mlp_ep=False,
-    )
-    grads_fused = torch.autograd.grad(out_fused, (hs, *params), g, allow_unused=True)
-    check_rel(f"e2e_layer_{{ltype}}.out", out_fused, out_ref, 1e-4)
-    for p_idx, (gf, gr) in enumerate(zip(grads_fused, grads_ref, strict=True)):
-        if (gf is None) != (gr is None):
-            findings.append(f"e2e_layer_{{ltype}}.grad_{{p_idx}}: None mismatch")
-        elif gf is not None:
-            check_rel(f"e2e_layer_{{ltype}}.grad_{{p_idx}}", gf, gr, 1e-4)
+    for router_flag in ("1", "0"):
+        os.environ["HALO_GEMMA4_FUSED_ROUTER"] = router_flag
+        hs_run = hs.detach().clone().requires_grad_(True)
+        out_fused = _fused_decoder_layer_body(
+            layer,
+            hs_run,
+            position_embeddings=pe,
+            attention_mask=None,
+            shared_kv_states={{}},
+            position_ids=pos_ids,
+            cache=None,
+            overlap_mlp_ep=False,
+        )
+        grads_fused = torch.autograd.grad(out_fused, (hs_run, *params), g, allow_unused=True)
+        check_rel(f"e2e_layer_{{ltype}}[router={{router_flag}}].out", out_fused, out_ref, 1e-4)
+        for p_idx, (gf, gr) in enumerate(zip(grads_fused, grads_ref, strict=True)):
+            if (gf is None) != (gr is None):
+                findings.append(f"e2e_layer_{{ltype}}[router={{router_flag}}].grad_{{p_idx}}: None mismatch")
+            elif gf is not None:
+                check_rel(f"e2e_layer_{{ltype}}[router={{router_flag}}].grad_{{p_idx}}", gf, gr, 1e-4)
+    os.environ.pop("HALO_GEMMA4_FUSED_ROUTER", None)
 
 print({_MARKER!r} + "|".join(findings))
 """

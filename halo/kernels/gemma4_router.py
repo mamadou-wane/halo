@@ -5,14 +5,39 @@ multiplication, replacing PyTorch's atomic-contended indexing backward with a pe
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_MAX_PERSISTENT_CTAS = 256
 _RENORM_ROWS_PER_CTA = 16
+_sm_counts: dict[int, int] = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 8
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _sm_counts.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_counts[idx] = count
+    return count
+
+
+def _device_ctx(device: torch.device):
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
+def _norm_num_warps(block_h: int) -> int:
+    if block_h <= 1024:
+        return 4
+    if block_h <= 2048:
+        return 8
+    return 16
 
 
 @triton.jit
@@ -72,20 +97,20 @@ def _router_norm_scale_bwd_kernel(
     row = pid
     while row < num_rows:
         dy = tl.load(dy_ptr + row * stride_gr + offs, mask=valid, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
+        n = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32) * rstd
 
         if COMPUTE_DSCALE:
-            dscale_acc += dy * (x * rstd) * scalar_root_size
+            dscale_acc += dy * n
 
         g = dy * eff_scale
-        dot = tl.sum(g * x, axis=0) * inv_h
-        dx = (g - x * (rstd * rstd * dot)) * rstd
+        dot = tl.sum(g * n, axis=0) * inv_h
+        dx = (g - n * dot) * rstd
         tl.store(dx_ptr + row * stride_dxr + offs, dx.to(dx_dtype), mask=valid)
         row += num_programs
 
     if COMPUTE_DSCALE:
-        tl.store(partial_dscale_ptr + pid * HIDDEN + offs, dscale_acc, mask=valid)
+        tl.store(partial_dscale_ptr + pid * HIDDEN + offs, dscale_acc * scalar_root_size, mask=valid)
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -188,7 +213,7 @@ def _router_topk_scale_bwd_kernel(
             dot_w = tl.sum(d_norm_w * norm_w, axis=0)
             d_pk = tl.where(k_valid, (d_norm_w - dot_w) * inv_denom, 0.0)
 
-            match = (e_offs[:, None] == idx[None, :]) & k_valid[None, :]
+            match = (e_offs[:, None] == idx.to(tl.int32)[None, :]) & k_valid[None, :]
             d_p += tl.sum(tl.where(match, d_pk[None, :], 0.0), axis=1)
 
             if COMPUTE_DPES:
@@ -218,6 +243,8 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
         if x.ndim != 2:
             raise ValueError(f"expected 2D [N, H] tensor, got shape {tuple(x.shape)}")
         num_rows, hidden = x.shape
+        if hidden <= 0:
+            raise ValueError(f"hidden size must be positive, got {hidden}")
         if scale.shape != (hidden,):
             raise ValueError(f"scale must have shape ({hidden},), got {tuple(scale.shape)}")
         x = x if x.stride(-1) == 1 else x.contiguous()
@@ -227,19 +254,20 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
         out = torch.empty_like(x)
         rstd = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
         if num_rows > 0:
-            _router_norm_scale_fwd_kernel[(num_rows,)](
-                x,
-                scale,
-                out,
-                rstd,
-                x.stride(0),
-                out.stride(0),
-                scalar_root_size,
-                eps,
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                num_warps=4 if block_h <= 1024 else 8,
-            )
+            with _device_ctx(x.device):
+                _router_norm_scale_fwd_kernel[(num_rows,)](
+                    x,
+                    scale,
+                    out,
+                    rstd,
+                    x.stride(0),
+                    out.stride(0),
+                    scalar_root_size,
+                    eps,
+                    HIDDEN=hidden,
+                    BLOCK_H=block_h,
+                    num_warps=_norm_num_warps(block_h),
+                )
         ctx.save_for_backward(x, scale, rstd)
         ctx.scalar_root_size = scalar_root_size
         return out
@@ -258,30 +286,31 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
             return dx if ctx.needs_input_grad[0] else None, dscale, None, None
 
         grad_out = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
-        num_programs = min(num_rows, _MAX_PERSISTENT_CTAS)
+        num_programs = min(num_rows, _sm_count(x.device) * 2)
         partial_dscale = (
             torch.empty((num_programs, hidden), device=x.device, dtype=torch.float32)
             if compute_dscale
             else torch.empty((1,), device=x.device, dtype=torch.float32)
         )
-        _router_norm_scale_bwd_kernel[(num_programs,)](
-            grad_out,
-            x,
-            scale,
-            rstd,
-            dx,
-            partial_dscale,
-            grad_out.stride(0),
-            x.stride(0),
-            dx.stride(0),
-            num_rows,
-            num_programs,
-            ctx.scalar_root_size,
-            HIDDEN=hidden,
-            BLOCK_H=block_h,
-            COMPUTE_DSCALE=compute_dscale,
-            num_warps=4 if block_h <= 1024 else 8,
-        )
+        with _device_ctx(x.device):
+            _router_norm_scale_bwd_kernel[(num_programs,)](
+                grad_out,
+                x,
+                scale,
+                rstd,
+                dx,
+                partial_dscale,
+                grad_out.stride(0),
+                x.stride(0),
+                dx.stride(0),
+                num_rows,
+                num_programs,
+                ctx.scalar_root_size,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                COMPUTE_DSCALE=compute_dscale,
+                num_warps=_norm_num_warps(block_h),
+            )
         dscale = partial_dscale.sum(dim=0).to(scale.dtype) if compute_dscale else None
         return dx if ctx.needs_input_grad[0] else None, dscale, None, None
 
@@ -297,6 +326,8 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
         if logits.ndim != 2:
             raise ValueError(f"expected 2D [N, E] router logits, got shape {tuple(logits.shape)}")
         num_rows, num_experts = logits.shape
+        if num_experts <= 0:
+            raise ValueError(f"num_experts must be positive, got {num_experts}")
         if per_expert_scale.shape != (num_experts,):
             raise ValueError(f"per_expert_scale must have shape ({num_experts},), got {tuple(per_expert_scale.shape)}")
         if not (1 <= top_k <= num_experts):
@@ -311,21 +342,23 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
         block_k = triton.next_power_of_2(top_k)
 
         if num_rows > 0:
-            _router_renorm_scale_fwd_kernel[(triton.cdiv(num_rows, _RENORM_ROWS_PER_CTA),)](
-                topk_vals,
-                topk_idx,
-                per_expert_scale,
-                weights,
-                topk_vals.stride(0),
-                topk_idx.stride(0),
-                weights.stride(0),
-                num_rows,
-                ROWS=_RENORM_ROWS_PER_CTA,
-                TOP_K=top_k,
-                BLOCK_K=block_k,
-                num_warps=4,
-            )
+            with _device_ctx(logits.device):
+                _router_renorm_scale_fwd_kernel[(triton.cdiv(num_rows, _RENORM_ROWS_PER_CTA),)](
+                    topk_vals,
+                    topk_idx,
+                    per_expert_scale,
+                    weights,
+                    topk_vals.stride(0),
+                    topk_idx.stride(0),
+                    weights.stride(0),
+                    num_rows,
+                    ROWS=_RENORM_ROWS_PER_CTA,
+                    TOP_K=top_k,
+                    BLOCK_K=block_k,
+                    num_warps=2,
+                )
 
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(probs, topk_vals, topk_idx, per_expert_scale)
         ctx.logits_dtype = logits.dtype
         ctx.top_k = top_k
@@ -362,7 +395,7 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
         )
 
         d_logits = torch.empty((num_rows, num_experts), device=probs.device, dtype=ctx.logits_dtype)
-        num_programs = min(num_rows, _MAX_PERSISTENT_CTAS)
+        num_programs = min(num_rows, _sm_count(probs.device) * 8)
         partial_dpes = (
             torch.empty((num_programs, num_experts), device=probs.device, dtype=torch.float32)
             if compute_dpes
@@ -371,32 +404,33 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
         block_e = triton.next_power_of_2(num_experts)
         block_k = triton.next_power_of_2(top_k)
 
-        _router_topk_scale_bwd_kernel[(num_programs,)](
-            grad_weights_t,
-            grad_probs_t,
-            probs,
-            topk_vals,
-            topk_idx,
-            per_expert_scale,
-            d_logits,
-            partial_dpes,
-            grad_weights_t.stride(0) if has_d_weights else 0,
-            grad_probs_t.stride(0) if has_d_probs else 0,
-            probs.stride(0),
-            topk_vals.stride(0),
-            topk_idx.stride(0),
-            d_logits.stride(0),
-            num_rows,
-            num_programs,
-            NUM_EXPERTS=num_experts,
-            BLOCK_E=block_e,
-            TOP_K=top_k,
-            BLOCK_K=block_k,
-            HAS_D_PROBS=has_d_probs,
-            HAS_D_WEIGHTS=has_d_weights,
-            COMPUTE_DPES=compute_dpes,
-            num_warps=4 if block_e <= 256 else 8,
-        )
+        with _device_ctx(probs.device):
+            _router_topk_scale_bwd_kernel[(num_programs,)](
+                grad_weights_t,
+                grad_probs_t,
+                probs,
+                topk_vals,
+                topk_idx,
+                per_expert_scale,
+                d_logits,
+                partial_dpes,
+                grad_weights_t.stride(0) if has_d_weights else 0,
+                grad_probs_t.stride(0) if has_d_probs else 0,
+                probs.stride(0),
+                topk_vals.stride(0),
+                topk_idx.stride(0),
+                d_logits.stride(0),
+                num_rows,
+                num_programs,
+                NUM_EXPERTS=num_experts,
+                BLOCK_E=block_e,
+                TOP_K=top_k,
+                BLOCK_K=block_k,
+                HAS_D_PROBS=has_d_probs,
+                HAS_D_WEIGHTS=has_d_weights,
+                COMPUTE_DPES=compute_dpes,
+                num_warps=1 if block_e <= 256 else 4,
+            )
         d_pes = partial_dpes.sum(dim=0).to(per_expert_scale.dtype) if compute_dpes else None
         return d_logits if ctx.needs_input_grad[0] else None, d_pes, None
 
