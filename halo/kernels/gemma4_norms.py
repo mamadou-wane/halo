@@ -62,7 +62,7 @@ def _gemma4_rmsnorm_fwd_kernel(
 
     x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / HIDDEN + eps))
+    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(x * x, axis=0), HIDDEN) + eps))
     tl.store(rstd_ptr + row, rstd)
     y = (x * rstd) * w
     tl.store(out_ptr + row * stride_or + offs, y.to(out_ptr.dtype.element_ty), mask=valid)
@@ -144,7 +144,7 @@ def _post_attn_split_pre_ffn_fwd_kernel(
     attn = tl.load(attn_ptr + row * stride_attn + offs, mask=valid, other=0.0).to(tl.float32)
     w_pa = tl.load(w_pa_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-    rstd_a = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(attn * attn, axis=0) / HIDDEN + eps))
+    rstd_a = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(attn * attn, axis=0), HIDDEN) + eps))
     tl.store(rstd_attn_ptr + row, rstd_a)
 
     # Match stock intermediate out_dtype roundings: post_attention_layernorm(attn), then residual + normed.
@@ -154,7 +154,7 @@ def _post_attn_split_pre_ffn_fwd_kernel(
     tl.store(res2_ptr + row_off + offs, res2_val, mask=valid)
 
     res2_f = res2_val.to(tl.float32)
-    rstd_r = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(res2_f * res2_f, axis=0) / HIDDEN + eps))
+    rstd_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(res2_f * res2_f, axis=0), HIDDEN) + eps))
     tl.store(rstd_res2_ptr + row, rstd_r)
 
     n_res2 = res2_f * rstd_r
@@ -317,18 +317,18 @@ def _post_ffn_sandwich_fwd_kernel(
 
     mlp = tl.load(mlp_ptr + row * stride_mlp + offs, mask=valid, other=0.0).to(tl.float32)
     w_ff1 = tl.load(w_ff1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    r1 = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(mlp * mlp, axis=0) / HIDDEN + eps))
+    r1 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(mlp * mlp, axis=0), HIDDEN) + eps))
     tl.store(rstd1_ptr + row, r1)
     h1 = ((mlp * r1) * w_ff1).to(out_dtype).to(tl.float32)
 
     moe = tl.load(moe_ptr + row * stride_moe + offs, mask=valid, other=0.0).to(tl.float32)
     w_ff2 = tl.load(w_ff2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    r2 = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(moe * moe, axis=0) / HIDDEN + eps))
+    r2 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(moe * moe, axis=0), HIDDEN) + eps))
     tl.store(rstd2_ptr + row, r2)
     h2 = ((moe * r2) * w_ff2).to(out_dtype).to(tl.float32)
 
     comb = (h1 + h2).to(out_dtype).to(tl.float32)
-    rc = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(comb * comb, axis=0) / HIDDEN + eps))
+    rc = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(comb * comb, axis=0), HIDDEN) + eps))
     tl.store(rstdc_ptr + row, rc)
 
     w_ff = tl.load(w_ff_ptr + offs, mask=valid, other=0.0).to(tl.float32)

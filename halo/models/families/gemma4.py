@@ -214,8 +214,8 @@ def _attention_unfusable_reason(
     dev = hidden_states.device
     if cos.device != dev or sin.device != dev:
         return "cos/sin on different device than hidden_states"
-    if cos.dtype != sin.dtype:
-        return f"mismatched cos/sin dtypes ({cos.dtype}, {sin.dtype})"
+    if cos.dtype != sin.dtype or cos.dtype != hidden_states.dtype:
+        return f"mismatched cos/sin/hidden dtypes ({cos.dtype}, {sin.dtype}, {hidden_states.dtype})"
     if cos.requires_grad or sin.requires_grad:
         return "cos/sin require grad"
     batch, seq_len, _ = hidden_states.shape

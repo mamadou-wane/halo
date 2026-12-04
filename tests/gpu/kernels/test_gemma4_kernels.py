@@ -68,6 +68,7 @@ TOP_K = 8
 EPS = 1e-6
 
 FWD_TOL = {torch.float32: 1e-5, torch.bfloat16: 5e-3}
+EAGER_FWD_TOL = {torch.float32: 1e-5, torch.bfloat16: 5e-4}
 BWD_TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2}
 ROUTER_DPES_TOL = {torch.float32: 1e-5, torch.bfloat16: 5e-3}
 
@@ -147,7 +148,7 @@ def test_qk_norm_rope_parity_and_repeatability() -> None:
         ("global_q_b2_2k", 2, 2048, 16, 512, 64),
     )
     for dtype in (torch.float32, torch.bfloat16):
-        fwd_tol, bwd_tol = FWD_TOL[dtype], BWD_TOL[dtype]
+        fwd_tol, eager_fwd_tol, bwd_tol = FWD_TOL[dtype], EAGER_FWD_TOL[dtype], BWD_TOL[dtype]
         for idx, (tag, b, s, h, d, rot_half) in enumerate(shapes):
             gen = torch.Generator(device="cuda").manual_seed(100 + idx)
             x0 = torch.randn(b, s, h, d, generator=gen, device="cuda", dtype=dtype)
@@ -173,7 +174,7 @@ def test_qk_norm_rope_parity_and_repeatability() -> None:
             we = w0.clone().requires_grad_(True)
             ye = mg.apply_rotary_pos_emb(_eager_rms_norm(xe, we, EPS), cos, sin, unsqueeze_dim=2).transpose(1, 2)
             dxe, dwe = torch.autograd.grad(ye, (xe, we), g0)
-            _assert_close(f"{tag}[{dtype}].vs_eager.y", y, ye, fwd_tol)
+            _assert_close(f"{tag}[{dtype}].vs_eager.y", y, ye, eager_fwd_tol)
             _assert_close(f"{tag}[{dtype}].vs_eager.dx", dx, dxe, bwd_tol)
             _assert_close(f"{tag}[{dtype}].vs_eager.dw", dw, dwe, bwd_tol)
 
@@ -192,7 +193,7 @@ def test_qk_norm_rope_parity_and_repeatability() -> None:
 
 def test_keqv_and_vnorm_parity_and_repeatability() -> None:
     for dtype in (torch.float32, torch.bfloat16):
-        fwd_tol, bwd_tol = FWD_TOL[dtype], BWD_TOL[dtype]
+        fwd_tol, eager_fwd_tol, bwd_tol = FWD_TOL[dtype], EAGER_FWD_TOL[dtype], BWD_TOL[dtype]
 
         # 1. gemma4_keqv_norm_rope: 16k B=1 and 2k B=2 (distinct per-row cos/sin)
         for kv_idx, (kv_tag, kv_b, kv_s) in enumerate((("keqv_16k", 1, SEQ_LEN), ("keqv_b2_2k", 2, 2048))):
@@ -220,8 +221,8 @@ def test_keqv_and_vnorm_parity_and_repeatability() -> None:
             ke = mg.apply_rotary_pos_emb(_eager_rms_norm(xe, we, EPS), cos, sin, unsqueeze_dim=2).transpose(1, 2)
             ve = _eager_rms_norm(xe, None, EPS).transpose(1, 2)
             dxe, dwe = torch.autograd.grad((ke, ve), (xe, we), (gk, gv))
-            _assert_close(f"{kv_tag}[{dtype}].vs_eager.k", ko, ke, fwd_tol)
-            _assert_close(f"{kv_tag}[{dtype}].vs_eager.v", vo, ve, fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.k", ko, ke, eager_fwd_tol)
+            _assert_close(f"{kv_tag}[{dtype}].vs_eager.v", vo, ve, eager_fwd_tol)
             _assert_close(f"{kv_tag}[{dtype}].vs_eager.dx", dx, dxe, bwd_tol)
             _assert_close(f"{kv_tag}[{dtype}].vs_eager.dw", dw, dwe, bwd_tol)
 
@@ -254,7 +255,7 @@ def test_keqv_and_vnorm_parity_and_repeatability() -> None:
         xve = xv0.clone().requires_grad_(True)
         yve = _eager_rms_norm(xve, None, EPS).transpose(1, 2)
         (dxve,) = torch.autograd.grad(yve, (xve,), gv2)
-        _assert_close(f"vnorm[{dtype}].vs_eager.v", yv, yve, fwd_tol)
+        _assert_close(f"vnorm[{dtype}].vs_eager.v", yv, yve, eager_fwd_tol)
         _assert_close(f"vnorm[{dtype}].vs_eager.dx", dxv, dxve, bwd_tol)
 
         xv64 = xv0.double().requires_grad_(True)
@@ -663,12 +664,14 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
     global_layer = _load_real_decoder_layer(snapshot_dir, weight_map, text_cfg, global_idx)
 
     report: dict[str, dict] = {}
+    failures: list[str] = []
     lines = [
         f"\n=== Real Gemma-4-26B-A4B ({GEMMA4_26B_A4B_REVISION[:8]}) Fused vs Upstream bf16 Parity ===",
         f"{'Case':30s} | {'Submodule':20s} | {'max_abs':>10s} | {'fro_rel':>10s}",
         "-" * 80,
     ]
     cases = (("2k_b1", 1, 2048), ("2k_b2", 2, 2048), ("16k_b1", 1, SEQ_LEN))
+    logged_dtypes = False
 
     with torch.no_grad():
         for shape_tag, batch, seq_len in cases:
@@ -714,34 +717,40 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 eps_in = layer.input_layernorm.eps
                 eps_pre = layer.post_attention_layernorm.eps
                 eps_post = layer.post_feedforward_layernorm.eps
+                if not logged_dtypes:
+                    lines.insert(
+                        1,
+                        (
+                            f"dtypes: hs={hs.dtype} cos={cos.dtype} sin={sin.dtype} "
+                            f"q_norm.w={attn.q_norm.weight.dtype} router.scale={layer.router.scale.dtype} "
+                            f"layer_scalar={layer.layer_scalar.dtype}"
+                        ),
+                    )
+                    logged_dtypes = True
 
                 case_key = f"{layer_tag}_{shape_tag}"
                 metrics: dict[str, object] = {}
 
-                # 1. input_layernorm
-                h_in_u = F.rms_norm(hs, (hidden_size,), layer.input_layernorm.weight, eps_in)
+                # 1. input_layernorm (compare against actual installed HF module)
+                h_in_u = layer.input_layernorm(hs)
                 h_in_f = gemma4_rmsnorm(hs, layer.input_layernorm.weight, eps_in)
                 metrics["input_layernorm"] = _pair_err(h_in_f, h_in_u)
 
-                # 2. Q/K/V norm + RoPE
+                # 2. Q/K/V norm + RoPE (actual HF q_norm/k_norm/v_norm + apply_rotary_pos_emb)
                 hidden_shape = (*hs.shape[:-1], -1, attn.head_dim)
                 raw_q = attn.q_proj(h_in_u).view(hidden_shape)
-                q_u = mg.apply_rotary_pos_emb(
-                    F.rms_norm(raw_q, (attn.head_dim,), attn.q_norm.weight, attn.q_norm.eps), cos, sin, unsqueeze_dim=2
-                ).transpose(1, 2)
+                q_u = mg.apply_rotary_pos_emb(attn.q_norm(raw_q), cos, sin, unsqueeze_dim=2).transpose(1, 2)
                 q_f = gemma4_qk_norm_rope(raw_q, attn.q_norm.weight, cos, sin, attn.q_norm.eps, rot_half)
                 metrics["attn_q_rope"] = _pair_err(q_f, q_u)
 
                 raw_k = attn.k_proj(h_in_u).view(hidden_shape)
-                k_u = mg.apply_rotary_pos_emb(
-                    F.rms_norm(raw_k, (attn.head_dim,), attn.k_norm.weight, attn.k_norm.eps), cos, sin, unsqueeze_dim=2
-                ).transpose(1, 2)
+                k_u = mg.apply_rotary_pos_emb(attn.k_norm(raw_k), cos, sin, unsqueeze_dim=2).transpose(1, 2)
                 if attn.v_proj is None:
-                    v_u = F.rms_norm(raw_k, (attn.head_dim,), None, attn.v_norm.eps).transpose(1, 2)
+                    v_u = attn.v_norm(raw_k).transpose(1, 2)
                     k_f, v_f = gemma4_keqv_norm_rope(raw_k, attn.k_norm.weight, cos, sin, attn.k_norm.eps, rot_half)
                 else:
                     raw_v = attn.v_proj(h_in_u).view(hidden_shape)
-                    v_u = F.rms_norm(raw_v, (attn.head_dim,), None, attn.v_norm.eps).transpose(1, 2)
+                    v_u = attn.v_norm(raw_v).transpose(1, 2)
                     k_f = gemma4_qk_norm_rope(raw_k, attn.k_norm.weight, cos, sin, attn.k_norm.eps, rot_half)
                     v_f = gemma4_v_norm_transpose(raw_v, attn.v_norm.eps)
                 metrics["attn_k_rope"] = _pair_err(k_f, k_u)
@@ -753,16 +762,12 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 attn_f, _ = _fused_attention_body(attn, h_in_u, pe, mask, {})
                 metrics["self_attn"] = _pair_err(attn_f, attn_u)
 
-                # 4. Post-attn split + pre-FFN norms
-                res2_u = hs + F.rms_norm(attn_u, (hidden_size,), layer.post_attention_layernorm.weight, eps_pre)
-                h_mlp_u = F.rms_norm(res2_u, (hidden_size,), layer.pre_feedforward_layernorm.weight, eps_pre)
+                # 4. Post-attn split + pre-FFN norms (actual HF modules)
+                res2_u = hs + layer.post_attention_layernorm(attn_u)
+                h_mlp_u = layer.pre_feedforward_layernorm(res2_u)
                 res2_u_flat = res2_u.reshape(-1, hidden_size)
-                h_moe_u = F.rms_norm(res2_u_flat, (hidden_size,), layer.pre_feedforward_layernorm_2.weight, eps_pre)
-                h_r_u = (
-                    F.rms_norm(res2_u_flat, (hidden_size,), None, eps_pre)
-                    * layer.router.scale
-                    * layer.router.scalar_root_size
-                )
+                h_moe_u = layer.pre_feedforward_layernorm_2(res2_u_flat)
+                h_r_u = layer.router.norm(res2_u_flat) * layer.router.scale * layer.router.scalar_root_size
 
                 res2_f, h_mlp_f, h_moe_f, h_r_f = gemma4_post_attn_split_pre_ffn(
                     hs,
@@ -794,13 +799,14 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 metrics["router_topk_exact_flip_rate"] = exact_flip
                 metrics["router_topk_set_flip_rate"] = set_flip
 
-                # 6. Post-FFN sandwich (on identical mlp_out & moe_out)
+                # 6. Post-FFN sandwich (on identical mlp_out & moe_out via actual HF modules)
                 mlp_out = layer.mlp(h_mlp_u)
                 moe_out = layer.experts(h_moe_u, idx_u, w_u).reshape(res2_u.shape)
-                h1_u = F.rms_norm(mlp_out, (hidden_size,), layer.post_feedforward_layernorm_1.weight, eps_post)
-                h2_u = F.rms_norm(moe_out, (hidden_size,), layer.post_feedforward_layernorm_2.weight, eps_post)
-                hp_u = F.rms_norm(h1_u + h2_u, (hidden_size,), layer.post_feedforward_layernorm.weight, eps_post)
-                sand_u = (res2_u + hp_u) * layer.layer_scalar
+                h1_u = layer.post_feedforward_layernorm_1(mlp_out)
+                h2_u = layer.post_feedforward_layernorm_2(moe_out)
+                hp_u = layer.post_feedforward_layernorm(h1_u + h2_u)
+                sand_u = res2_u + hp_u
+                sand_u *= layer.layer_scalar
                 sand_f = gemma4_post_ffn_sandwich(
                     res2_u,
                     mlp_out,
@@ -824,12 +830,12 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 with _env_overrides(
                     HALO_GEMMA4_FUSED_ROPE="1", HALO_GEMMA4_FUSED_ROUTER="1", HALO_GEMMA4_FUSED_NORMS="1"
                 ):
-                    assert _decoder_norms_unfusable_reason(layer, hs) is None, (
-                        f"{case_key}: decoder norms unexpectedly fell back: {_decoder_norms_unfusable_reason(layer, hs)}"
-                    )
-                    assert _attention_unfusable_reason(attn, h_in_u, pe) is None, (
-                        f"{case_key}: attention RoPE unexpectedly fell back: {_attention_unfusable_reason(attn, h_in_u, pe)}"
-                    )
+                    norm_fb = _decoder_norms_unfusable_reason(layer, hs)
+                    if norm_fb is not None:
+                        failures.append(f"{case_key}: decoder norms unexpectedly fell back: {norm_fb}")
+                    attn_fb = _attention_unfusable_reason(attn, h_in_u, pe)
+                    if attn_fb is not None:
+                        failures.append(f"{case_key}: attention RoPE unexpectedly fell back: {attn_fb}")
                     out_f = layer(
                         hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids
                     )
@@ -859,13 +865,17 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                     "pre_ffn_router",
                     "router_logits",
                     "router_probs",
+                    "router_weights",
                     "post_ffn_sandwich",
                 ):
                     rel = metrics[sub_name]["fro_rel"]
-                    assert rel <= 2e-3, f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3"
-                assert set_flip <= 0.01, f"{case_key}: router top-k set flip rate {set_flip:.3%} > 1.0%"
+                    if rel > 2e-3:
+                        failures.append(f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3")
+                if set_flip > 0.01:
+                    failures.append(f"{case_key}: router top-k set flip rate {set_flip:.3%} > 1.0%")
                 layer_rel = metrics["full_decoder_layer"]["fro_rel"]
-                assert layer_rel <= 5e-3, f"{case_key}.full_decoder_layer: fro_rel={layer_rel:.3e} > 5.0e-3"
+                if layer_rel > 5e-3:
+                    failures.append(f"{case_key}.full_decoder_layer: fro_rel={layer_rel:.3e} > 5.0e-3")
 
                 del h_in_u, h_in_f, attn_u, attn_f, res2_u, h_mlp_u, h_moe_u, h_r_u, res2_f, h_mlp_f, h_moe_f, h_r_f
                 del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, out_f
@@ -878,6 +888,7 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
     print("\n".join(lines), flush=True)
     del sliding_layer, global_layer, rotary
     torch.cuda.empty_cache()
+    assert not failures, "Real Gemma-4-26B-A4B parity failures:\n  " + "\n  ".join(failures)
     return report
 
 

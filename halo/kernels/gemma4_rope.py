@@ -91,6 +91,7 @@ def _qk_norm_rope_fwd_kernel(
     HALF: tl.constexpr,
     ROT_HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    NO_FMA_ASM: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     b = token // seq_len
@@ -123,16 +124,29 @@ def _qk_norm_rope_fwd_kernel(
         x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
 
         sq = tl.sum(x1 * x1 + x2 * x2, axis=0)
-        rstd = tl.div_rn(1.0, tl.sqrt_rn(sq / dim_f + eps))
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sq, dim_f) + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
 
-        # Match stock q/k_norm -> out_dtype and apply_rotary_pos_emb bf16 mul/add roundings.
+        # Match stock q/k_norm -> out_dtype and apply_rotary_pos_emb separate mul-then-add roundings.
+        # Use explicit add.rn.f32 asm on CUDA so LLVM NVPTX cannot contract `(u * c).to(bf16) + ...` into fma.rn.bf16.
         u1_q = ((x1 * rstd) * w1).to(out_dtype)
         u2_q = ((x2 * rstd) * w2).to(out_dtype)
         u1_f = u1_q.to(tl.float32)
         u2_f = u2_q.to(tl.float32)
-        y1_rot = ((u1_f * c).to(out_dtype).to(tl.float32) + ((-u2_f) * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
-        y2_rot = ((u2_f * c).to(out_dtype).to(tl.float32) + (u1_f * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        p1_a = (u1_f * c).to(out_dtype).to(tl.float32)
+        p1_b = ((-u2_f) * sn).to(out_dtype).to(tl.float32)
+        p2_a = (u2_f * c).to(out_dtype).to(tl.float32)
+        p2_b = (u1_f * sn).to(out_dtype).to(tl.float32)
+        if NO_FMA_ASM:
+            y1_rot = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;", "=f,f,f", [p1_a, p1_b], dtype=tl.float32, is_pure=True, pack=1
+            ).to(out_dtype)
+            y2_rot = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;", "=f,f,f", [p2_a, p2_b], dtype=tl.float32, is_pure=True, pack=1
+            ).to(out_dtype)
+        else:
+            y1_rot = (p1_a + p1_b).to(out_dtype)
+            y2_rot = (p2_a + p2_b).to(out_dtype)
         y1 = tl.where(rot_mask, y1_rot, u1_q)
         y2 = tl.where(rot_mask, y2_rot, u2_q)
 
@@ -265,6 +279,7 @@ def _keqv_norm_rope_fwd_kernel(
     HALF: tl.constexpr,
     ROT_HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    NO_FMA_ASM: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     b = token // seq_len
@@ -297,7 +312,7 @@ def _keqv_norm_rope_fwd_kernel(
         x2 = tl.load(x_ptr + x_base + HALF + offs, mask=valid, other=0.0).to(tl.float32)
 
         sq = tl.sum(x1 * x1 + x2 * x2, axis=0)
-        rstd = tl.div_rn(1.0, tl.sqrt_rn(sq / dim_f + eps))
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sq, dim_f) + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
 
         n1 = x1 * rstd
@@ -311,8 +326,20 @@ def _keqv_norm_rope_fwd_kernel(
         u2_q = (n2 * w2).to(out_dtype)
         u1_f = u1_q.to(tl.float32)
         u2_f = u2_q.to(tl.float32)
-        k1_rot = ((u1_f * c).to(out_dtype).to(tl.float32) + ((-u2_f) * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
-        k2_rot = ((u2_f * c).to(out_dtype).to(tl.float32) + (u1_f * sn).to(out_dtype).to(tl.float32)).to(out_dtype)
+        p1_a = (u1_f * c).to(out_dtype).to(tl.float32)
+        p1_b = ((-u2_f) * sn).to(out_dtype).to(tl.float32)
+        p2_a = (u2_f * c).to(out_dtype).to(tl.float32)
+        p2_b = (u1_f * sn).to(out_dtype).to(tl.float32)
+        if NO_FMA_ASM:
+            k1_rot = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;", "=f,f,f", [p1_a, p1_b], dtype=tl.float32, is_pure=True, pack=1
+            ).to(out_dtype)
+            k2_rot = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;", "=f,f,f", [p2_a, p2_b], dtype=tl.float32, is_pure=True, pack=1
+            ).to(out_dtype)
+        else:
+            k1_rot = (p1_a + p1_b).to(out_dtype)
+            k2_rot = (p2_a + p2_b).to(out_dtype)
         k1 = tl.where(rot_mask, k1_rot, u1_q)
         k2 = tl.where(rot_mask, k2_rot, u2_q)
         tl.store(k_out_ptr + o_base + offs, k1, mask=valid)
@@ -469,7 +496,7 @@ def _v_norm_transpose_fwd_kernel(
         h64 = tl.full((), 0, dtype=tl.int64) + h
         x_base = x_tok_base + h64 * stride_xh
         x = tl.load(x_ptr + x_base + offs, mask=valid, other=0.0).to(tl.float32)
-        rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / DIM + eps))
+        rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(x * x, axis=0), DIM) + eps))
         tl.store(rstd_ptr + rstd_tok_base + h64, rstd)
         o_base = o_tok_base + h64 * stride_oh
         tl.store(out_ptr + o_base + offs, (x * rstd).to(out_dtype), mask=valid)
@@ -574,6 +601,7 @@ class _Gemma4QKNormRope(torch.autograd.Function):
                     HALF=half,
                     ROT_HALF=rot_half,
                     BLOCK_HALF=block_half,
+                    NO_FMA_ASM=x.is_cuda,
                     num_warps=_rope_num_warps(block_half),
                 )
         ctx.save_for_backward(x, weight, cos, sin, rstd)
@@ -691,6 +719,7 @@ class _Gemma4KEqVNormRope(torch.autograd.Function):
                     HALF=half,
                     ROT_HALF=rot_half,
                     BLOCK_HALF=block_half,
+                    NO_FMA_ASM=raw_k.is_cuda,
                     num_warps=_rope_num_warps(block_half),
                 )
         ctx.set_materialize_grads(False)

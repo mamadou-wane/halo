@@ -8,7 +8,17 @@ kernel definition time) and compares forward and backward against both fp64 refe
 from __future__ import annotations
 
 import pytest
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
+from halo.kernels.gemma4_norms import (
+    _gemma4_rmsnorm_fwd_kernel,
+    _post_attn_split_pre_ffn_fwd_kernel,
+    _post_ffn_sandwich_fwd_kernel,
+)
+from halo.kernels.gemma4_rope import _keqv_norm_rope_fwd_kernel, _qk_norm_rope_fwd_kernel
+from halo.kernels.gemma4_router import _router_norm_scale_fwd_kernel
 from tests.common.repo import probe_findings
 
 _MARKER = "GEMMA4_KERNEL_FINDINGS:"
@@ -567,6 +577,164 @@ def test_gemma4_router_kernels_match_fp64_and_upstream():
 def test_gemma4_sandwich_norm_kernels_and_decoder_layer_match_fp64_and_upstream():
     findings = probe_findings(_NORMS_PROBE, _MARKER)
     assert not findings, "\n".join(findings)
+
+
+def test_gemma4_bf16_ptx_has_no_fused_bf16_fma_contraction():
+    """Verify SM90/SM103 PTX never contracts separate bf16 mul-then-add ops into fma.rn.bf16."""
+    rope_sig = {
+        "x_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "cos_ptr": "*bf16",
+        "sin_ptr": "*bf16",
+        "out_ptr": "*bf16",
+        "rstd_ptr": "*fp32",
+        "stride_xb": "i64",
+        "stride_xs": "i64",
+        "stride_xh": "i64",
+        "stride_cb": "i64",
+        "stride_cs": "i64",
+        "stride_sb": "i64",
+        "stride_ss": "i64",
+        "stride_ob": "i64",
+        "stride_oh": "i64",
+        "stride_os": "i64",
+        "seq_len": "i32",
+        "num_heads": "i32",
+        "eps": "fp32",
+    }
+    keqv_sig = {
+        "x_ptr": "*bf16",
+        "kw_ptr": "*bf16",
+        "cos_ptr": "*bf16",
+        "sin_ptr": "*bf16",
+        "k_out_ptr": "*bf16",
+        "v_out_ptr": "*bf16",
+        "rstd_ptr": "*fp32",
+        "stride_xb": "i64",
+        "stride_xs": "i64",
+        "stride_xh": "i64",
+        "stride_cb": "i64",
+        "stride_cs": "i64",
+        "stride_sb": "i64",
+        "stride_ss": "i64",
+        "stride_ob": "i64",
+        "stride_oh": "i64",
+        "stride_os": "i64",
+        "seq_len": "i32",
+        "num_heads": "i32",
+        "eps": "fp32",
+    }
+    specs = (
+        (
+            "qk_rope_sliding",
+            _qk_norm_rope_fwd_kernel,
+            rope_sig,
+            {"HALF": 128, "ROT_HALF": 128, "BLOCK_HALF": 128, "NO_FMA_ASM": True},
+            1,
+        ),
+        (
+            "qk_rope_global",
+            _qk_norm_rope_fwd_kernel,
+            rope_sig,
+            {"HALF": 256, "ROT_HALF": 64, "BLOCK_HALF": 256, "NO_FMA_ASM": True},
+            1,
+        ),
+        (
+            "keqv_rope_global",
+            _keqv_norm_rope_fwd_kernel,
+            keqv_sig,
+            {"HALF": 256, "ROT_HALF": 64, "BLOCK_HALF": 256, "NO_FMA_ASM": True},
+            1,
+        ),
+        (
+            "rmsnorm",
+            _gemma4_rmsnorm_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "stride_xr": "i64",
+                "stride_or": "i64",
+                "eps": "fp32",
+            },
+            {"HIDDEN": 2816, "BLOCK_H": 4096},
+            16,
+        ),
+        (
+            "post_attn_split",
+            _post_attn_split_pre_ffn_fwd_kernel,
+            {
+                "res_ptr": "*bf16",
+                "attn_ptr": "*bf16",
+                "w_pa_ptr": "*bf16",
+                "w_ff1_ptr": "*bf16",
+                "w_ff2_ptr": "*bf16",
+                "w_r_ptr": "*bf16",
+                "res2_ptr": "*bf16",
+                "h_mlp_ptr": "*bf16",
+                "h_moe_ptr": "*bf16",
+                "h_router_ptr": "*bf16",
+                "rstd_attn_ptr": "*fp32",
+                "rstd_res2_ptr": "*fp32",
+                "stride_res": "i64",
+                "stride_attn": "i64",
+                "stride_out": "i64",
+                "router_root_size": "fp32",
+                "eps": "fp32",
+            },
+            {"HIDDEN": 2816, "BLOCK_H": 4096},
+            16,
+        ),
+        (
+            "post_ffn_sandwich",
+            _post_ffn_sandwich_fwd_kernel,
+            {
+                "res2_ptr": "*bf16",
+                "mlp_ptr": "*bf16",
+                "moe_ptr": "*bf16",
+                "w_ff1_ptr": "*bf16",
+                "w_ff2_ptr": "*bf16",
+                "w_ff_ptr": "*bf16",
+                "layer_scalar_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd1_ptr": "*fp32",
+                "rstd2_ptr": "*fp32",
+                "rstdc_ptr": "*fp32",
+                "stride_res2": "i64",
+                "stride_mlp": "i64",
+                "stride_moe": "i64",
+                "stride_out": "i64",
+                "eps": "fp32",
+            },
+            {"HIDDEN": 2816, "BLOCK_H": 4096},
+            16,
+        ),
+        (
+            "router_norm_scale",
+            _router_norm_scale_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "stride_xr": "i64",
+                "stride_or": "i64",
+                "scalar_root_size": "fp32",
+                "eps": "fp32",
+            },
+            {"HIDDEN": 2816, "BLOCK_H": 4096},
+            16,
+        ),
+    )
+    for arch in (90, 103):
+        target = GPUTarget("cuda", arch, 32)
+        for name, fn, sig, consts, num_warps in specs:
+            comp = triton.compile(
+                ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": num_warps}
+            )
+            bad = [line.strip() for line in comp.asm["ptx"].splitlines() if "fma.rn.bf16" in line]
+            assert not bad, f"{name} on sm_{arch} emitted unexpected fma.rn.bf16 contraction: {bad[:4]}"
 
 
 if __name__ == "__main__":

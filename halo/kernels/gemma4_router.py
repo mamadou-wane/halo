@@ -60,7 +60,7 @@ def _router_norm_scale_fwd_kernel(
     x = tl.load(x_ptr + row * stride_xr + offs, mask=valid, other=0.0).to(tl.float32)
     scale = tl.load(scale_ptr + offs, mask=valid, other=0.0).to(tl.float32)
 
-    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.sum(x * x, axis=0) / HIDDEN + eps))
+    rstd = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(x * x, axis=0), HIDDEN) + eps))
     tl.store(rstd_ptr + row, rstd)
 
     # Match stock Gemma4TextRouter's three output-dtype roundings (norm -> *scale -> *scalar_root_size)
