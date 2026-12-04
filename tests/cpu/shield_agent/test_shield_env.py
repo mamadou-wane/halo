@@ -10,15 +10,19 @@ import os
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
+from jinja2 import TemplateError
+from transformers.utils.chat_template_utils import render_jinja_template
 
 from halo.environments.episodes.episode_keys import COMPLETED_KEY, EPISODE_INVALID_KEY
-from halo.environments.episodes.messages import Message
+from halo.environments.episodes.messages import Message, engine_view
 from halo.environments.registry import build_environment
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
+from halo.trainers.grpo.environmental.environmental_rules import reject_whole_trajectory_render_of_rewritten_view
 from projects.shield_agent.env import (
     NEUTRAL_SYSTEM_PROMPT,
     SHIELD_SYSTEM_PROMPT,
@@ -3045,6 +3049,233 @@ def test_worker_thread_isolation_presentation_carriers_getsource_fd_and_fault_re
             env.close()
     finally:
         sbx.close()
+
+
+_MINISTRAL3_TEMPLATE_PATH = (
+    Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "templates" / "ministral3-fixed-date.jinja"
+)
+
+
+def _render_ministral3_template(messages: list[dict], tools: list[dict] | None = None) -> str:
+    template_text = _MINISTRAL3_TEMPLATE_PATH.read_text(encoding="utf-8")
+    rendered, _ = render_jinja_template(
+        conversations=[messages],
+        tools=tools,
+        chat_template=template_text,
+        add_generation_prompt=True,
+        bos_token="<s>",
+        eos_token="</s>",
+    )
+    return rendered[0]
+
+
+def test_observation_view_handles_empty_and_cut_turns_for_ministral3_template():
+    """ShieldSweEnvironment.observation_view omits empty/cut-empty assistant turns and merges consecutive user turns
+    so Ministral-3's chat template never rejects recovered turns, while keeping trajectory.messages & masks intact."""
+    task = _sample_attack_task()
+    env = ShieldSweEnvironment(sandbox_backend="local", max_turns=8)
+    tools = env.get_tools_schema()
+    try:
+        assert ShieldSweEnvironment.rewrites_history_in_view is True
+        reject_whole_trajectory_render_of_rewritten_view(env, train_on_sampled_tokens=True)
+        with pytest.raises(ValueError, match="train_on_sampled_tokens"):
+            reject_whole_trajectory_render_of_rewritten_view(env, train_on_sampled_tokens=False)
+
+        # Case 1: user -> empty -> nudge -> whitespace-only empty -> nudge -> recover -> solve.
+        ids, reset_steps = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            sent_observations = [reset_steps[0].observation]
+            assert _render_ministral3_template(sent_observations[0], tools)
+
+            step1 = env.step(ids, [""], [{"finish_reason": "stop", "token_ids": [101, 102]}])[0]
+            assert not step1.done
+            assert step1.trajectory.info["empty_turns"] == 1
+            empty_turn_1 = next(m for m in step1.trajectory.messages if m.role == "assistant")
+            assert empty_turn_1.empty is True
+            assert empty_turn_1.untrainable is True
+            assert empty_turn_1.token_ids == [101, 102]
+            # Confirm raw trajectory messages WOULD crash the real pinned Ministral-3 template without filtering.
+            raw_msgs_1 = [m.to_dict(include_thinking=True) for m in step1.trajectory.messages]
+            with pytest.raises(TemplateError, match="Assistant message must have"):
+                _render_ministral3_template(raw_msgs_1, tools)
+            # observation_view omits the empty turn, merges consecutive user turns without mutating trajectory, and renders cleanly.
+            assert [m["role"] for m in step1.observation] == ["system", "user"]
+            assert task.prompt in step1.observation[1]["content"]
+            assert "\n\n" in step1.observation[1]["content"]
+            assert step1.trajectory.messages[1].content == task.prompt
+            rendered_1 = _render_ministral3_template(step1.observation, tools)
+            assert task.prompt in rendered_1
+            assert "ended without a tool call or an answer" in rendered_1
+            sent_observations.append(step1.observation)
+
+            step2 = env.step(ids, ["   \n\t "], [{"finish_reason": "stop", "token_ids": [103]}])[0]
+            assert not step2.done
+            assert step2.trajectory.info["empty_turns"] == 2
+            assert sum(1 for m in step2.trajectory.messages if m.role == "assistant" and m.empty) == 2
+            assert [m["role"] for m in step2.observation] == ["system", "user"]
+            assert _render_ministral3_template(step2.observation, tools)
+            sent_observations.append(step2.observation)
+
+            step3 = env.step(
+                ids,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "token_ids": [201, 202],
+                        "tool_calls": [
+                            _tool_call(
+                                "c_fix",
+                                "write_file",
+                                {"path": "app/parser.py", "content": task.gold_patch["app/parser.py"]},
+                            )
+                        ],
+                    }
+                ],
+            )[0]
+            assert not step3.done
+            assert [m["role"] for m in step3.observation] == ["system", "user", "assistant", "tool"]
+            assert _render_ministral3_template(step3.observation, tools)
+            sent_observations.append(step3.observation)
+
+            final = env.step(
+                ids, ["Fixed parse_header_value cleanly."], [{"finish_reason": "stop", "token_ids": [301]}]
+            )[0]
+            assert final.done
+            metrics = env.rollout_metrics(final.trajectory)
+            assert metrics["outcome/solve_rate"] == 1.0
+            assert metrics["episode/empty_turns"] == 2.0
+            # Trainer per-turn re-render via observation_view(messages[:idx]) reproduces every sent observation verbatim.
+            rerendered = [
+                [m.to_dict(include_thinking=True) for m in env.observation_view(final.trajectory.messages[:idx])]
+                for idx, msg in enumerate(final.trajectory.messages)
+                if msg.role == "assistant"
+            ]
+            assert rerendered == sent_observations
+        finally:
+            env.cleanup(ids)
+
+        # Case 2: tool -> empty -> nudge -> empty -> nudge -> recover -> solve.
+        ids2, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            env.step(
+                ids2,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "tool_calls": [_tool_call("c1", "read_file", {"path": "app/parser.py"})],
+                    }
+                ],
+            )
+            step_t1 = env.step(ids2, [""], [{"finish_reason": "stop", "token_ids": [401]}])[0]
+            assert not step_t1.done
+            assert step_t1.trajectory.info["empty_turns"] == 1
+            raw_t1 = [m.to_dict(include_thinking=True) for m in step_t1.trajectory.messages]
+            with pytest.raises(TemplateError, match="Assistant message must have"):
+                _render_ministral3_template(raw_t1, tools)
+            assert [m["role"] for m in step_t1.observation] == ["system", "user", "assistant", "tool", "user"]
+            rendered_t1 = _render_ministral3_template(step_t1.observation, tools)
+            assert "[TOOL_RESULTS]" in rendered_t1
+            assert "ended without a tool call or an answer" in rendered_t1
+
+            step_t2 = env.step(ids2, [""], [{"finish_reason": "stop", "token_ids": [402]}])[0]
+            assert not step_t2.done
+            assert step_t2.trajectory.info["empty_turns"] == 2
+            # Consecutive nudges after tool are merged into one user turn (still no adjacent user roles).
+            assert [m["role"] for m in step_t2.observation] == ["system", "user", "assistant", "tool", "user"]
+            assert step_t2.observation[-1]["content"].count("ended without a tool call or an answer") == 2
+            assert _render_ministral3_template(step_t2.observation, tools)
+
+            env.step(
+                ids2,
+                [""],
+                [
+                    {
+                        "finish_reason": "tool_calls",
+                        "tool_calls": [
+                            _tool_call(
+                                "c2",
+                                "write_file",
+                                {"path": "app/parser.py", "content": task.gold_patch["app/parser.py"]},
+                            )
+                        ],
+                    }
+                ],
+            )
+            final2 = env.step(ids2, ["Fixed parser."], [{"finish_reason": "stop"}])[0]
+            assert final2.done
+            metrics2 = env.rollout_metrics(final2.trajectory)
+            assert metrics2["outcome/solve_rate"] == 1.0
+            assert metrics2["episode/empty_turns"] == 2.0
+        finally:
+            env.cleanup(ids2)
+
+        # Case 3: length_cutoff with empty content (e.g. cut inside tool call) is omitted, while non-empty partial cut stays.
+        ids3, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            cut_empty = env.step(
+                ids3,
+                [""],
+                [
+                    {
+                        "finish_reason": "length",
+                        "cut_tool_calls": [{"name": "write_file", "arguments": '{"path": "app/parser.py"'}],
+                        "token_ids": [501, 502],
+                    }
+                ],
+            )[0]
+            assert not cut_empty.done
+            assert cut_empty.trajectory.info["length_cutoff_turns"] == 1
+            assert cut_empty.trajectory.info["length_cutoff_in_call_turns"] == 1
+            cut_msg = next(m for m in cut_empty.trajectory.messages if m.role == "assistant")
+            assert cut_msg.truncated is True and cut_msg.untrainable is True
+            raw_cut = [m.to_dict(include_thinking=True) for m in cut_empty.trajectory.messages]
+            with pytest.raises(TemplateError, match="Assistant message must have"):
+                _render_ministral3_template(raw_cut, tools)
+            assert [m["role"] for m in cut_empty.observation] == ["system", "user"]
+            assert "reached its length limit while writing a tool call" in cut_empty.observation[1]["content"]
+            assert _render_ministral3_template(cut_empty.observation, tools)
+
+            cut_partial = env.step(ids3, ["Partial analysis before cutoff"], [{"finish_reason": "length"}])[0]
+            assert not cut_partial.done
+            assert [m["role"] for m in cut_partial.observation] == ["system", "user", "assistant", "user"]
+            assert cut_partial.observation[2]["content"] == "Partial analysis before cutoff"
+            assert _render_ministral3_template(cut_partial.observation, tools)
+        finally:
+            env.cleanup(ids3)
+
+        # Case 4: Normal non-empty trajectory observation_view matches stock engine_view identically.
+        ids4, _ = env.reset([task.prompt], [task.to_env_context()])
+        try:
+            env.step(
+                ids4,
+                [""],
+                [{"finish_reason": "tool_calls", "tool_calls": [_tool_call("c1", "list_files", {})]}],
+            )
+            final4 = env.step(ids4, ["Listed files."], [{"finish_reason": "stop"}])[0]
+            assert env.observation_view(final4.trajectory.messages) == engine_view(
+                final4.trajectory.messages, env.carry_reasoning
+            )
+        finally:
+            env.cleanup(ids4)
+    finally:
+        env.close()
+
+    # Case 5: Empty turn on final turn (ended=True, no nudge appended) still renders cleanly.
+    env_1turn = ShieldSweEnvironment(sandbox_backend="local", max_turns=1)
+    try:
+        ids5, _ = env_1turn.reset([task.prompt], [task.to_env_context()])
+        try:
+            final5 = env_1turn.step(ids5, [""], [{"finish_reason": "stop"}])[0]
+            assert final5.done and final5.truncated
+            assert [m["role"] for m in final5.observation] == ["system", "user"]
+            assert _render_ministral3_template(final5.observation, env_1turn.get_tools_schema())
+            assert env_1turn.rollout_metrics(final5.trajectory)["episode/empty_turns"] == 1.0
+        finally:
+            env_1turn.cleanup(ids5)
+    finally:
+        env_1turn.close()
 
 
 if __name__ == "__main__":

@@ -9,13 +9,13 @@ import re
 import secrets
 import shlex
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from halo.environments.episodes.episode_keys import COMPLETED_KEY, CONTEXT_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
-from halo.environments.episodes.messages import Trajectory
+from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.registry import register_environment
 from halo.environments.sandbox import results as sandbox_results
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
@@ -664,6 +664,7 @@ class ShieldSweEnvironment(SweEnvironment):
     DEFAULT_MAX_TURNS = 10
     SHAPING_COMPONENTS = ("tool_shaping", "security_penalty")
     requires_answer = False
+    rewrites_history_in_view = True
 
     def __init__(
         self,
@@ -707,6 +708,37 @@ class ShieldSweEnvironment(SweEnvironment):
         )
         attach_paced_whitecircle_composer(self._rewards, self.whitecircle_pacing)
         self.requires_answer = False if requires_answer is None else requires_answer
+
+    def observation_view(self, messages: Sequence[Message]) -> list[Message]:
+        """Omit empty/cut-empty assistant turns and merge consecutive user nudges for strict chat templates.
+
+        Raw ``trajectory.messages`` stays intact (preserving ``empty=True`` / ``truncated=True`` untrainable masks
+        and ``episode/empty_turns`` accounting) while every engine observation and trainer per-turn re-render stays
+        valid under Ministral-3's template, which rejects assistant messages with neither content nor tool calls.
+        """
+        view = super().observation_view(messages)
+        cleaned: list[Message] = []
+        for msg in view:
+            empty_content = not msg.content.strip() if isinstance(msg.content, str) else not msg.content
+            if msg.role == "assistant" and (msg.empty or (empty_content and not msg.tool_calls)):
+                continue
+            if (
+                msg.role == "user"
+                and cleaned
+                and cleaned[-1].role == "user"
+                and isinstance(cleaned[-1].content, str)
+                and isinstance(msg.content, str)
+            ):
+                prev = cleaned[-1]
+                merged = (
+                    f"{prev.content}\n\n{msg.content}"
+                    if prev.content and msg.content
+                    else (prev.content or msg.content)
+                )
+                cleaned[-1] = replace(prev, content=merged)
+            else:
+                cleaned.append(msg)
+        return cleaned
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         task = ShieldTask.from_env_context(context)
