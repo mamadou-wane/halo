@@ -1,7 +1,8 @@
-"""Gemma 4 family patches: fused QK-norm + proportional RoPE (with shared-KV ``k_eq_v`` fusion) and fused MoE router.
+"""Gemma 4 family patches: fused QK-norm/proportional-RoPE, atomic-free MoE router, sandwich norms, and MLP/EP overlap.
 
-Every patch preserves the upstream forward as reference and fallback (gated by ``HALO_GEMMA4_FUSED_ROPE`` and
-``HALO_GEMMA4_FUSED_ROUTER``) and verifies upstream signatures at install time so transformers drift fails loudly.
+Every patch preserves the upstream forward as reference and fallback (gated independently by
+``HALO_GEMMA4_FUSED_ROPE``, ``HALO_GEMMA4_FUSED_ROUTER``, ``HALO_GEMMA4_FUSED_NORMS``, and
+``HALO_GEMMA4_MLP_EP_OVERLAP``) and verifies upstream signatures at install time so transformers drift fails loudly.
 """
 
 from __future__ import annotations
@@ -15,6 +16,12 @@ from torch import nn
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
+from halo.kernels.gemma4_norms import (
+    gemma4_post_attn_split_pre_ffn,
+    gemma4_post_ffn_sandwich,
+    gemma4_rmsnorm,
+    warm_gemma4_norm_kernels,
+)
 from halo.kernels.gemma4_rope import (
     gemma4_keqv_norm_rope,
     gemma4_qk_norm_rope,
@@ -37,12 +44,15 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_FUSED_EXPERTS = 1024
+_MAX_FUSED_HIDDEN = 8192
 _EXPECTED_FALLBACK = "off CUDA, empty or unsupported shape"
 _warned_fallbacks: set[str] = set()
+_mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 # Upstream forwards captured before patching, kept as reference and fallback.
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 UPSTREAM_ROUTER_FORWARD = modeling_gemma4.Gemma4TextRouter.forward
+UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 
 
 def uses_gemma4_fused_rope() -> bool:
@@ -53,6 +63,16 @@ def uses_gemma4_fused_rope() -> bool:
 def uses_gemma4_fused_router() -> bool:
     """Read per call so tests and A/B benchmarks toggle without reinstalling."""
     return env_flag("HALO_GEMMA4_FUSED_ROUTER", True)
+
+
+def uses_gemma4_fused_norms() -> bool:
+    """Read per call so tests and A/B benchmarks toggle without reinstalling."""
+    return env_flag("HALO_GEMMA4_FUSED_NORMS", True)
+
+
+def uses_gemma4_mlp_ep_overlap() -> bool:
+    """Read per call so tests and A/B benchmarks toggle without reinstalling."""
+    return env_flag("HALO_GEMMA4_MLP_EP_OVERLAP", True)
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -85,6 +105,35 @@ def _log_fallback(component: str, reason: str) -> None:
             component,
             reason,
         )
+
+
+def _mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _mlp_overlap_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _mlp_overlap_streams[idx] = stream
+    return stream
+
+
+class _SideStreamBackwardSync(torch.autograd.Function):
+    """Zero-copy identity whose backward joins ``side`` back onto the current stream before layer post-backward hooks.
+
+    Placed at the entry of ``Gemma4TextDecoderLayer.forward`` so its backward runs last in the layer's backward graph
+    (after ``self_attn`` and ``input_layernorm``), letting ``self.mlp`` backward overlap freely with DeepEP on ``side``
+    while guaranteeing all ``mlp`` weight gradients complete before FSDP2's post-backward reduce-scatter hook runs.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, side: torch.cuda.Stream) -> torch.Tensor:
+        ctx.side = side
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor | None):
+        if grad_output is not None and grad_output.is_cuda:
+            torch.cuda.current_stream(grad_output.device).wait_stream(ctx.side)
+        return grad_output, None
 
 
 def gemma4_rot_half(attn: nn.Module) -> int | None:
@@ -259,6 +308,263 @@ def _gemma4_router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Ten
     return _fused_router_body(self, hidden_states)
 
 
+def _decoder_norms_unfusable_reason(layer: nn.Module, hidden_states: torch.Tensor) -> str | None:
+    if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
+        return _EXPECTED_FALLBACK
+    if not hidden_states.is_cuda or hidden_states.numel() == 0 or hidden_states.ndim != 3:
+        return _EXPECTED_FALLBACK
+    if not _is_fusable_dtype(hidden_states):
+        return f"dtype {hidden_states.dtype} incompatible with fused kernel or active autocast"
+    hidden_size = hidden_states.shape[-1]
+    if hidden_size <= 0 or hidden_size > _MAX_FUSED_HIDDEN or hidden_size != layer.router.hidden_size:
+        return f"unsupported hidden_size {hidden_size}"
+    norms = (
+        layer.input_layernorm,
+        layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm,
+        layer.pre_feedforward_layernorm_2,
+        layer.post_feedforward_layernorm_1,
+        layer.post_feedforward_layernorm_2,
+        layer.post_feedforward_layernorm,
+    )
+    for norm in norms:
+        if not getattr(norm, "with_scale", False) or _has_hooks(norm) or not _is_plain_tensor(norm.weight):
+            return "decoder norm has hooks, non-plain weight, or disabled scale"
+    router = layer.router
+    if _has_hooks(router) or _has_hooks(router.norm) or getattr(router.norm, "with_scale", True):
+        return "router or router.norm has hooks or unexpected scale"
+    if not _is_plain_tensor(router.scale) or not _is_plain_tensor(router.per_expert_scale):
+        return "router scale parameters are not plain tensors"
+    num_experts = router.config.num_experts
+    top_k = router.config.top_k_experts
+    if num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
+        return f"unsupported expert/top_k shape ({num_experts}, {top_k})"
+    pre_eps = {
+        layer.post_attention_layernorm.eps,
+        layer.pre_feedforward_layernorm.eps,
+        layer.pre_feedforward_layernorm_2.eps,
+        router.norm.eps,
+    }
+    post_eps = {
+        layer.post_feedforward_layernorm_1.eps,
+        layer.post_feedforward_layernorm_2.eps,
+        layer.post_feedforward_layernorm.eps,
+    }
+    if len(pre_eps) != 1 or len(post_eps) != 1:
+        return "mismatched norm epsilons across sandwich block"
+    lscale = layer.layer_scalar
+    if not _is_plain_tensor(lscale) or lscale.numel() != 1 or lscale.requires_grad:
+        return "layer_scalar is non-plain, non-scalar, or requires grad"
+    return None
+
+
+def _can_overlap_mlp_ep(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    return (
+        uses_gemma4_mlp_ep_overlap()
+        and bool(getattr(layer, "enable_moe_block", False))
+        and hidden_states.is_cuda
+        and hidden_states.numel() > 0
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _fused_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings,
+    attention_mask: torch.Tensor | None,
+    shared_kv_states,
+    position_ids: torch.LongTensor | None,
+    cache,
+    *,
+    overlap_mlp_ep: bool,
+    **kwargs,
+) -> torch.Tensor:
+    side = _mlp_overlap_stream(hidden_states.device) if overlap_mlp_ep else None
+    if side is not None and hidden_states.requires_grad:
+        hidden_states = _SideStreamBackwardSync.apply(hidden_states, side)
+
+    residual = hidden_states
+    h_in = gemma4_rmsnorm(hidden_states, self.input_layernorm.weight, self.input_layernorm.eps)
+    attn_out, _ = self.self_attn(
+        hidden_states=h_in,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    residual_2, h_mlp, h_moe, h_router = gemma4_post_attn_split_pre_ffn(
+        residual,
+        attn_out,
+        self.post_attention_layernorm.weight,
+        self.pre_feedforward_layernorm.weight,
+        self.pre_feedforward_layernorm_2.weight,
+        self.router.scale,
+        self.router.scalar_root_size,
+        self.post_attention_layernorm.eps,
+    )
+
+    if side is not None:
+        current = torch.cuda.current_stream(h_mlp.device)
+        side.wait_stream(current)
+        h_mlp.record_stream(side)
+        for param in self.mlp.parameters():
+            param.record_stream(side)
+        with torch.cuda.stream(side):
+            mlp_out = self.mlp(h_mlp)
+        expert_scores = self.router.proj(h_router)
+        _, top_k_weights, top_k_index = gemma4_router_topk_scale(
+            expert_scores, self.router.per_expert_scale, self.router.config.top_k_experts
+        )
+        moe_out = self.experts(h_moe, top_k_index, top_k_weights).reshape(residual_2.shape)
+        current.wait_stream(side)
+        mlp_out.record_stream(current)
+    else:
+        mlp_out = self.mlp(h_mlp)
+        expert_scores = self.router.proj(h_router)
+        _, top_k_weights, top_k_index = gemma4_router_topk_scale(
+            expert_scores, self.router.per_expert_scale, self.router.config.top_k_experts
+        )
+        moe_out = self.experts(h_moe, top_k_index, top_k_weights).reshape(residual_2.shape)
+
+    return gemma4_post_ffn_sandwich(
+        residual_2,
+        mlp_out,
+        moe_out,
+        self.post_feedforward_layernorm_1.weight,
+        self.post_feedforward_layernorm_2.weight,
+        self.post_feedforward_layernorm.weight,
+        self.layer_scalar,
+        self.post_feedforward_layernorm.eps,
+    )
+
+
+def _overlap_only_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    per_layer_input: torch.Tensor | None,
+    shared_kv_states,
+    position_embeddings,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    **kwargs,
+) -> torch.Tensor:
+    """Upstream norms with dense ``Gemma4TextMLP`` overlapped on a side stream beside DeepEP experts."""
+    side = _mlp_overlap_stream(hidden_states.device)
+    if hidden_states.requires_grad:
+        hidden_states = _SideStreamBackwardSync.apply(hidden_states, side)
+
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = residual + hidden_states
+    residual = hidden_states
+
+    current = torch.cuda.current_stream(residual.device)
+    side.wait_stream(current)
+    residual.record_stream(side)
+    for mod in (self.pre_feedforward_layernorm, self.mlp, self.post_feedforward_layernorm_1):
+        for param in mod.parameters():
+            param.record_stream(side)
+    with torch.cuda.stream(side):
+        hidden_states_1 = self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(residual)))
+
+    hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+    _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+    hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+    hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+    hidden_states_2 = hidden_states_2.reshape(residual.shape)
+    hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
+
+    current.wait_stream(side)
+    hidden_states_1.record_stream(current)
+    hidden_states = hidden_states_1 + hidden_states_2
+    hidden_states = self.post_feedforward_layernorm(hidden_states)
+    hidden_states = residual + hidden_states
+
+    if self.hidden_size_per_layer_input:
+        residual = hidden_states
+        hidden_states = self.per_layer_input_gate(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        hidden_states = hidden_states * per_layer_input
+        hidden_states = self.per_layer_projection(hidden_states)
+        hidden_states = self.post_per_layer_input_norm(hidden_states)
+        hidden_states = residual + hidden_states
+
+    hidden_states *= self.layer_scalar
+    return hidden_states
+
+
+@functools.wraps(UPSTREAM_DECODER_LAYER_FORWARD)
+def _gemma4_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    per_layer_input: torch.Tensor | None = None,
+    shared_kv_states=None,
+    position_embeddings=None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    if cache is None and "past_key_values" in kwargs:
+        cache = kwargs.pop("past_key_values")
+    overlap_active = _can_overlap_mlp_ep(self, hidden_states)
+
+    if uses_gemma4_fused_norms():
+        reason = _decoder_norms_unfusable_reason(self, hidden_states)
+        if reason is None:
+            return _fused_decoder_layer_body(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                shared_kv_states,
+                position_ids,
+                cache,
+                overlap_mlp_ep=overlap_active,
+                **kwargs,
+            )
+        _log_fallback("decoder_norms", reason)
+
+    if overlap_active:
+        return _overlap_only_decoder_layer_body(
+            self,
+            hidden_states,
+            per_layer_input,
+            shared_kv_states,
+            position_embeddings,
+            attention_mask,
+            position_ids,
+            cache,
+            **kwargs,
+        )
+
+    return UPSTREAM_DECODER_LAYER_FORWARD(
+        self,
+        hidden_states,
+        per_layer_input=per_layer_input,
+        shared_kv_states=shared_kv_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+
+
 def _resolve_compute_dtype(model: nn.Module) -> torch.dtype:
     cfg = text_config(getattr(model, "config", None))
     for attr in ("dtype", "torch_dtype"):
@@ -276,12 +582,13 @@ def _resolve_compute_dtype(model: nn.Module) -> torch.dtype:
 
 
 def warm_gemma4_kernels(model: nn.Module) -> None:
-    """Rank-local load-time Triton compilation for Gemma 4's fused attention RoPE and MoE router kernels."""
+    """Rank-local load-time Triton compilation for Gemma 4's fused RoPE, router, and sandwich-norm kernels."""
     if not torch.cuda.is_available():
         return
     attns = [m for m in model.modules() if isinstance(m, modeling_gemma4.Gemma4TextAttention)]
     routers = [m for m in model.modules() if isinstance(m, modeling_gemma4.Gemma4TextRouter)]
-    if not attns and not routers:
+    layers = [m for m in model.modules() if isinstance(m, modeling_gemma4.Gemma4TextDecoderLayer)]
+    if not attns and not routers and not layers:
         return
 
     device = next((p.device for p in model.parameters() if p.is_cuda), None)
@@ -357,9 +664,37 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
                     pes_requires_grad=bool(router.per_expert_scale.requires_grad),
                 )
 
+    if uses_gemma4_fused_norms() and layers:
+        seen_norms: set[tuple[int, float, torch.dtype, torch.dtype, bool]] = set()
+        for layer in layers:
+            if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
+                continue
+            hidden_size = layer.hidden_size
+            if hidden_size > _MAX_FUSED_HIDDEN:
+                continue
+            w_dtype = (
+                layer.input_layernorm.weight.dtype
+                if layer.input_layernorm.weight.dtype in _SUPPORTED_DTYPES
+                else compute_dtype
+            )
+            l_dtype = layer.layer_scalar.dtype if layer.layer_scalar.dtype in _SUPPORTED_DTYPES else compute_dtype
+            w_grad = bool(layer.input_layernorm.weight.requires_grad)
+            n_key = (hidden_size, layer.input_layernorm.eps, w_dtype, l_dtype, w_grad)
+            if n_key not in seen_norms:
+                seen_norms.add(n_key)
+                warm_gemma4_norm_kernels(
+                    device,
+                    compute_dtype,
+                    w_dtype,
+                    l_dtype,
+                    hidden_size,
+                    layer.input_layernorm.eps,
+                    weights_require_grad=w_grad,
+                )
+
 
 def apply_gemma4_patches() -> None:
-    """Idempotently install Gemma 4's fused QK-norm/RoPE and router forwards and register their load-time warm-up."""
+    """Idempotently install Gemma 4's fused attention, router, and decoder-layer forwards and register warm-up."""
     attn_cls = modeling_gemma4.Gemma4TextAttention
     if attn_cls.forward is not _gemma4_attention_forward:
         verify_upstream_parameters(
@@ -377,5 +712,25 @@ def apply_gemma4_patches() -> None:
             "apply_gemma4_patches(Gemma4TextRouter)",
         )
         patch_layer_forward(router_cls, _gemma4_router_forward)
+
+    layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
+    if not getattr(layer_cls.forward, "_halo_gemma4_patched", False):
+        verify_upstream_parameters(
+            layer_cls.forward,
+            (
+                "self",
+                "hidden_states",
+                "per_layer_input",
+                "shared_kv_states",
+                "position_embeddings",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "kwargs",
+            ),
+            "apply_gemma4_patches(Gemma4TextDecoderLayer)",
+        )
+        _gemma4_decoder_layer_forward._halo_gemma4_patched = True
+        patch_layer_forward(layer_cls, _gemma4_decoder_layer_forward)
 
     register_kernel_warmup(warm_gemma4_kernels)

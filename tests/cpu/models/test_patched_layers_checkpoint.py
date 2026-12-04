@@ -7,11 +7,13 @@ from collections import Counter
 import pytest
 import torch
 import transformers.models.deepseek_v4.modeling_deepseek_v4 as deepseek_v4_modeling
+import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 import transformers.models.glm5_next.modeling_glm5_next as glm5_next_modeling
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.qwen4_exp.forwards import patch_qwen4_exp_document_forwards
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -27,6 +29,11 @@ _PATCHED_LAYERS = {
         lambda _config: patch_qwen4_exp_document_forwards(),
         qwen4_exp_modeling.Qwen4ExpTextDecoderLayer,
         "attn_hyper_connection",
+    ),
+    "gemma4_text": (
+        lambda _config: apply_gemma4_patches(),
+        gemma4_modeling.Gemma4TextDecoderLayer,
+        "self_attn",
     ),
     "inkling2_text": (
         lambda _config: apply_inkling2_patches(),
