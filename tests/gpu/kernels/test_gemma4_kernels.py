@@ -715,11 +715,15 @@ def _run_decoder_layer_capture_idx(
     pos_ids: torch.Tensor,
     *,
     attn_noise_rel: float | None = None,
+    input_norm_noise_rel: float | None = None,
     noise_seed: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, float | None]:
     """Run ``layer`` while capturing ``top_k_index`` at ``layer.experts`` (hook-free on fused norm/router modules)."""
+    assert not (attn_noise_rel is not None and input_norm_noise_rel is not None), (
+        "attn_noise_rel and input_norm_noise_rel are mutually exclusive"
+    )
     captured_idx: list[torch.Tensor] = []
-    realized_attn_rel: list[float] = []
+    realized_noise_rel: list[float] = []
 
     def _capture_experts_idx(_mod, args, kwargs):
         idx = args[1] if len(args) >= 2 else kwargs["top_k_index"]
@@ -728,12 +732,19 @@ def _run_decoder_layer_capture_idx(
     def _inject_attn_noise(_mod, _args, output):
         attn_out = output[0]
         noisy, realized = _calibrate_bf16_gaussian_perturbation(attn_out, attn_noise_rel, seed=noise_seed)
-        realized_attn_rel.append(realized)
+        realized_noise_rel.append(realized)
         return (noisy, *output[1:])
+
+    def _inject_input_norm_noise(_mod, _args, output):
+        noisy, realized = _calibrate_bf16_gaussian_perturbation(output, input_norm_noise_rel, seed=noise_seed)
+        realized_noise_rel.append(realized)
+        return noisy
 
     handles = [layer.experts.register_forward_pre_hook(_capture_experts_idx, with_kwargs=True)]
     if attn_noise_rel is not None:
         handles.append(layer.self_attn.register_forward_hook(_inject_attn_noise))
+    elif input_norm_noise_rel is not None:
+        handles.append(layer.input_layernorm.register_forward_hook(_inject_input_norm_noise))
     try:
         out = layer(hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids)
     finally:
@@ -741,9 +752,9 @@ def _run_decoder_layer_capture_idx(
             handle.remove()
 
     assert len(captured_idx) == 1, f"expected 1 experts call per decoder layer forward, saw {len(captured_idx)}"
-    if attn_noise_rel is not None:
-        assert len(realized_attn_rel) == 1, f"expected 1 self_attn noise hook call, saw {len(realized_attn_rel)}"
-    return out, captured_idx[0], (realized_attn_rel[0] if realized_attn_rel else None)
+    if attn_noise_rel is not None or input_norm_noise_rel is not None:
+        assert len(realized_noise_rel) == 1, f"expected 1 noise hook call, saw {len(realized_noise_rel)}"
+    return out, captured_idx[0], (realized_noise_rel[0] if realized_noise_rel else None)
 
 
 def _full_layer_variant_metrics(
@@ -752,7 +763,7 @@ def _full_layer_variant_metrics(
     out_ref: torch.Tensor,
     idx_ref: torch.Tensor,
     *,
-    attn_rel: float | None = None,
+    noise_note: str | None = None,
 ) -> dict[str, object]:
     set_match, exact_flip, set_flip = _topk_flip_stats(idx, idx_ref)
     return {
@@ -760,7 +771,7 @@ def _full_layer_variant_metrics(
         "matched": _masked_token_err(out, out_ref, set_match),
         "exact_flip": exact_flip,
         "set_flip": set_flip,
-        "attn_rel": attn_rel,
+        "noise_note": noise_note,
     }
 
 
@@ -768,8 +779,8 @@ def _format_full_layer_variant_line(case_key: str, variant: str, stats: dict[str
     all_e = stats["all"]
     match_e = stats["matched"]
     note_parts = [f"matched={match_e['matched']}/{match_e['total']}"]
-    if stats["attn_rel"] is not None:
-        note_parts.append(f"attn_rel={stats['attn_rel']:.3e}")
+    if stats["noise_note"] is not None:
+        note_parts.append(str(stats["noise_note"]))
     return (
         f"{case_key:30s} | {variant:14s} | {all_e['max_abs']:10.3e} | {all_e['fro_rel']:10.3e} | "
         f"{match_e['max_abs']:10.3e} | {match_e['fro_rel']:10.3e} | "
@@ -1045,10 +1056,33 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                         attn_noise_rel=metrics["self_attn"]["fro_rel"],
                         noise_seed=floor_seed,
                     )
-                floor_stats = _full_layer_variant_metrics(out_fl, idx_fl, out_u, idx_full_u, attn_rel=floor_attn_rel)
+                floor_stats = _full_layer_variant_metrics(
+                    out_fl, idx_fl, out_u, idx_full_u, noise_note=f"attn_rel={floor_attn_rel:.3e}"
+                )
                 metrics["full_layer_variants"]["stock_floor"] = floor_stats
                 layer_lines.append(_format_full_layer_variant_line(case_key, "stock_floor", floor_stats))
                 del out_fl, idx_fl
+
+                # Norms floor (print-only): all-off with seeded Gaussian noise on input_layernorm matching measured fro_rel.
+                norms_floor_seed = 2700 + seq_len + batch + (1 if ltype == "full_attention" else 0)
+                with _env_overrides(
+                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
+                ):
+                    out_nf, idx_nf, norms_floor_rel = _run_decoder_layer_capture_idx(
+                        layer,
+                        hs,
+                        pe,
+                        mask,
+                        pos_ids,
+                        input_norm_noise_rel=metrics["input_layernorm"]["fro_rel"],
+                        noise_seed=norms_floor_seed,
+                    )
+                norms_floor_stats = _full_layer_variant_metrics(
+                    out_nf, idx_nf, out_u, idx_full_u, noise_note=f"in_norm_rel={norms_floor_rel:.3e}"
+                )
+                metrics["full_layer_variants"]["norms_floor"] = norms_floor_stats
+                layer_lines.append(_format_full_layer_variant_line(case_key, "norms_floor", norms_floor_stats))
+                del out_nf, idx_nf
 
                 if ltype == "sliding_attention":
                     hs_for_global = out_u.detach()
@@ -1083,9 +1117,33 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                         failures.append(f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3")
                 if set_flip > 0.01:
                     failures.append(f"{case_key}: router top-k set flip rate {set_flip:.3%} > 1.0%")
-                layer_rel = metrics["full_decoder_layer"]["fro_rel"]
-                if layer_rel > 5e-3:
-                    failures.append(f"{case_key}.full_decoder_layer: fro_rel={layer_rel:.3e} > 5.0e-3")
+                # Stock plus noise sized to the attention difference exceeds the old 5e-3 all-token bound via MoE route flips.
+                all_m = all_on_stats["matched"]
+                floor_m = floor_stats["matched"]
+                if all_m["max_abs"] > floor_m["max_abs"]:
+                    failures.append(
+                        f"{case_key}.all_on matched max_abs={all_m['max_abs']:.3e} > "
+                        f"stock_floor={floor_m['max_abs']:.3e}"
+                    )
+                if all_m["fro_rel"] > 1.5 * floor_m["fro_rel"]:
+                    failures.append(
+                        f"{case_key}.all_on matched fro_rel={all_m['fro_rel']:.3e} > "
+                        f"1.5x stock_floor={1.5 * floor_m['fro_rel']:.3e}"
+                    )
+                if all_on_stats["set_flip"] > 0.01:
+                    failures.append(
+                        f"{case_key}.all_on end-to-end set flip rate {all_on_stats['set_flip']:.3%} > 1.0%"
+                    )
+                router_stats = metrics["full_layer_variants"]["router_only"]
+                if router_stats["matched"]["fro_rel"] > 1e-4:
+                    failures.append(
+                        f"{case_key}.router_only matched fro_rel={router_stats['matched']['fro_rel']:.3e} > 1.0e-4"
+                    )
+                if router_stats["all"]["fro_rel"] > 1e-3 or router_stats["set_flip"] > 1e-3:
+                    failures.append(
+                        f"{case_key}.router_only all fro_rel={router_stats['all']['fro_rel']:.3e} "
+                        f"(set_flip={router_stats['set_flip']:.3%}) exceeds 1.0e-3 / 0.1%"
+                    )
 
                 del h_in_u, h_in_f, attn_u, attn_f, res2_u, h_mlp_u, h_moe_u, h_r_u, res2_f, h_mlp_f, h_moe_f, h_r_f
                 del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, idx_full_u
