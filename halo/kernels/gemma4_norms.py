@@ -1,16 +1,7 @@
-"""Triton kernels for Gemma 4's decoder-layer sandwich norms and residual merges.
+"""Triton kernels for Gemma 4's decoder-layer sandwich RMSNorms and residual merges.
 
-Gemma 4's MoE decoder layer executes 8 RMSNorms, 3 residual/branch adds, and a layer-scalar multiply per block:
-- :func:`gemma4_rmsnorm`: single-pass forward + persistent-CTA atomic-free ``dX``/``dW`` backward for
-  ``input_layernorm`` (eliminating PyTorch's second-pass ``GammaBetaBackward`` kernel).
-- :func:`gemma4_post_attn_split_pre_ffn`: fuses ``post_attention_layernorm`` + residual add + all three pre-FFN norms
-  sharing the exact same ``residual_2`` input (``pre_feedforward_layernorm``, ``pre_feedforward_layernorm_2``, and
-  ``router.norm * router.scale * scalar_root_size``) into one HBM pass forward and one persistent backward pass.
-- :func:`gemma4_post_ffn_sandwich`: fuses ``post_feedforward_layernorm_1(mlp_out)`` +
-  ``post_feedforward_layernorm_2(moe_out)`` -> sum -> ``post_feedforward_layernorm`` -> residual add ->
-  ``layer_scalar`` multiply into one forward pass and one persistent backward pass, avoiding saving the four
-  intermediate ``[N, H]`` activations.
-"""
+Provides ``gemma4_rmsnorm``, ``gemma4_post_attn_split_pre_ffn``, and ``gemma4_post_ffn_sandwich`` with persistent
+atomic-free ``dX``/``dW`` backward passes to reduce HBM traffic and activation memory across each MoE block."""
 
 from __future__ import annotations
 
@@ -60,7 +51,7 @@ def _gemma4_rmsnorm_fwd_kernel(
     tl.store(out_ptr + row * stride_or + offs, y.to(out_ptr.dtype.element_ty), mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_programs"])
 def _gemma4_rmsnorm_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -159,7 +150,7 @@ def _post_attn_split_pre_ffn_fwd_kernel(
     tl.store(h_router_ptr + out_base, (n_res2 * (w_r * router_root_size)).to(out_dtype), mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_programs"])
 def _post_attn_split_pre_ffn_bwd_kernel(
     d_res2_ptr,
     d_mlp_ptr,
@@ -317,7 +308,7 @@ def _post_ffn_sandwich_fwd_kernel(
     tl.store(out_ptr + row * stride_out + offs, out.to(out_ptr.dtype.element_ty), mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_programs"])
 def _post_ffn_sandwich_bwd_kernel(
     d_out_ptr,
     mlp_ptr,

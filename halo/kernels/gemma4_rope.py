@@ -1,10 +1,7 @@
 """Triton kernels for Gemma 4's QK-norm + proportional RoPE and shared-KV (``k_eq_v``) normalization.
 
-Each forward kernel fuses ``Gemma4RMSNorm`` (fp32 variance and weight multiply), rotary embedding (skipping the
-unrotated identity dimensions on Gemma 4's proportional global layers where ``rot_half < head_dim // 2``), and the
-``[B, S, H, D] -> [B, H, S, D]`` layout transpose into a single HBM pass. Each backward kernel uses persistent
-programs with deterministic partial-sum buffers for ``d_weight`` (zero atomics, zero second-pass weight reduction).
-"""
+Fuses ``Gemma4RMSNorm``, proportional rotary embedding, and ``[B, S, H, D] -> [B, H, S, D]`` transpose into one pass,
+with persistent atomic-free ``d_weight`` backward kernels."""
 
 from __future__ import annotations
 
@@ -44,7 +41,7 @@ def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "num_heads"])
 def _qk_norm_rope_fwd_kernel(
     x_ptr,
     w_ptr,
@@ -114,7 +111,7 @@ def _qk_norm_rope_fwd_kernel(
         h += 1
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_tokens", "seq_len", "num_heads", "num_programs"])
 def _qk_norm_rope_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -213,7 +210,7 @@ def _qk_norm_rope_bwd_kernel(
         tl.store(partial_dw_ptr + dw_base + HALF + offs, dw2_acc, mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "num_heads"])
 def _keqv_norm_rope_fwd_kernel(
     x_ptr,
     kw_ptr,
@@ -289,7 +286,7 @@ def _keqv_norm_rope_fwd_kernel(
         h += 1
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_tokens", "seq_len", "num_heads", "num_programs"])
 def _keqv_norm_rope_bwd_kernel(
     dk_ptr,
     dv_ptr,
@@ -397,7 +394,7 @@ def _keqv_norm_rope_bwd_kernel(
         tl.store(partial_dw_ptr + dw_base + HALF + offs, dw2_acc, mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "num_heads"])
 def _v_norm_transpose_fwd_kernel(
     x_ptr,
     out_ptr,
@@ -439,7 +436,7 @@ def _v_norm_transpose_fwd_kernel(
         h += 1
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "num_heads"])
 def _v_norm_transpose_bwd_kernel(
     dy_ptr,
     x_ptr,

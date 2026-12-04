@@ -1,13 +1,7 @@
 """Triton kernels for Gemma 4's MoE router (``Gemma4TextRouter``).
 
-``Gemma4TextRouter`` runs:
-1. Weightless RMSNorm + elementwise ``scale`` + ``hidden_size ** -0.5`` (fused into :func:`gemma4_router_norm_scale`,
-   saving the intermediate normalized activation and eliminating the second-pass ``GammaBetaBackward`` kernel).
-2. Linear projection ``[N, H] -> [N, E]`` (left on cuBLAS ``nn.Linear`` for TensorCore throughput and FSDP2/LoRA).
-3. fp32 softmax, top-k selection, top-k renormalization, and ``per_expert_scale[top_k_index]`` multiply (fused in
-   :func:`gemma4_router_topk_scale`, replacing PyTorch's contended 128-slot bf16 ``indexing_backward_kernel_stride_1``
-   atomics and separate topk/renorm/softmax backward passes with a single atomic-free persistent reduction kernel).
-"""
+Fuses pre-projection weightless RMSNorm + scale and post-projection top-k renormalization + ``per_expert_scale``
+multiplication, replacing PyTorch's atomic-contended indexing backward with a persistent deterministic reduction."""
 
 from __future__ import annotations
 
@@ -48,7 +42,7 @@ def _router_norm_scale_fwd_kernel(
     tl.store(out_ptr + row * stride_or + offs, y.to(out_ptr.dtype.element_ty), mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_programs"])
 def _router_norm_scale_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -94,7 +88,7 @@ def _router_norm_scale_bwd_kernel(
         tl.store(partial_dscale_ptr + pid * HIDDEN + offs, dscale_acc, mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _router_renorm_scale_fwd_kernel(
     topk_vals_ptr,
     topk_idx_ptr,
@@ -137,7 +131,7 @@ def _router_renorm_scale_fwd_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_programs"])
 def _router_topk_scale_bwd_kernel(
     d_weights_ptr,
     d_probs_ptr,
