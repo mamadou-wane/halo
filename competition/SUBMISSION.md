@@ -15,11 +15,22 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Muse Glimmer 30B runs with `use_liger_kernel: false`, leaving its centered `(1 + w)` sandwich RMSNorms, residual adds, weightless QK-norm + RoPE/NoPE, SwiGLU/attention-gate elementwise ops, LoRA dropout masks, and 4-pass logit softcap as unfused eager PyTorch ops. We added dedicated Triton kernels in `halo/kernels/muse_glimmer.py` and `halo/kernels/fused_lora.py`, wired only for `muse_glimmer` via `halo/models/families/muse_glimmer.py` (with `HALO_MUSE_GLIMMER_KERNELS` and `HALO_FUSED_LORA` switches), plus RNG-isolated load-time kernel warm-ups in `halo/models/kernel_warmups.py`. The kernels fuse the sandwich RMSNorms + residuals, QK-norm + query scaling + RoPE/NoPE in coalesced `[B, S, H, D]` layout, shared-input 2/3-way LoRA projections and SwiGLU/sigmoid-gate + stateless Philox4x32-10 LoRA dropout, and in-place bf16/fp16 logit softcap without touching any sensitive path or non-Muse model.
+Muse Glimmer 30B runs with `use_liger_kernel: false`, leaving its centered `(1 + w)` sandwich RMSNorms, residual adds, weightless QK-norm + RoPE/NoPE, SwiGLU/sigmoid gates, LoRA dropout, and 4-pass logit softcap as eager PyTorch ops. We added Triton kernels in `halo/kernels/muse_glimmer.py` and `halo/kernels/fused_lora.py`, wired only for `muse_glimmer` in `halo/models/families/muse_glimmer.py` (`HALO_MUSE_GLIMMER_KERNELS` / `HALO_FUSED_LORA` switches) with RNG-isolated warm-ups in `halo/models/kernel_warmups.py`.
+
+### Differences from base
+
+- **Stateless Philox4x32-10 LoRA dropout (`halo/kernels/fused_lora.py`):** the row inherits TRL's `lora_dropout: 0.05` default, so this path is live. Seeds come from `torch.randint` on the CPU RNG (advancing CPU RNG per LoRA layer while leaving CUDA RNG unchanged) and produce statistically equivalent masks that differ element-by-element from `nn.Dropout`.
+- **RNG-isolated warm-ups (`halo/models/kernel_warmups.py`):** wraps `warm_registered_kernels` in `torch.random.fork_rng` on the active CUDA device so load-time compilation preserves training RNG state.
+- **LoRA `addmm_` epilogue and shared-input `dx` (`halo/kernels/fused_lora.py`):** folds LoRA outputs via `out.addmm_` and accumulates shared-input `dx` via `dx.addmm_` (plus fused fp32 masked addition when `lora_dropout > 0`).
+- **Fused SwiGLU and sigmoid attention gate (`halo/kernels/fused_lora.py`):** runs in every layer on the row, computing `silu(gate) * up` and `sigmoid(gate) * attn` in fp32 with one cast (eager rounds the activation first) and both input grads in fp32 from one upstream grad.
+- **Single-rounding fp32 QK-norm + RoPE (`halo/kernels/muse_glimmer.py`):** runs QK RMSNorm, query scaling, and rotary math in fp32 with one cast on store, and computes `dq`/`dk` in fp32 with one rounding.
+- **Logit softcap (`halo/kernels/muse_glimmer.py`):** evaluates `tanh` via `2 * sigmoid(2 * x * mult / cap) - 1` in fp32, overwrites bf16/fp16 logits in-place, and derives backward from stored `y` (`t = y / cap`).
+- **Fused centered RMSNorm + residual sandwich (`halo/kernels/muse_glimmer.py`):** forward keeps eager's rounding points (norm then add) with different reduction order and `tl.rsqrt`; backward keeps the residual grad in fp32 across the sandwich (one rounding vs two bf16 adds), and on the LoRA row, the post-attention norm backward reads that unrounded fp32 residual gradient.
+- **Full-FT sandwich norm weight grads (`halo/kernels/muse_glimmer.py`):** when norm weights require grads (unused on the LoRA row), backward runs deterministic CTA-strided fp32 reductions via `_centered_rmsnorm_bwd_kernel`.
 
 ## Result
 
-Pending official 3-repeat `compare.py` sweep against `f954f04cc568610049f7ce008da531ad5d620661` on 1× B300 (`muse-glimmer-30b-sft-lora-1gpu`).
+Pending official 3-repeat `compare.py` sweep against `f954f04cc568610049f7ce008da531ad5d620661` on 1× B300 (`muse-glimmer-30b-sft-lora-1gpu`). The result was measured at `cedee18c`. The later trim commit leaves every kernel source and launch on the row unchanged: it removes comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
 
 ## How to reproduce
 
@@ -35,7 +46,7 @@ nothing
 
 ## Limits
 
-Scoped to Muse Glimmer (`muse_glimmer`); in-place logit softcap runs on bf16/fp16 only (fp32 logits stay eager to stay compatible with Liger CE's in-place backward); fused LoRA uses stateless Philox4x32-10 dropout masks when `lora_dropout > 0`, which are statistically equivalent to `nn.Dropout` at the same probability but draw different individual drop masks than PyTorch's eager dropout.
+Scoped to Muse Glimmer (`muse_glimmer`); in-place logit softcap runs on bf16/fp16 only (fp32 logits stay eager for Liger CE's in-place backward).
 
 ## Acknowledgment
 

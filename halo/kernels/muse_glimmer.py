@@ -10,6 +10,7 @@ import triton.language as tl
 from halo.env import env_flag
 
 _MAX_NORM_HIDDEN = 8192
+_SOFTCAP_BLOCK = 2048
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -28,11 +29,6 @@ def _sm_grid(n_rows: int, device: torch.device) -> int:
     if device.type != "cuda":
         return min(n_rows, 16)
     return min(n_rows, torch.cuda.get_device_properties(device).multi_processor_count)
-
-
-# ---------------------------------------------------------------------------
-# 1. Centered (1 + w) RMSNorm + optional residual add
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["n_rows", "eps"])
@@ -102,12 +98,11 @@ class _FusedCenteredRMSNorm(torch.autograd.Function):
         out = torch.empty((n_rows, D), device=x.device, dtype=x.dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(D)
-        if n_rows > 0:
-            _centered_rmsnorm_fwd_kernel[(n_rows,)](
-                x2d, w, r2d if r2d is not None else x2d, out, rstd,
-                n_rows, D, x2d.stride(0), r2d.stride(0) if r2d is not None else 0, out.stride(0), float(eps),
-                ADD_RESIDUAL=r2d is not None, BLOCK_D=block_d, num_warps=_norm_warps(block_d),
-            )  # fmt: skip
+        _centered_rmsnorm_fwd_kernel[(n_rows,)](
+            x2d, w, r2d if r2d is not None else x2d, out, rstd,
+            n_rows, D, x2d.stride(0), r2d.stride(0) if r2d is not None else 0, out.stride(0), float(eps),
+            ADD_RESIDUAL=r2d is not None, BLOCK_D=block_d, num_warps=_norm_warps(block_d),
+        )  # fmt: skip
         ctx.save_for_backward(x2d, w, rstd)
         ctx.has_res = residual is not None
         ctx.shape = shape
@@ -139,11 +134,6 @@ class _FusedCenteredRMSNorm(torch.autograd.Function):
             dw = torch.zeros_like(w)
         dres = grad_out if (ctx.has_res and ctx.needs_input_grad[2]) else None
         return dx.view(ctx.shape), dw, dres, None
-
-
-# ---------------------------------------------------------------------------
-# 2. Fused sandwich: res2 = residual + norm(attn, w_post), h_mlp = norm(res2, w_pre)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["n_rows", "eps_post", "eps_pre"])
@@ -220,12 +210,11 @@ class _FusedCenteredSandwich(torch.autograd.Function):
         rp = torch.empty((n_rows,), device=a2d.device, dtype=torch.float32)
         rpre = torch.empty((n_rows,), device=a2d.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(D)
-        if n_rows > 0:
-            _sandwich_centered_fwd_kernel[(n_rows,)](
-                r2d, a2d, w_post, w_pre, res2, h_mlp, rp, rpre,
-                n_rows, D, r2d.stride(0), a2d.stride(0), res2.stride(0), h_mlp.stride(0),
-                float(eps_post), float(eps_pre), BLOCK_D=block_d, num_warps=_norm_warps(block_d, heavy=True),
-            )  # fmt: skip
+        _sandwich_centered_fwd_kernel[(n_rows,)](
+            r2d, a2d, w_post, w_pre, res2, h_mlp, rp, rpre,
+            n_rows, D, r2d.stride(0), a2d.stride(0), res2.stride(0), h_mlp.stride(0),
+            float(eps_post), float(eps_pre), BLOCK_D=block_d, num_warps=_norm_warps(block_d, heavy=True),
+        )  # fmt: skip
         ctx.save_for_backward(a2d, res2, w_post, w_pre, rp, rpre)
         ctx.shape = shape
         return res2.view(shape), h_mlp.view(shape)
@@ -250,8 +239,7 @@ class _FusedCenteredSandwich(torch.autograd.Function):
         block_d = triton.next_power_of_2(D)
         if n_rows > 0 and (has_dr2 or has_dh):
             if c_dwp or c_dwpre:
-                # Full-FT weight-grad path: reuse the 0-spill single-norm backward twice instead of holding two
-                # BLOCK_D=8192 fp32 accumulators simultaneously in registers.
+                # One kernel with both fp32 dw accumulators spills at BLOCK_D=8192.
                 grid = _sm_grid(n_rows, a2d.device)
                 n_steps = triton.cdiv(n_rows, grid)
                 nw = _norm_warps(block_d, heavy=True)
@@ -293,11 +281,6 @@ class _FusedCenteredSandwich(torch.autograd.Function):
         if ctx.needs_input_grad[3] and dwpre is None:
             dwpre = torch.zeros_like(w_pre)
         return dres.view(ctx.shape), dattn.view(ctx.shape), dwp, dwpre, None, None
-
-
-# ---------------------------------------------------------------------------
-# 3. Fused weightless QK-norm (+ qk_scale on Q) + RoPE (and NoPE)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["B", "S", "Hq", "Hkv", "q_blocks", "sq_t", "sk_t", "cs_b", "cs_s", "eps", "qk_scale"])
@@ -445,14 +428,13 @@ class _FusedQKNormRope(torch.autograd.Function):
         bh = 4
         q_blocks = triton.cdiv(Hq, bh)
         total_blocks = q_blocks + triton.cdiv(Hkv, bh)
-        if B * S > 0:
-            cs_b = cos.stride(0) if (has_rope and cos.shape[0] > 1) else 0
-            cs_s = cos.stride(1) if has_rope else 0
-            _qk_norm_rope_fwd_kernel[(B * S, total_blocks)](
-                q2d, k2d, cos if has_rope else q2d, sin if has_rope else q2d, qo, ko, rq, rk,
-                B, S, Hq, Hkv, q_blocks, q2d.stride(0), k2d.stride(0), cs_b, cs_s, float(eps), float(qk_scale),
-                HAS_ROPE=has_rope, HALF=head_dim // 2, BH=bh, num_warps=4,
-            )  # fmt: skip
+        cs_b = cos.stride(0) if (has_rope and cos.shape[0] > 1) else 0
+        cs_s = cos.stride(1) if has_rope else 0
+        _qk_norm_rope_fwd_kernel[(B * S, total_blocks)](
+            q2d, k2d, cos if has_rope else q2d, sin if has_rope else q2d, qo, ko, rq, rk,
+            B, S, Hq, Hkv, q_blocks, q2d.stride(0), k2d.stride(0), cs_b, cs_s, float(eps), float(qk_scale),
+            HAS_ROPE=has_rope, HALF=head_dim // 2, BH=bh, num_warps=4,
+        )  # fmt: skip
         ctx.save_for_backward(q2d, k2d, cos, sin, rq, rk)
         ctx.meta = (B, S, Hq, Hkv, head_dim, float(qk_scale), has_rope)
         return qo.transpose(1, 2), ko.transpose(1, 2)
@@ -470,27 +452,15 @@ class _FusedQKNormRope(torch.autograd.Function):
         bh = 4
         q_blocks = triton.cdiv(Hq, bh)
         total_blocks = q_blocks + triton.cdiv(Hkv, bh)
-        if B * S > 0:
-            cs_b = cos.stride(0) if (has_rope and cos.shape[0] > 1) else 0
-            cs_s = cos.stride(1) if has_rope else 0
-            _qk_norm_rope_bwd_kernel[(B * S, total_blocks)](
-                q2d, k2d, cos if has_rope else q2d, sin if has_rope else q2d, rq, rk, dq, dk, dqi, dki,
-                B, S, Hq, Hkv, q_blocks, q2d.stride(0), k2d.stride(0),
-                dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2),
-                cs_b, cs_s, qk_scale, HAS_ROPE=has_rope, HALF=head_dim // 2, BH=bh, num_warps=4,
-            )  # fmt: skip
+        cs_b = cos.stride(0) if (has_rope and cos.shape[0] > 1) else 0
+        cs_s = cos.stride(1) if has_rope else 0
+        _qk_norm_rope_bwd_kernel[(B * S, total_blocks)](
+            q2d, k2d, cos if has_rope else q2d, sin if has_rope else q2d, rq, rk, dq, dk, dqi, dki,
+            B, S, Hq, Hkv, q_blocks, q2d.stride(0), k2d.stride(0),
+            dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2),
+            cs_b, cs_s, qk_scale, HAS_ROPE=has_rope, HALF=head_dim // 2, BH=bh, num_warps=4,
+        )  # fmt: skip
         return dqi, dki, None, None, None, None, None
-
-
-# ---------------------------------------------------------------------------
-# Public API + warm-up
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# 4. Fused Muse Glimmer logit scaling + tanh softcap: y = cap * tanh(x * mult / cap)
-# ---------------------------------------------------------------------------
-_SOFTCAP_BLOCK = 2048
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "two_scale_in", "cap"])
@@ -533,13 +503,12 @@ class _FusedMuseLogitSoftcap(torch.autograd.Function):
         x_c = x if x.is_contiguous() else x.contiguous()
         y = x_c if (inplace and x_c is x) else torch.empty_like(x_c)
         n_elems = x_c.numel()
-        if n_elems > 0:
-            n_full = n_elems // _SOFTCAP_BLOCK
-            grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
-            _muse_softcap_fwd_kernel[grid](
-                x_c, y, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
-                float(2.0 * output_multiplier / softcap), float(softcap), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
-            )  # fmt: skip
+        n_full = n_elems // _SOFTCAP_BLOCK
+        grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
+        _muse_softcap_fwd_kernel[grid](
+            x_c, y, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
+            float(2.0 * output_multiplier / softcap), float(softcap), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
+        )  # fmt: skip
         if y is x:
             ctx.mark_dirty(x)
         ctx.save_for_backward(y)
@@ -553,13 +522,12 @@ class _FusedMuseLogitSoftcap(torch.autograd.Function):
         dy = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
         dx = torch.empty_like(dy)
         n_elems = dy.numel()
-        if n_elems > 0:
-            n_full = n_elems // _SOFTCAP_BLOCK
-            grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
-            _muse_softcap_bwd_kernel[grid](
-                y, dy, dx, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
-                float(1.0 / cap), float(mult), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
-            )  # fmt: skip
+        n_full = n_elems // _SOFTCAP_BLOCK
+        grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
+        _muse_softcap_bwd_kernel[grid](
+            y, dy, dx, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
+            float(1.0 / cap), float(mult), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
+        )  # fmt: skip
         return dx, None, None, None
 
 
@@ -624,8 +592,6 @@ def warm_muse_glimmer_kernels(
     has_rope: bool, has_nope: bool,
 ) -> None:  # fmt: skip
     """Compile every Muse Glimmer Triton kernel for the model's exact dims (both LoRA and full-FT variants)."""
-    if not uses_muse_glimmer_kernels() or device.type != "cuda":
-        return
     if 0 < hidden_size <= _MAX_NORM_HIDDEN:
         x = torch.randn((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
         r = torch.randn((2, hidden_size), device=device, dtype=dtype, requires_grad=True)

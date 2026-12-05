@@ -1,6 +1,4 @@
-"""Fused LoRA linear kernels for Muse Glimmer: 4-contiguous-block 128-bit coalesced stateless Philox4x32-10 dropout
-(zero bool-mask HBM traffic), in-place ``addmm_`` epilogues, shared-input 2/3-way multi-projection LoRA (single read
-of ``x`` and fused ``dx`` accumulation), and fused gated-activation (SwiGLU / sigmoid-gate) + LoRA dropout."""
+"""Fused LoRA linear kernels for Muse Glimmer: Philox4x32-10 dropout, multi-projection LoRA, and gated activation."""
 
 from __future__ import annotations
 
@@ -34,7 +32,24 @@ def _o(base, lane, c: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _mdrop_c(x_ptr, y0, y1, y2, ra, rb, rc, base, lane, tail, t, ik, c: tl.constexpr, N: tl.constexpr, B: tl.constexpr, F: tl.constexpr):  # fmt: skip
+def _mdrop_c(
+    x_ptr,
+    y0,
+    y1,
+    y2,
+    ra,
+    rb,
+    rc,
+    base,
+    lane,
+    tail,
+    t,
+    ik,
+    c: tl.constexpr,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    F: tl.constexpr,
+):
     o = _o(base, lane, c, B)
     if F:
         x = tl.load(x_ptr + o)
@@ -54,7 +69,24 @@ def _mdrop_c(x_ptr, y0, y1, y2, ra, rb, rc, base, lane, tail, t, ik, c: tl.const
 
 
 @triton.jit
-def _mmadd_c(dx_p, l0, l1, l2, ra, rb, rc, base, lane, tail, t, ik, c: tl.constexpr, N: tl.constexpr, B: tl.constexpr, F: tl.constexpr):  # fmt: skip
+def _mmadd_c(
+    dx_p,
+    l0,
+    l1,
+    l2,
+    ra,
+    rb,
+    rc,
+    base,
+    lane,
+    tail,
+    t,
+    ik,
+    c: tl.constexpr,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    F: tl.constexpr,
+):
     o = _o(base, lane, c, B)
     if F:
         dx = tl.load(dx_p + o)
@@ -76,7 +108,23 @@ def _mmadd_c(dx_p, l0, l1, l2, ra, rb, rc, base, lane, tail, t, ik, c: tl.conste
 
 
 @triton.jit
-def _gact_f_c(ap, bp, yp, ydp, r, base, lane, tail, t, ik, c: tl.constexpr, SWI: tl.constexpr, DRP: tl.constexpr, B: tl.constexpr, F: tl.constexpr):  # fmt: skip
+def _gact_f_c(
+    ap,
+    bp,
+    yp,
+    ydp,
+    r,
+    base,
+    lane,
+    tail,
+    t,
+    ik,
+    c: tl.constexpr,
+    SWI: tl.constexpr,
+    DRP: tl.constexpr,
+    B: tl.constexpr,
+    F: tl.constexpr,
+):
     o = _o(base, lane, c, B)
     if F:
         a, b = tl.load(ap + o), tl.load(bp + o)
@@ -97,7 +145,25 @@ def _gact_f_c(ap, bp, yp, ydp, r, base, lane, tail, t, ik, c: tl.constexpr, SWI:
 
 
 @triton.jit
-def _gact_b_c(ap, bp, dxbp, dxlp, dap, dbp, r, base, lane, tail, t, ik, c: tl.constexpr, SWI: tl.constexpr, DRP: tl.constexpr, B: tl.constexpr, F: tl.constexpr):  # fmt: skip
+def _gact_b_c(
+    ap,
+    bp,
+    dxbp,
+    dxlp,
+    dap,
+    dbp,
+    r,
+    base,
+    lane,
+    tail,
+    t,
+    ik,
+    c: tl.constexpr,
+    SWI: tl.constexpr,
+    DRP: tl.constexpr,
+    B: tl.constexpr,
+    F: tl.constexpr,
+):
     o = _o(base, lane, c, B)
     if F:
         a, b = tl.load(ap + o), tl.load(bp + o)
@@ -123,7 +189,9 @@ def _gact_b_c(ap, bp, dxbp, dxlp, dap, dbp, r, base, lane, tail, t, ik, c: tl.co
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "s0", "s1", "s2"])
-def _multi_philox4x_dropout_fwd_kernel(x_ptr, y0, y1, y2, n_full, tail, p_thresh_f32, inv_keep, s0, s1, s2, N_OUT: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+def _multi_philox4x_dropout_fwd_kernel(
+    x_ptr, y0, y1, y2, n_full, tail, p_thresh_f32, inv_keep, s0, s1, s2, N_OUT: tl.constexpr, BLOCK: tl.constexpr
+):
     pid = tl.program_id(0).to(tl.int64)
     lane, base, t = tl.arange(0, BLOCK), pid * (4 * BLOCK), _p4x_thresh(p_thresh_f32)
     a0, a1, a2, a3 = _philox4x_u32(s0, pid, lane, BLOCK)
@@ -142,7 +210,9 @@ def _multi_philox4x_dropout_fwd_kernel(x_ptr, y0, y1, y2, n_full, tail, p_thresh
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "s0", "s1", "s2"])
-def _multi_philox4x_masked_add_kernel(dx_ptr, l0, l1, l2, n_full, tail, p_thresh_f32, inv_keep, s0, s1, s2, N_IN: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+def _multi_philox4x_masked_add_kernel(
+    dx_ptr, l0, l1, l2, n_full, tail, p_thresh_f32, inv_keep, s0, s1, s2, N_IN: tl.constexpr, BLOCK: tl.constexpr
+):
     pid = tl.program_id(0).to(tl.int64)
     lane, base, t = tl.arange(0, BLOCK), pid * (4 * BLOCK), _p4x_thresh(p_thresh_f32)
     a0, a1, a2, a3 = _philox4x_u32(s0, pid, lane, BLOCK)
@@ -161,7 +231,20 @@ def _multi_philox4x_masked_add_kernel(dx_ptr, l0, l1, l2, n_full, tail, p_thresh
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "seed"])
-def _gated_act_philox4x_fwd_kernel(ap, bp, yp, ydp, n_full, tail, p_thresh_f32, inv_keep, seed, IS_SWIGLU: tl.constexpr, HAS_DROP: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+def _gated_act_philox4x_fwd_kernel(
+    ap,
+    bp,
+    yp,
+    ydp,
+    n_full,
+    tail,
+    p_thresh_f32,
+    inv_keep,
+    seed,
+    IS_SWIGLU: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     pid = tl.program_id(0).to(tl.int64)
     lane, base = tl.arange(0, BLOCK), pid * (4 * BLOCK)
     r0, r1, r2, r3 = _philox4x_u32(seed, pid, lane, BLOCK) if HAS_DROP else (0, 0, 0, 0)
@@ -179,7 +262,22 @@ def _gated_act_philox4x_fwd_kernel(ap, bp, yp, ydp, n_full, tail, p_thresh_f32, 
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "seed"])
-def _gated_act_philox4x_bwd_kernel(ap, bp, dxbp, dxlp, dap, dbp, n_full, tail, p_thresh_f32, inv_keep, seed, IS_SWIGLU: tl.constexpr, HAS_DROP: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
+def _gated_act_philox4x_bwd_kernel(
+    ap,
+    bp,
+    dxbp,
+    dxlp,
+    dap,
+    dbp,
+    n_full,
+    tail,
+    p_thresh_f32,
+    inv_keep,
+    seed,
+    IS_SWIGLU: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     pid = tl.program_id(0).to(tl.int64)
     lane, base = tl.arange(0, BLOCK), pid * (4 * BLOCK)
     r0, r1, r2, r3 = _philox4x_u32(seed, pid, lane, BLOCK) if HAS_DROP else (0, 0, 0, 0)
@@ -241,14 +339,10 @@ def _lora_bwd_parts(dout, x_drop, h, lb, scaling: float, need_la: bool, need_lb:
 
 
 class _FusedLoraMultiLinear(torch.autograd.Function):
-    """Shared-input 2- or 3-way fused LoRA (+ optional trailing plain linear): single read of ``x`` for multi-seed
-    Philox dropout and in-place ``addmm_`` + multi-seed masked-add for ``dx`` (zero autograd ``add`` kernels)."""
-
     @staticmethod
     def forward(ctx, x, n_lora: int, has_extra: bool, dropout_p: float, scalings: tuple[float, ...], *tensors):
         shape = x.shape
         x2d = _contig2d(x, shape[-1])
-        M = x2d.shape[0]
         bws = [tensors[4 * i] for i in range(n_lora)]
         bbs = [tensors[4 * i + 1] for i in range(n_lora)]
         las = [tensors[4 * i + 2] for i in range(n_lora)]
@@ -256,31 +350,23 @@ class _FusedLoraMultiLinear(torch.autograd.Function):
         ew, eb = (tensors[4 * n_lora], tensors[4 * n_lora + 1]) if has_extra else (None, None)
 
         outs, hs = [], []
-        if M == 0:
-            x_drops, seeds = [x2d] * n_lora, [0] * n_lora
-            for i in range(n_lora):
-                outs.append(torch.empty((0, bws[i].shape[0]), device=x.device, dtype=x.dtype))
-                hs.append(torch.empty((0, las[i].shape[0]), device=x.device, dtype=x.dtype))
-            if has_extra:
-                outs.append(torch.empty((0, ew.shape[0]), device=x.device, dtype=x.dtype))
+        if dropout_p > 0.0:
+            seeds = [_draw_seed() for _ in range(n_lora)]
+            x_drops = [torch.empty_like(x2d) for _ in range(n_lora)]
+            grid, nf, tail = _split4(x2d.numel())
+            _multi_philox4x_dropout_fwd_kernel[grid](
+                x2d, x_drops[0], x_drops[1], x_drops[2] if n_lora == 3 else x_drops[1],
+                nf, tail, *_p_args(dropout_p), seeds[0], seeds[1], seeds[2] if n_lora == 3 else 0,
+                N_OUT=n_lora, BLOCK=_BLOCK, num_warps=8,
+            )  # fmt: skip
         else:
-            if dropout_p > 0.0:
-                seeds = [_draw_seed() for _ in range(n_lora)]
-                x_drops = [torch.empty_like(x2d) for _ in range(n_lora)]
-                grid, nf, tail = _split4(x2d.numel())
-                _multi_philox4x_dropout_fwd_kernel[grid](
-                    x2d, x_drops[0], x_drops[1], x_drops[2] if n_lora == 3 else x_drops[1],
-                    nf, tail, *_p_args(dropout_p), seeds[0], seeds[1], seeds[2] if n_lora == 3 else 0,
-                    N_OUT=n_lora, BLOCK=_BLOCK, num_warps=8,
-                )  # fmt: skip
-            else:
-                seeds, x_drops = [0] * n_lora, [x2d] * n_lora
-            for i in range(n_lora):
-                out, h = _mm_lora(x2d, x_drops[i], bws[i], bbs[i], las[i], lbs[i], float(scalings[i]))
-                outs.append(out)
-                hs.append(h)
-            if has_extra:
-                outs.append(torch.addmm(eb, x2d, ew.t()) if eb is not None else torch.mm(x2d, ew.t()))
+            seeds, x_drops = [0] * n_lora, [x2d] * n_lora
+        for i in range(n_lora):
+            out, h = _mm_lora(x2d, x_drops[i], bws[i], bbs[i], las[i], lbs[i], float(scalings[i]))
+            outs.append(out)
+            hs.append(h)
+        if has_extra:
+            outs.append(torch.addmm(eb, x2d, ew.t()) if eb is not None else torch.mm(x2d, ew.t()))
 
         need_orig = any(w.requires_grad for w in bws) or (has_extra and ew.requires_grad)
         saved = [x2d if need_orig else None, *x_drops, *hs, *bws, *las, *lbs] + ([ew] if has_extra else [])
@@ -310,92 +396,61 @@ class _FusedLoraMultiLinear(torch.autograd.Function):
         )
         ew = s[1 + 5 * n_lora] if has_extra else None
 
-        K, M = bws[0].shape[1], x_drops[0].shape[0]
         need_x, t_needs = ctx.needs_input_grad[0], ctx.needs_input_grad[5:]
         dx: torch.Tensor | None = None
         t_grads: list[torch.Tensor | None] = [None] * len(t_needs)
 
-        if M == 0:
-            dx = torch.empty((0, K), device=x_drops[0].device, dtype=x_drops[0].dtype) if need_x else None
-            for i in range(n_lora):
-                t_grads[4 * i] = torch.zeros_like(bws[i]) if t_needs[4 * i] else None
-                t_grads[4 * i + 1] = (
-                    torch.zeros((bws[i].shape[0],), device=bws[i].device, dtype=bws[i].dtype)
-                    if (has_bbs[i] and t_needs[4 * i + 1])
-                    else None
-                )
-                t_grads[4 * i + 2] = torch.zeros_like(las[i]) if t_needs[4 * i + 2] else None
-                t_grads[4 * i + 3] = torch.zeros_like(lbs[i]) if t_needs[4 * i + 3] else None
-            if has_extra:
-                t_grads[4 * n_lora] = torch.zeros_like(ew) if t_needs[4 * n_lora] else None
-                t_grads[4 * n_lora + 1] = (
-                    torch.zeros((ew.shape[0],), device=ew.device, dtype=ew.dtype)
-                    if (has_eb and t_needs[4 * n_lora + 1])
-                    else None
-                )
-        else:
-            dxls: list[torch.Tensor] = []
-            for i in range(n_lora):
-                if grad_outs[i] is None:
-                    if dropout_p > 0.0 and need_x:
-                        dxls.append(torch.zeros((M, K), device=x_drops[0].device, dtype=x_drops[0].dtype))
-                    continue
-                dout = _contig2d(grad_outs[i], bws[i].shape[0])
-                n_bw, n_bb, n_la, n_lb = t_needs[4 * i : 4 * i + 4]
-                dh, t_grads[4 * i + 2], t_grads[4 * i + 3] = _lora_bwd_parts(
-                    dout, x_drops[i], hs[i], lbs[i], scalings[i], n_la, n_lb, need_x
-                )
-                if need_x:
-                    dx = torch.mm(dout, bws[i]) if dx is None else dx.addmm_(dout, bws[i], beta=1.0, alpha=1.0)
-                    if dropout_p > 0.0:
-                        dxls.append(torch.mm(dh, las[i]))
-                    else:
-                        dx.addmm_(dh, las[i], beta=1.0, alpha=1.0)
-                if n_bw:
-                    t_grads[4 * i] = torch.mm(dout.t(), x2d_orig)
-                if has_bbs[i] and n_bb:
-                    t_grads[4 * i + 1] = dout.sum(dim=0)
-            if has_extra and grad_outs[n_lora] is not None:
-                dout_e = _contig2d(grad_outs[n_lora], ew.shape[0])
-                if need_x:
-                    dx = torch.mm(dout_e, ew) if dx is None else dx.addmm_(dout_e, ew, beta=1.0, alpha=1.0)
-                if t_needs[4 * n_lora]:
-                    t_grads[4 * n_lora] = torch.mm(dout_e.t(), x2d_orig)
-                if has_eb and t_needs[4 * n_lora + 1]:
-                    t_grads[4 * n_lora + 1] = dout_e.sum(dim=0)
-            if need_x and dropout_p > 0.0 and dx is not None:
-                grid, nf, tail = _split4(dx.numel())
-                _multi_philox4x_masked_add_kernel[grid](
-                    dx, dxls[0], dxls[1], dxls[2] if n_lora == 3 else dxls[1],
-                    nf, tail, *_p_args(dropout_p), seeds[0], seeds[1], seeds[2] if n_lora == 3 else 0,
-                    N_IN=n_lora, BLOCK=_BLOCK, num_warps=8,
-                )  # fmt: skip
+        dxls: list[torch.Tensor] = []
+        for i in range(n_lora):
+            dout = _contig2d(grad_outs[i], bws[i].shape[0])
+            n_bw, n_bb, n_la, n_lb = t_needs[4 * i : 4 * i + 4]
+            dh, t_grads[4 * i + 2], t_grads[4 * i + 3] = _lora_bwd_parts(
+                dout, x_drops[i], hs[i], lbs[i], scalings[i], n_la, n_lb, need_x
+            )
+            if need_x:
+                dx = torch.mm(dout, bws[i]) if dx is None else dx.addmm_(dout, bws[i], beta=1.0, alpha=1.0)
+                if dropout_p > 0.0:
+                    dxls.append(torch.mm(dh, las[i]))
+                else:
+                    dx.addmm_(dh, las[i], beta=1.0, alpha=1.0)
+            if n_bw:
+                t_grads[4 * i] = torch.mm(dout.t(), x2d_orig)
+            if has_bbs[i] and n_bb:
+                t_grads[4 * i + 1] = dout.sum(dim=0)
+        if has_extra:
+            dout_e = _contig2d(grad_outs[n_lora], ew.shape[0])
+            if need_x:
+                dx = torch.mm(dout_e, ew) if dx is None else dx.addmm_(dout_e, ew, beta=1.0, alpha=1.0)
+            if t_needs[4 * n_lora]:
+                t_grads[4 * n_lora] = torch.mm(dout_e.t(), x2d_orig)
+            if has_eb and t_needs[4 * n_lora + 1]:
+                t_grads[4 * n_lora + 1] = dout_e.sum(dim=0)
+        if need_x and dropout_p > 0.0 and dx is not None:
+            grid, nf, tail = _split4(dx.numel())
+            _multi_philox4x_masked_add_kernel[grid](
+                dx, dxls[0], dxls[1], dxls[2] if n_lora == 3 else dxls[1],
+                nf, tail, *_p_args(dropout_p), seeds[0], seeds[1], seeds[2] if n_lora == 3 else 0,
+                N_IN=n_lora, BLOCK=_BLOCK, num_warps=8,
+            )  # fmt: skip
         return (dx.view(shape) if dx is not None else None), None, None, None, None, *t_grads
 
 
 class _FusedGatedLoraLinear(torch.autograd.Function):
-    """Fused ``((silu(a) if is_swiglu else sigmoid(a)) * b) -> LoRA linear``: computes activation + Philox dropout in
-    one pass and folds backward masked-add into activation backward without ever materializing ``d_act``."""
-
     @staticmethod
     def forward(ctx, a, b, base_w, base_b, lora_a, lora_b, scaling: float, dropout_p: float, is_swiglu: bool):
         shape = a.shape
         a2d, b2d = _contig2d(a, shape[-1]), _contig2d(b, shape[-1])
-        N, M = base_w.shape[0], a2d.shape[0]
-        if M == 0:
-            out = torch.empty((0, N), device=a.device, dtype=a.dtype)
-            y, y_drop, h, seed = a2d, a2d, torch.empty((0, lora_a.shape[0]), device=a.device, dtype=a.dtype), 0
-        else:
-            has_drop = dropout_p > 0.0
-            seed = _draw_seed() if has_drop else 0
-            y = torch.empty_like(a2d)
-            y_drop = torch.empty_like(a2d) if has_drop else y
-            grid, nf, tail = _split4(a2d.numel())
-            _gated_act_philox4x_fwd_kernel[grid](
-                a2d, b2d, y, y_drop, nf, tail, *_p_args(dropout_p), seed,
-                IS_SWIGLU=is_swiglu, HAS_DROP=has_drop, BLOCK=_BLOCK, num_warps=8,
-            )  # fmt: skip
-            out, h = _mm_lora(y, y_drop, base_w, base_b, lora_a, lora_b, float(scaling))
+        N = base_w.shape[0]
+        has_drop = dropout_p > 0.0
+        seed = _draw_seed() if has_drop else 0
+        y = torch.empty_like(a2d)
+        y_drop = torch.empty_like(a2d) if has_drop else y
+        grid, nf, tail = _split4(a2d.numel())
+        _gated_act_philox4x_fwd_kernel[grid](
+            a2d, b2d, y, y_drop, nf, tail, *_p_args(dropout_p), seed,
+            IS_SWIGLU=is_swiglu, HAS_DROP=has_drop, BLOCK=_BLOCK, num_warps=8,
+        )  # fmt: skip
+        out, h = _mm_lora(y, y_drop, base_w, base_b, lora_a, lora_b, float(scaling))
         ctx.save_for_backward(a2d, b2d, y if base_w.requires_grad else None, y_drop, base_w, lora_a, lora_b, h)
         ctx.meta = (shape, float(scaling), float(dropout_p), seed, base_b is not None, bool(is_swiglu))
         return out.view(*shape[:-1], N).detach()
@@ -404,33 +459,24 @@ class _FusedGatedLoraLinear(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         a2d, b2d, y_orig, y_drop, base_w, lora_a, lora_b, h = ctx.saved_tensors
         shape, scaling, dropout_p, seed, has_bias, is_swiglu = ctx.meta
-        N, K = base_w.shape
-        M = a2d.shape[0]
+        N = base_w.shape[0]
         need_a_in, need_b_in, need_w, need_bb, need_la, need_lb = ctx.needs_input_grad[:6]
-        da_in = db_in = dw = dbb = dla = dlb = None
-        if M == 0:
-            da_in = torch.empty((0, K), device=a2d.device, dtype=a2d.dtype) if need_a_in else None
-            db_in = torch.empty((0, K), device=b2d.device, dtype=b2d.dtype) if need_b_in else None
-            dw = torch.zeros_like(base_w) if need_w else None
-            dbb = torch.zeros((N,), device=a2d.device, dtype=a2d.dtype) if (has_bias and need_bb) else None
-            dla = torch.zeros_like(lora_a) if need_la else None
-            dlb = torch.zeros_like(lora_b) if need_lb else None
-        else:
-            dout = _contig2d(grad_out, N)
-            need_ab = need_a_in or need_b_in
-            dh, dla, dlb = _lora_bwd_parts(dout, y_drop, h, lora_b, scaling, need_la, need_lb, need_ab)
-            if need_ab:
-                has_drop = dropout_p > 0.0
-                dxb = torch.mm(dout, base_w)
-                dxl = torch.mm(dh, lora_a) if has_drop else dxb.addmm_(dh, lora_a, beta=1.0, alpha=1.0)
-                da_in, db_in = torch.empty_like(a2d), torch.empty_like(b2d)
-                grid, nf, tail = _split4(a2d.numel())
-                _gated_act_philox4x_bwd_kernel[grid](
-                    a2d, b2d, dxb, dxl, da_in, db_in, nf, tail, *_p_args(dropout_p), seed,
-                    IS_SWIGLU=is_swiglu, HAS_DROP=has_drop, BLOCK=_BLOCK, num_warps=8,
-                )  # fmt: skip
-            dw = torch.mm(dout.t(), y_orig) if need_w else None
-            dbb = dout.sum(dim=0) if (has_bias and need_bb) else None
+        da_in = db_in = None
+        dout = _contig2d(grad_out, N)
+        need_ab = need_a_in or need_b_in
+        dh, dla, dlb = _lora_bwd_parts(dout, y_drop, h, lora_b, scaling, need_la, need_lb, need_ab)
+        if need_ab:
+            has_drop = dropout_p > 0.0
+            dxb = torch.mm(dout, base_w)
+            dxl = torch.mm(dh, lora_a) if has_drop else dxb.addmm_(dh, lora_a, beta=1.0, alpha=1.0)
+            da_in, db_in = torch.empty_like(a2d), torch.empty_like(b2d)
+            grid, nf, tail = _split4(a2d.numel())
+            _gated_act_philox4x_bwd_kernel[grid](
+                a2d, b2d, dxb, dxl, da_in, db_in, nf, tail, *_p_args(dropout_p), seed,
+                IS_SWIGLU=is_swiglu, HAS_DROP=has_drop, BLOCK=_BLOCK, num_warps=8,
+            )  # fmt: skip
+        dw = torch.mm(dout.t(), y_orig) if need_w else None
+        dbb = dout.sum(dim=0) if (has_bias and need_bb) else None
         return (
             da_in.view(shape) if (need_a_in and da_in is not None) else None,
             db_in.view(shape) if (need_b_in and db_in is not None) else None,

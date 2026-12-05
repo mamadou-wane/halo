@@ -21,13 +21,7 @@ def register_kernel_warmup(warmup: KernelWarmup) -> None:
 def warm_registered_kernels(model: nn.Module) -> None:
     """Runs every registered warm-up with autograd on, inference mode off, and forked CPU/CUDA RNG so dummy warm-up
     draws never perturb downstream model or adapter initialization."""
-    devices: list[int] = []
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        dev_set = {
-            p.device.index for p in model.parameters() if p.device.type == "cuda" and p.device.index is not None
-        }
-        dev_set.add(torch.cuda.current_device())
-        devices = sorted(dev_set)
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() and torch.cuda.is_initialized() else []
     with torch.random.fork_rng(devices=devices), torch.inference_mode(False), torch.enable_grad():
         for warmup in _warmups:
             warmup(model)
