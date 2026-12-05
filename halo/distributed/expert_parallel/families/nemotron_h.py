@@ -9,12 +9,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.nemotron_router import (
-    fused_group_limited_sigmoid_router,
-    nemotron_router_linear_fp32,
-    supports_nemotron_group_limited_router,
-    uses_nemotron_fused_router,
-)
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -64,34 +58,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
-        if uses_nemotron_fused_router():
-            return nemotron_router_linear_fp32(flat, self.gate.weight)
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
-
-    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Use the fused group-limited sigmoid router on CUDA when routing replay is inactive."""
-        if uses_nemotron_fused_router() and router_logits.is_cuda and self._forced_topk_indices is None:
-            target = self._native_balancing_target()
-            if not (target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal()):
-                bias = getattr(*target) if target is not None else None
-                transient = self._transient_balancing_bias(router_logits)
-                if transient is not None:
-                    bias = transient if bias is None else (bias + transient)
-                if supports_nemotron_group_limited_router(
-                    router_logits, bias, self.n_group, self.topk_group, self.top_k
-                ):
-                    return fused_group_limited_sigmoid_router(
-                        router_logits,
-                        bias,
-                        n_group=self.n_group,
-                        topk_group=self.topk_group,
-                        top_k=self.top_k,
-                        norm_topk_prob=self.norm_topk_prob,
-                        routed_scaling_factor=self.routed_scaling_factor,
-                        eps=self._TOPK_WEIGHT_NORM_EPS,
-                    )
-        return super().route_tokens_to_experts(router_logits)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

@@ -23,13 +23,6 @@ from halo.kernels.mamba2_ssd import (
     uses_nemotron_mamba_kernels,
     warm_nemotron_mamba_kernels,
 )
-from halo.kernels.nemotron_router import (
-    fused_group_limited_sigmoid_router,
-    nemotron_router_linear_fp32,
-    supports_nemotron_group_limited_router,
-    uses_nemotron_fused_router,
-    warm_nemotron_router_kernels,
-)
 from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -50,7 +43,6 @@ UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMSNORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
-UPSTREAM_TOPK_ROUTER_FORWARD = nemotron_modeling.NemotronHTopkRouter.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -281,116 +273,56 @@ def _patched_rmsnorm_gated_forward(self, hidden_states, gate=None):
     return UPSTREAM_RMSNORM_GATED_FORWARD(self, hidden_states, gate=gate)
 
 
-@functools.wraps(UPSTREAM_TOPK_ROUTER_FORWARD)
-def _patched_topk_router_forward(self, hidden_states):
-    if uses_nemotron_fused_router() and hidden_states.is_cuda:
-        flat = hidden_states.view(-1, self.hidden_dim)
-        bias = getattr(self, "e_score_correction_bias", None)
-        router_logits = nemotron_router_linear_fp32(flat, self.weight)
-        if supports_nemotron_group_limited_router(router_logits, bias, self.num_group, self.topk_group, self.top_k):
-            topk_indices, topk_weights = fused_group_limited_sigmoid_router(
-                router_logits,
-                bias,
-                n_group=self.num_group,
-                topk_group=self.topk_group,
-                top_k=self.top_k,
-                norm_topk_prob=self.norm_topk_prob,
-                routed_scaling_factor=self.routed_scaling_factor,
-                eps=1e-20,
-            )
-            return router_logits, topk_weights, topk_indices
-    return UPSTREAM_TOPK_ROUTER_FORWARD(self, hidden_states)
-
-
 def _warm_nemotron_h_model(model: nn.Module) -> None:
-    """Precompile Nemotron-H Mamba-2 SSD, grouped gated RMSNorm, and group-limited router kernels on ``model``."""
-    if not torch.cuda.is_available():
+    """Precompile Mamba-2 SSD and grouped gated RMSNorm kernels for every distinct CUDA mixer geometry on ``model``."""
+    if not uses_nemotron_mamba_kernels() or not torch.cuda.is_available():
         return
-    if uses_nemotron_mamba_kernels():
-        seen: set[tuple] = set()
-        for module in model.modules():
-            if not isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+    seen: set[tuple] = set()
+    for module in model.modules():
+        if not isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            continue
+        if not module.D.is_cuda:
+            continue
+        in_param = next(module.in_proj.parameters(), module.D)
+        if in_param.dtype == torch.float32:
+            # fp32_non_ep_params trains under bf16 autocast (fused scan + norm); pure fp32 only fuses norm.
+            warm_targets = ((torch.bfloat16, True), (torch.float32, False))
+        else:
+            warm_targets = ((in_param.dtype, True),)
+        for act_dtype, include_scan in warm_targets:
+            if act_dtype not in (torch.bfloat16, torch.float16, torch.float32):
                 continue
-            if not module.D.is_cuda:
-                continue
-            in_param = next(module.in_proj.parameters(), module.D)
-            if in_param.dtype == torch.float32:
-                # fp32_non_ep_params trains under bf16 autocast (fused scan + norm); pure fp32 only fuses norm.
-                warm_targets = ((torch.bfloat16, True), (torch.float32, False))
-            else:
-                warm_targets = ((in_param.dtype, True),)
-            for act_dtype, include_scan in warm_targets:
-                if act_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-                    continue
-                key = (
-                    module.D.device,
-                    act_dtype,
-                    include_scan,
-                    module.D.dtype,
-                    module.dt_bias.dtype,
-                    module.norm.weight.dtype,
-                    module.num_heads,
-                    module.head_dim,
-                    module.n_groups,
-                    module.ssm_state_size,
-                    module.chunk_size,
-                    module.norm.group_size,
-                )
-                if key in seen:
-                    continue
-                seen.add(key)
-                warm_nemotron_mamba_kernels(
-                    device=module.D.device,
-                    dtype=act_dtype,
-                    num_heads=module.num_heads,
-                    head_dim=module.head_dim,
-                    n_groups=module.n_groups,
-                    state_size=module.ssm_state_size,
-                    chunk_size=module.chunk_size,
-                    group_size=module.norm.group_size,
-                    d_dtype=module.D.dtype,
-                    bias_dtype=module.dt_bias.dtype,
-                    norm_weight_dtype=module.norm.weight.dtype,
-                    include_scan=include_scan,
-                )
-    if uses_nemotron_fused_router():
-        seen_router: set[tuple] = set()
-        for module in model.modules():
-            if not isinstance(module, nemotron_modeling.NemotronHTopkRouter):
-                continue
-            if not module.weight.is_cuda:
-                continue
-            bias_param = getattr(module, "e_score_correction_bias", None)
-            bias_targets = (
-                ((False, torch.float32),)
-                if bias_param is None
-                else tuple((True, dt) for dt in dict.fromkeys((bias_param.dtype, torch.float32)))
+            key = (
+                module.D.device,
+                act_dtype,
+                include_scan,
+                module.D.dtype,
+                module.dt_bias.dtype,
+                module.norm.weight.dtype,
+                module.num_heads,
+                module.head_dim,
+                module.n_groups,
+                module.ssm_state_size,
+                module.chunk_size,
+                module.norm.group_size,
             )
-            for has_bias, bias_dtype in bias_targets:
-                rkey = (
-                    module.weight.device,
-                    module.num_experts,
-                    module.num_group,
-                    module.topk_group,
-                    module.top_k,
-                    module.norm_topk_prob,
-                    has_bias,
-                    bias_dtype,
-                )
-                if rkey in seen_router:
-                    continue
-                seen_router.add(rkey)
-                warm_nemotron_router_kernels(
-                    module.weight.device,
-                    num_experts=module.num_experts,
-                    n_group=module.num_group,
-                    topk_group=module.topk_group,
-                    top_k=module.top_k,
-                    norm_topk_prob=module.norm_topk_prob,
-                    routed_scaling_factor=float(module.routed_scaling_factor),
-                    has_bias=has_bias,
-                    bias_dtype=bias_dtype,
-                )
+            if key in seen:
+                continue
+            seen.add(key)
+            warm_nemotron_mamba_kernels(
+                device=module.D.device,
+                dtype=act_dtype,
+                num_heads=module.num_heads,
+                head_dim=module.head_dim,
+                n_groups=module.n_groups,
+                state_size=module.ssm_state_size,
+                chunk_size=module.chunk_size,
+                group_size=module.norm.group_size,
+                d_dtype=module.D.dtype,
+                bias_dtype=module.dt_bias.dtype,
+                norm_weight_dtype=module.norm.weight.dtype,
+                include_scan=include_scan,
+            )
 
 
 def _no_fused_scan(*_args, **_kwargs) -> None:
@@ -513,7 +445,6 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
-    verify_upstream_parameters(nemotron_modeling.NemotronHTopkRouter.forward, ("self", "hidden_states"), patch)
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -521,7 +452,6 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     patch_layer_forward(nemotron_modeling.NemotronHRMSNormGated, _patched_rmsnorm_gated_forward)
-    patch_layer_forward(nemotron_modeling.NemotronHTopkRouter, _patched_topk_router_forward)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_model)
