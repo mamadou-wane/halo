@@ -17,6 +17,11 @@ Usage:
     WHITECIRCLE_API_KEY=... python -m projects.shield_agent.sync_whitecircle_policies \\
         --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml \\
         --policies projects/shield_agent/policies.json [--dry-run]
+
+    WHITECIRCLE_API_KEY=... WHITECIRCLE_ENVIRONMENT_ID=... python -m projects.shield_agent.sync_whitecircle_policies \\
+        --bootstrap --region "${WHITECIRCLE_REGION:-us}" \\
+        --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml \\
+        --policies projects/shield_agent/policies.json --write-config /tmp/shieldagent_grpo.yaml
 """
 
 from __future__ import annotations

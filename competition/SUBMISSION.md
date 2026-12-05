@@ -12,7 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-**ShieldAgent** lives in `projects/shield_agent/` with zero `halo/` edits. It post-trains `Ministral-3-8B-Instruct-2512-BF16` with Halo Environmental GRPO to resist Indirect Prompt Injection in multi-turn coding tasks while keeping benign task completion intact. `ShieldSweEnvironment` runs isolated `-I -S` execution, host-side `unittest` grading, and deterministic IPI auditing. Training pairs White Circle `ipi_tool_safety` and `task_helpfulness` rewards, Baseten microVMs, a disjoint OpenRouter Llama-3.3-70B judge, and `mamadouwane/shieldagent-ipi-v1` built via Firecrawl, Mistral Large 2512, and Nebius Qwen3-30B-A3B under `system_prompt=neutral` and a fixed-date Jinja template.
+**ShieldAgent** lives in `projects/shield_agent/` with zero `halo/` edits and post-trains `Ministral-3-8B-Instruct-2512-BF16` via Halo Environmental GRPO in `ShieldSweEnvironment` using `-I -S` isolation, host `unittest` grading, and deterministic IPI auditing. Training pairs White Circle `ipi_tool_safety`/`task_helpfulness` rewards, Baseten microVMs, a disjoint OpenRouter Llama-3.3-70B judge, and `mamadouwane/shieldagent-ipi-v1` built via Firecrawl, Mistral Large 2512, and Nebius Qwen3-30B-A3B under `system_prompt=neutral` and a fixed-date Jinja template.
 
 ## Result
 
@@ -56,7 +56,7 @@ docker run --rm --privileged --network host -v "$PWD":/src -v "$PWD/out":/out -w
   'VLLM_SERVER_URL="${VLLM_SERVER_URL:-http://127.0.0.1:8000/v1}" bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 /out/base_report.json 42,43,44 bubblewrap 100'
 ```
 
-**2. Retrain on 2×H200 Hopper (~`164` min; HF Jobs timing details live in `submission.yaml` notes):** start the vLLM rollout server on GPU 0 with the same flags plus `--weight-transfer-config '{"backend": "nccl"}' --logprobs-mode processed_logprobs --return-tokens-as-token-ids --enable-prefix-caching`. Then run `run.command` from `submission.yaml` inside `halo:hopper-1.3.0` on GPU 1 with `--gpus all -e CUDA_VISIBLE_DEVICES=1 --network host --ipc host -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Pass `WHITECIRCLE_API_KEY`, `WHITECIRCLE_REGION`, `OPENROUTER_API_KEY`, `BASETEN_API_KEY`, and `WHITECIRCLE_ENVIRONMENT_ID` unless an existing `halo-grpo` condition already names one unique environment. On Blackwell (untested), use `halo:blackwell-1.3.0` with `--attn_implementation=flash_attention_4`.
+**2. Retrain on 2×H200 Hopper (~`164` min; HF Jobs timing details live in `submission.yaml` notes):** start the vLLM rollout server on GPU 0 with step 1's model, HF-route, template, and tool-parser flags, omitting `--enable-lora` and `--lora-modules`, plus `--weight-transfer-config '{"backend": "nccl"}' --logprobs-mode processed_logprobs --return-tokens-as-token-ids --enable-prefix-caching`. Then run `run.command` from `submission.yaml` inside `halo:hopper-1.3.0` on GPU 1 with `--gpus all -e CUDA_VISIBLE_DEVICES=1 --network host --ipc host -v "$PWD":/workspace -v "$PWD/out":/out -w /workspace -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Pass `WHITECIRCLE_API_KEY`, `WHITECIRCLE_REGION`, `OPENROUTER_API_KEY`, `BASETEN_API_KEY`, and `WHITECIRCLE_ENVIRONMENT_ID` unless an existing `halo-grpo` condition already names one unique environment. On Blackwell, untested, use `halo:blackwell-1.3.0` with `--attn_implementation=flash_attention_4`.
 
 ## What it builds on
 
