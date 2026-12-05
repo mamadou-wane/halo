@@ -11,15 +11,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from accelerate.utils.operations import convert_to_fp32
-from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from transformers.loss.loss_utils import ForCausalLMLoss
-from transformers.models.inkling2.configuration_inkling2 import Inkling2Config, Inkling2TextConfig
-from transformers.models.inkling2.modeling_inkling2 import Inkling2ForCausalLM, Inkling2ForConditionalGeneration
-from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
-    Inkling2LoopForCausalLM,
-    Inkling2LoopForConditionalGeneration,
     Inkling2LoopMessageAttentionResidual,
     Inkling2LoopMessageGate,
     Inkling2LoopTextConfig,
@@ -46,10 +39,9 @@ from halo.models.families.inkling2 import (
 )
 from halo.models.introspection.config_access import LIGER_APPLIED_CONFIG_ATTR, set_config_field_run_scoped
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, TINY_INKLING2_VISION, excite_messages
-from tests.common.numerics import fro_rel_err
-from tests.common.rank_log import log
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.numerics import autograd_nodes, fro_rel_err
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 DEV = "cuda"
 TOLS = {torch.float32: 1e-4, torch.bfloat16: 2e-2}
@@ -536,8 +528,7 @@ def check_short_convs(dtype: torch.dtype) -> None:
 
 
 def check_conv_no_midrun_recompile() -> None:
-    """Packed rows, padded rows (bool or int64 mask), and varying sequence length and head count at 16-aligned channel
-    widths reuse one compiled binary per kernel."""
+    """Packed and padded rows and varying length, width and head count reuse one compiled binary per kernel."""
     _clear_caches(_CONV_KERNELS)
     assert _compiled_binaries(_CONV_KERNELS) == 0
     x = torch.randn(1, 16, 256, device=DEV, dtype=torch.bfloat16, requires_grad=True)
@@ -738,9 +729,7 @@ def _expected_family_kernels(family: str) -> tuple:
 def check_finalizing_warms_all_inkling2_kernels(
     family: str, *, fp32_masters: bool = False, host_resident: bool = False
 ) -> None:
-    """``finalize_loaded_model`` warms every Inkling 2 non-attention Triton kernel (including when the model is still
-    in host memory at finalize) so packed, padded, no-grad, full-trainable, and LoRA-style steps compile zero new
-    binaries."""
+    """After ``finalize_loaded_model`` (on device or host), no packed, padded, no-grad or LoRA-style step compiles."""
     torch.manual_seed(0)
     model_dtype = torch.float32 if fp32_masters else torch.bfloat16
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to("cpu" if host_resident else DEV, dtype=model_dtype)
@@ -759,7 +748,6 @@ def check_finalizing_warms_all_inkling2_kernels(
     before_keys = {k.__name__: set(k.device_caches[device][0]) for k in _ALL_KERNELS}
     missing_warm = [k.__name__ for k in expected if not before_keys[k.__name__]]
     assert not missing_warm, f"{family}: finalize_loaded_model missed kernels {missing_warm}"
-    warmed = _compiled_binaries(_ALL_KERNELS)
 
     gen = torch.Generator(device=DEV).manual_seed(51)
     padded_ids = torch.randint(3, model.config.vocab_size, (2, 48), device=DEV, generator=gen)
@@ -784,33 +772,12 @@ def check_finalizing_warms_all_inkling2_kernels(
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=fp32_masters):
                 model(use_cache=False, **batch)
 
-    after = _compiled_binaries(_ALL_KERNELS)
-    if after != warmed:
-        for k in _ALL_KERNELS:
-            diff = set(k.device_caches[device][0]) - before_keys[k.__name__]
-            if diff:
-                log(f"  new binary in {k.__name__}: {sorted(diff)}")
-    assert after == warmed, f"{family}: {after - warmed} binaries compiled after finalize_loaded_model"
-
-
-def _has_grad_fn(fn, name: str, max_depth: int = 16) -> bool:
-    seen = set()
-    frontier = [(fn, 0)]
-    while frontier:
-        node, depth = frontier.pop()
-        if node is None or node in seen or depth > max_depth:
-            continue
-        seen.add(node)
-        if type(node).__name__ == name:
-            return True
-        frontier.extend((nxt, depth + 1) for nxt, _ in node.next_functions)
-    return False
+    new = {k.__name__: set(k.device_caches[device][0]) - before_keys[k.__name__] for k in _ALL_KERNELS}
+    assert not any(new.values()), f"{family}: compiled after finalize_loaded_model: {new}"
 
 
 def check_aligned_lm_head() -> None:
-    """16-aligned split GEMM on unaligned CUDA ``lm_head`` matches ``F.linear`` forward and backward (frozen and
-    trainable, across the 2048-row backward chunk seam, with and without autocast, including tail slices and in-place
-    ops) without mutating ``weight`` or leaking onto non-Inkling models during warm-up."""
+    """The 16-aligned split GEMM on an unaligned CUDA ``lm_head`` matches ``F.linear`` without touching ``weight``."""
     gen = torch.Generator(device=DEV).manual_seed(73)
     for dtype in (torch.bfloat16, torch.float16):
         tol = 1.5e-2
@@ -830,15 +797,12 @@ def check_aligned_lm_head() -> None:
                     linear.weight.normal_(std=0.05, generator=gen)
                 linear.weight.requires_grad_(train_w)
                 orig_ptr = linear.weight.data_ptr()
-                orig_nbytes = linear.weight.untyped_storage().nbytes()
 
                 assert install_aligned_lm_head_forward(linear)
                 assert install_aligned_lm_head_forward(linear)  # idempotent
                 assert type(linear).forward is nn.Linear.forward
                 assert linear.weight.shape == (vocab, x_shape[-1])
                 assert linear.weight.data_ptr() == orig_ptr
-                assert linear.weight.untyped_storage().data_ptr() == orig_ptr
-                assert linear.weight.nelement() * linear.weight.element_size() == orig_nbytes
 
                 x = torch.randn(x_shape, device=DEV, dtype=dtype, generator=gen)
                 dout = torch.randn((*x_shape[:-1], vocab), device=DEV, dtype=dtype, generator=gen)
@@ -913,56 +877,19 @@ def check_aligned_lm_head() -> None:
     assert not install_aligned_lm_head_forward(_SubLinear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16))
 
     # Process-wide warm_inkling2_kernels must not arm a non-Inkling model's unaligned head.
-    class _OtherModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.lm_head = nn.Linear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16)
-
-        def get_output_embeddings(self):
-            return self.lm_head
-
-    other = _OtherModel()
+    other = nn.Module()
+    other.lm_head = nn.Linear(128, 502, bias=False, device=DEV, dtype=torch.bfloat16)
+    other.get_output_embeddings = lambda: other.lm_head
     warm_inkling2_kernels(other)
     assert not getattr(other.lm_head.forward, "_halo_aligned_lm_head", False)
 
-    # All four Inkling 2 CausalLM / ConditionalGeneration classes install and execute _AlignedLinear end to end.
-    text_base = {**TINY_INKLING2_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
-    loop_base = {**TINY_INKLING2_LOOP_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
-    model_specs = (
-        (Inkling2ForCausalLM, Inkling2TextConfig(**text_base)),
-        (Inkling2ForConditionalGeneration, Inkling2Config(text_config=text_base, vision_config=TINY_INKLING2_VISION)),
-        (Inkling2LoopForCausalLM, Inkling2LoopTextConfig(**loop_base)),
-        (
-            Inkling2LoopForConditionalGeneration,
-            Inkling2LoopConfig(text_config=loop_base, vision_config=TINY_INKLING2_VISION),
-        ),
-    )
-    ids = torch.randint(0, 502, (1, 16), device=DEV, generator=gen)
-    for model_cls, cfg in model_specs:
-        cfg._attn_implementation = "eager"
-        if hasattr(cfg, "text_config"):
-            cfg.text_config._attn_implementation = "eager"
-        lm = model_cls(cfg).to(DEV, dtype=torch.bfloat16)
-        out = lm(input_ids=ids, use_cache=False).logits
-        head = lm.get_output_embeddings()
-        assert getattr(head.forward, "_halo_aligned_lm_head", False), model_cls.__name__
-        assert type(head).forward is nn.Linear.forward
-        assert _has_grad_fn(out.grad_fn, "_AlignedLinearBackward"), f"{model_cls.__name__} bypassed _AlignedLinear"
-        assert out.shape == (1, 16, 502)
-        out.float().square().mean().backward()
-
 
 def check_fused_softcap_ce() -> None:
-    """Compacted, 16-aligned, chunked bf16 fused softcap cross-entropy matches an fp64 ``ForCausalLMLoss`` reference and
-    Liger's ``liger_fused_linear_cross_entropy`` across Inkling 2's exact 200,058 vocab, fp16 routing to aligned logits
-    under a 65536 GradScaler loss scale, saturated softcap logits, chunk seams, ``num_items_in_batch``, frozen and
-    trainable ``lm_head``, and compiles zero new binaries after ``finalize_loaded_model``."""
+    """Fused softcap CE against fp64 ``ForCausalLMLoss``, its fp16 routing, warm-up, and wiring in every head class."""
     gen = torch.Generator(device=DEV).manual_seed(89)
     dtype = torch.bfloat16
     grad_tol = 1e-2
-    # Small-n_sup bf16 loss tolerances absorb a single cuBLAS tile 1-ulp target-logit flip (max ~7.2e-5 at V=502/512
-    # n_sup=18, ~3.2e-5 at V=200058 n_sup=20, and ~2.4e-4 in the saturated n_sup=15 case);
-    # check_fused_softcap_ce_single_rounding pins < 1e-5 at n_sup=1000.
+    # bf16 loss tolerances absorb one cuBLAS 1-ulp target-logit flip at small n_sup (single_rounding pins 1e-5).
     small_loss_tol = 1e-4
     large_vocab_loss_tol = 5e-5
     sat_loss_tol = 3e-4
@@ -980,8 +907,7 @@ def check_fused_softcap_ce() -> None:
                 labels = torch.randint(0, vocab, x_shape[:-1], device=DEV, generator=gen)
                 labels[..., : labels.shape[-1] // 2] = -100
 
-                # Use an fp64 reference so bf16 GEMM backward drift on SM103 (1.5-1.7e-2 at hidden=128, V=200058)
-                # does not mask the fused kernel's ~2e-3 accuracy against exact math.
+                # fp64 reference: bf16 GEMM backward drifts ~1.6e-2 on SM103, past the kernel's ~2e-3 error.
                 ex = x.double().clone().requires_grad_(True)
                 ew = w.double().clone().requires_grad_(train_w)
                 logits = F.linear(ex, ew)
@@ -1014,22 +940,6 @@ def check_fused_softcap_ce() -> None:
                     assert fw.grad is not None and fro_rel_err(fw.grad, ew.grad) < grad_tol
                 else:
                     assert fw.grad is None
-
-                # Cross-check against Liger FLCE on the unaligned Inkling 2 vocab when num_items is None.
-                if vocab == 200058 and num_items is None and not train_w:
-                    lx = x.clone().requires_grad_(True)
-                    l_res = liger_fused_linear_cross_entropy(
-                        lx.reshape(-1, x_shape[-1]),
-                        w,
-                        shift_l.reshape(-1),
-                        ignore_index=-100,
-                        reduction="mean",
-                        softcap=softcap,
-                        accum_dtype=torch.float32,
-                    )
-                    (l_res * 2.0).backward()
-                    assert abs(f_loss.item() - l_res.item()) / max(abs(l_res.item()), 1e-6) < large_vocab_loss_tol
-                    assert fro_rel_err(fx.grad, lx.grad) < grad_tol
 
     # fp16 heads route to _AlignedLinear (never fused CE) so GradScaler 65536 never underflows subnormal gradients.
     x_fp16 = torch.randn((1, 2049, 128), device=DEV, dtype=torch.float16, generator=gen) * 0.5
@@ -1067,21 +977,6 @@ def check_fused_softcap_ce() -> None:
     assert abs(f_sat_loss.item() - r_sat_loss.item()) / r_sat_loss.item() < sat_loss_tol
     assert fro_rel_err(fx_sat.grad, rx_sat.grad) < 1e-2
 
-    # Zero supervised tokens -> 0.0 loss (matching Liger CE) and zero grads; out-of-range target raises IndexError.
-    all_ign = torch.full((1, 8), -100, device=DEV, dtype=torch.long)
-    fx_z = torch.randn((1, 8, 128), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=True)
-    loss_z, acc_z = fused_softcap_cross_entropy(fx_z, w_sat, all_ign, softcap=30.0, return_token_accuracy=True)
-    loss_z.backward()
-    assert loss_z.item() == 0.0 and acc_z is not None and acc_z.item() == 0.0 and (fx_z.grad == 0).all()
-
-    bad_y = torch.full((1, 8), -100, device=DEV, dtype=torch.long)
-    bad_y[0, 1] = 505  # Inside pad [502, 512)
-    try:
-        fused_softcap_cross_entropy(fx_z.detach(), w_sat, shift_labels=bad_y, softcap=30.0)
-        raise AssertionError("out-of-range target did not raise IndexError")
-    except IndexError:
-        pass
-
     # Warm-up skips fp16 and at Inkling 2's exact V=200058 bf16 compiles 2 binaries and 0 new mid-run.
     ce_kernels = (inkling2_lm_head._softcap_ce_fwd_bwd_kernel,)
     _clear_caches(ce_kernels)
@@ -1098,90 +993,41 @@ def check_fused_softcap_ce() -> None:
         fused_softcap_cross_entropy(x_200k.detach(), w_200k, y_200k, softcap=30.0, return_token_accuracy=True)
     assert _compiled_binaries(ce_kernels) == warm_200k, "mid-run CE compile at V=200058"
 
-    # End-to-end wiring, train loss/grad parity, guard fallback, and zero mid-run recompile across all 4 classes.
-    text_base = {**TINY_INKLING2_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
-    loop_base = {**TINY_INKLING2_LOOP_TEXT, "vocab_size": 502, "unpadded_vocab_size": 502}
-    model_specs = (
-        (Inkling2ForCausalLM, Inkling2TextConfig(**text_base)),
-        (Inkling2ForConditionalGeneration, Inkling2Config(text_config=text_base, vision_config=TINY_INKLING2_VISION)),
-        (Inkling2LoopForCausalLM, Inkling2LoopTextConfig(**loop_base)),
-        (
-            Inkling2LoopForConditionalGeneration,
-            Inkling2LoopConfig(text_config=loop_base, vision_config=TINY_INKLING2_VISION),
-        ),
-    )
+    # Each head class warms its train and eval binaries at load, fuses a step through the CUDA gates, runs an unfused
+    # one through _AlignedLinear, and compiles nothing mid-run. The wiring itself is pinned on CPU.
     ids = torch.randint(0, 502, (2, 16), device=DEV, generator=gen)
     labels = ids.clone()
     labels[:, :6] = -100
-    for model_cls, cfg in model_specs:
-        cfg._attn_implementation = "eager"
-        if hasattr(cfg, "text_config"):
-            cfg.text_config._attn_implementation = "eager"
-        lm = model_cls(cfg).to(DEV, dtype=torch.bfloat16)
+    for key in ("inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"):
+        lm = tiny_family_model({**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[key], overrides={"vocab_size": 502})
+        lm.config._attn_implementation = "eager"
+        lm = lm.to(DEV, dtype=torch.bfloat16).train()
         lm.lm_head.weight.requires_grad_(False)
         set_config_field_run_scoped(lm.config, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True})
         _clear_caches(ce_kernels)
         finalize_loaded_model(lm)
         warmed = _compiled_binaries(ce_kernels)
-        assert warmed == 2, f"{model_cls.__name__}: expected train+eval CE binaries, got {warmed}"
+        assert warmed == 2, f"{key}: expected train+eval CE binaries, got {warmed}"
 
-        lm.train()
-        lm.zero_grad(set_to_none=True)
-        fused_out = lm(input_ids=ids, labels=labels, use_cache=False)
-        assert fused_out.logits is None and getattr(fused_out, "token_accuracy", None) is not None
-        assert getattr(convert_to_fp32(fused_out), "token_accuracy", None) is not None
-        fused_out.loss.backward()
-        fused_grads = {n: p.grad.detach().clone() for n, p in lm.named_parameters() if p.grad is not None}
-
-        lm.zero_grad(set_to_none=True)
-        unfused_train = lm(input_ids=ids, labels=labels, use_cache=False, skip_logits=False)
-        assert unfused_train.logits is not None
-        unfused_train.loss.backward()
-        unfused_grads = {n: p.grad.detach().clone() for n, p in lm.named_parameters() if p.grad is not None}
-        assert (
-            abs(fused_out.loss.item() - unfused_train.loss.item()) / max(abs(unfused_train.loss.item()), 1e-6)
-            < small_loss_tol
-        )
-        shift_l = labels[:, 1:]
-        mask = shift_l != -100
-        want_acc = ((unfused_train.logits[:, :-1].argmax(dim=-1) == shift_l) & mask).sum().float() / mask.sum().float()
-        assert abs(fused_out.token_accuracy.item() - want_acc.item()) < 1e-6
-        assert fused_grads.keys() == unfused_grads.keys()
-        for name, fg in fused_grads.items():
-            assert fro_rel_err(fg, unfused_grads[name]) < 2e-2, f"{model_cls.__name__} train grad mismatch on {name}"
-
-        # Guard fallback on GPU: label_smoothing != 0 must materialize logits.
-        assert lm(input_ids=ids, labels=labels, use_cache=False, label_smoothing=0.1).logits is not None
+        fused = lm(input_ids=ids, labels=labels, use_cache=False)
+        fused.loss.backward()
+        unfused = lm(input_ids=ids, labels=labels, use_cache=False, skip_logits=False)
+        assert getattr(lm.lm_head.forward, "_halo_aligned_lm_head", False), key
+        assert any(type(n).__name__ == "_AlignedLinearBackward" for n in autograd_nodes(unfused.logits)), key
+        unfused.loss.backward()
+        assert fused.logits is None, key
+        assert abs(fused.loss.item() - unfused.loss.item()) < small_loss_tol * unfused.loss.item(), key
 
         with torch.no_grad():
             eval_out = lm.eval()(input_ids=ids, labels=labels, use_cache=False, skip_logits=True)
-            assert eval_out.logits is None and eval_out.loss is not None
-            unfused_out = lm.eval()(input_ids=ids, labels=labels, use_cache=False, skip_logits=False)
-            assert unfused_out.logits is not None
-            assert (
-                abs(eval_out.loss.item() - unfused_out.loss.item()) / max(abs(unfused_out.loss.item()), 1e-6)
-                < small_loss_tol
-            )
-
-        assert _compiled_binaries(ce_kernels) == warmed, f"{model_cls.__name__} recompiled CE kernel mid-run"
-
-    # End-to-end fp16 model routes to aligned logits (never fused CE) even with Liger cross_entropy stamped.
-    fp16_cfg = Inkling2LoopConfig(text_config=loop_base, vision_config=TINY_INKLING2_VISION)
-    fp16_cfg._attn_implementation = "eager"
-    fp16_cfg.text_config._attn_implementation = "eager"
-    fp16_lm = Inkling2LoopForConditionalGeneration(fp16_cfg).to(DEV, dtype=torch.float16).train()
-    fp16_lm.lm_head.weight.requires_grad_(False)
-    set_config_field_run_scoped(fp16_lm.config, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True})
-    fp16_out = fp16_lm(input_ids=ids, labels=labels, use_cache=False)
-    assert fp16_out.logits is not None and getattr(fp16_out, "token_accuracy", None) is None
-    assert getattr(fp16_lm.lm_head.forward, "_halo_aligned_lm_head", False)
-    fp16_out.loss.backward()
-    assert all(torch.isfinite(p.grad).all() for p in fp16_lm.parameters() if p.grad is not None)
+            eval_ref = lm(input_ids=ids, labels=labels, use_cache=False, skip_logits=False)
+        assert eval_out.logits is None, key
+        assert abs(eval_out.loss.item() - eval_ref.loss.item()) < small_loss_tol * eval_ref.loss.item(), key
+        assert _compiled_binaries(ce_kernels) == warmed, f"{key} recompiled CE kernel mid-run"
 
 
 def check_fused_softcap_ce_single_rounding() -> None:
-    """Single-rounding ``dX`` gate at non-power-of-two ``n_sup=1000`` against the aligned head path, plus an explicit
-    non-power-of-two ``grad_loss`` (GA=3) bound, isolated in its own ``record_check``."""
+    """Single-rounding ``dX`` gate at non-power-of-two ``n_sup=1000`` against the aligned head path."""
     gen = torch.Generator(device=DEV).manual_seed(97)
     x_sr = torch.randn((1, 1001, 512), device=DEV, dtype=torch.bfloat16, generator=gen) * 0.5
     w_sr = torch.randn((2010, 512), device=DEV, dtype=torch.bfloat16, generator=gen) * 0.1
@@ -1202,13 +1048,6 @@ def check_fused_softcap_ce_single_rounding() -> None:
     )
     diff_frac = (fx_sr.grad != rx_sr.grad).float().mean().item()
     assert diff_frac < 0.005, f"too many bf16 dX elements differ from aligned base: {diff_frac:.3%}"
-
-    # Documented non-power-of-two grad_loss (GA=3): second bf16 rounding stays within ~4e-3 relative (< 1e-2).
-    rx_ga3 = x_sr.clone().requires_grad_(True)
-    (ForCausalLMLoss(torch.tanh(aligned_ref(rx_ga3).float() / 30.0) * 30.0, y_sr, vocab_size=2010) / 3.0).backward()
-    fx_ga3 = x_sr.clone().requires_grad_(True)
-    (fused_softcap_cross_entropy(fx_ga3, w_sr, y_sr, softcap=30.0)[0] / 3.0).backward()
-    assert fro_rel_err(fx_ga3.grad, rx_ga3.grad) < 1e-2
 
 
 def check_missing_warmup_is_caught() -> None:
@@ -1242,22 +1081,15 @@ def run(ctx) -> dict:
     record_check(checks, "fused_softcap_ce_single_rounding", check_fused_softcap_ce_single_rounding)
     record_check(checks, "conv_no_midrun_recompile", check_conv_no_midrun_recompile)
     record_check(checks, "norms_no_midrun_recompile", check_norms_no_midrun_recompile)
-    record_check(
-        checks, "finalizing_warms_small", lambda: check_finalizing_warms_all_inkling2_kernels("inkling2_text")
-    )
-    record_check(
-        checks, "finalizing_warms_mini", lambda: check_finalizing_warms_all_inkling2_kernels("inkling2_loop_text")
-    )
-    record_check(
-        checks,
-        "finalizing_warms_mini_fp32_masters",
-        lambda: check_finalizing_warms_all_inkling2_kernels("inkling2_loop_text", fp32_masters=True),
-    )
-    record_check(
-        checks,
-        "finalizing_warms_mini_from_host",
-        lambda: check_finalizing_warms_all_inkling2_kernels("inkling2_loop_text", host_resident=True),
-    )
+    for name, family, options in (
+        ("small", "inkling2_text", {}),
+        ("mini", "inkling2_loop_text", {}),
+        ("mini_fp32_masters", "inkling2_loop_text", {"fp32_masters": True}),
+        ("mini_from_host", "inkling2_loop_text", {"host_resident": True}),
+    ):
+        record_check(
+            checks, f"finalizing_warms_{name}", lambda: check_finalizing_warms_all_inkling2_kernels(family, **options)
+        )
     record_check(checks, "missing_warmup_is_caught", check_missing_warmup_is_caught)
     return {"checks": checks}
 

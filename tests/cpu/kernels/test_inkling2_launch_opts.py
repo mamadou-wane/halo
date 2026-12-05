@@ -1,7 +1,4 @@
-"""Short-sequence launch overhead optimizations for Inkling 2: fused attention-residual softmax & backward-prep kernels
-under ``TRITON_INTERPRET=1`` in a fresh process, ``CachedTritonLauncher`` cache/invalidation/alignment/const/hook/debug
-guards, cached ``proj.flip`` (including across ``inference_mode``), cached ``conv_mask`` fp32 conversion (including on
-inference tensors), and zero-``nonzero`` CUDA conv position handling."""
+"""Inkling 2 short-sequence launch overhead: fused residual prep kernels, cached launches, and flip and mask caches."""
 
 from __future__ import annotations
 
@@ -50,9 +47,8 @@ def test_fused_attention_residual_prep_seam_end_to_end(k_prev):
 
 
 def test_cached_triton_launcher_hits_guards_and_invalidates(monkeypatch):
-    """``CachedTritonLauncher`` bypasses ``JITFunction.run`` on cache hit, falls back on misaligned pointers, bad int
-    divisibility, constant-arg mismatch, ``i32`` overflow, hooks, debug, and instrumentation mode, and auto-invalidates
-    on ``device_caches.clear()`` (including const-guarded entries and external direct recompiles)."""
+    """``CachedTritonLauncher`` skips ``JITFunction.run`` on a hit, falls back when any guard fails, and invalidates
+    with ``device_caches``."""
     raw = inkling2_norms._sigmoid_mul_fwd_kernel
     if not hasattr(raw, "device_caches"):
         pytest.skip("requires non-interpreted Triton JITFunction (unset TRITON_INTERPRET)")
@@ -100,9 +96,12 @@ def test_cached_triton_launcher_hits_guards_and_invalidates(monkeypatch):
             k.device_caches[0][0][ck] = compiled
         return compiled
 
+    def reset_caches():
+        k.device_caches.clear()
+        k.device_caches[0] = ({}, {}, backend.target, backend, binder)
+
     orig_caches = dict(k.device_caches)
-    k.device_caches.clear()
-    k.device_caches[0] = ({}, {}, backend.target, backend, binder)
+    reset_caches()
     monkeypatch.setattr(k, "run", fake_run)
     monkeypatch.setattr(driver, "_active", _FakeDriver())
     try:
@@ -114,36 +113,32 @@ def test_cached_triton_launcher_hits_guards_and_invalidates(monkeypatch):
         out = torch.empty(32, 64, dtype=torch.bfloat16)
         assert (x.data_ptr() & 15) == 0 and (g.data_ptr() & 15) == 0 and (out.data_ptr() & 15) == 0
 
+        def launch(xx=x, rows=32, width=64, key=64):
+            launcher(0, (8, 1), (x.dtype, g.dtype, key), (xx, g, out, rows, width, 512, 4))
+            return len(fallback_calls), len(fast_calls)
+
         # 1. First call misses and populates cache.
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 1 and len(fast_calls) == 0
+        assert launch() == (1, 0)
 
         # 2. Second call hits fast path directly without invoking JITFunction.run.
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 1 and len(fast_calls) == 1
+        assert launch() == (1, 1)
         assert fast_calls[0][0] == 1 and fast_calls[0][1][:6] == (8, 1, 1, 4242, 778, (4, 1, 0))
 
         # 3. Misaligned pointer (div16_ptrs guard) falls back safely.
         x_unaligned = x_big[1:2049].view(32, 64)
         assert (x_unaligned.data_ptr() & 15) != 0
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x_unaligned, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 2 and len(fast_calls) == 1
+        assert launch(x_unaligned) == (2, 1)
 
         # 4. Odd integer violating div16_ints guard (compiled with width=64) falls back safely.
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 65, 512, 4))
-        assert len(fallback_calls) == 3 and len(fast_calls) == 1
+        assert launch(width=65) == (3, 1)
 
         # 5. Constant-arg guard (width=1 specialized as constexpr 1): width=1 hits fast, width=2 falls back.
-        launcher(0, (8, 1), (x.dtype, g.dtype, "const1"), (x, g, out, 32, 1, 512, 4))
-        assert len(fallback_calls) == 4 and len(fast_calls) == 1
-        launcher(0, (8, 1), (x.dtype, g.dtype, "const1"), (x, g, out, 32, 1, 512, 4))
-        assert len(fallback_calls) == 4 and len(fast_calls) == 2
-        launcher(0, (8, 1), (x.dtype, g.dtype, "const1"), (x, g, out, 32, 2, 512, 4))
-        assert len(fallback_calls) == 5 and len(fast_calls) == 2
+        assert launch(width=1, key="const1") == (4, 1)
+        assert launch(width=1, key="const1") == (4, 2)
+        assert launch(width=2, key="const1") == (5, 2)
 
         # 6. i32 overflow guard falls back safely.
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 1 << 32, 64, 512, 4))
-        assert len(fallback_calls) == 6 and len(fast_calls) == 2
+        assert launch(rows=1 << 32) == (6, 2)
 
         # 7. launch_enter_hook active -> falls back safely.
         def _hook(_meta):
@@ -151,52 +146,34 @@ def test_cached_triton_launcher_hits_guards_and_invalidates(monkeypatch):
 
         knobs.runtime.launch_enter_hook.add(_hook)
         try:
-            launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-            assert len(fallback_calls) == 7 and len(fast_calls) == 2
+            assert launch() == (7, 2)
         finally:
             knobs.runtime.launch_enter_hook.remove(_hook)
 
         # 8. knobs.runtime.debug / knobs.compilation.instrumentation_mode -> fall back safely.
-        orig_debug = knobs.runtime.debug
-        knobs.runtime.debug = True
-        try:
-            launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-            assert len(fallback_calls) == 8 and len(fast_calls) == 2
-        finally:
-            knobs.runtime.debug = orig_debug
-
-        orig_inst = knobs.compilation.instrumentation_mode
-        knobs.compilation.instrumentation_mode = "proton"
-        try:
-            launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-            assert len(fallback_calls) == 9 and len(fast_calls) == 2
-        finally:
-            knobs.compilation.instrumentation_mode = orig_inst
+        with monkeypatch.context() as m:
+            m.setattr(knobs.runtime, "debug", True)
+            assert launch() == (8, 2)
+        with monkeypatch.context() as m:
+            m.setattr(knobs.compilation, "instrumentation_mode", "proton")
+            assert launch() == (9, 2)
 
         # 9. Clearing device_caches automatically invalidates the fast entry (including const-guarded entries).
-        k.device_caches.clear()
-        k.device_caches[0] = ({}, {}, backend.target, backend, binder)
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 10 and len(fast_calls) == 2
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 10 and len(fast_calls) == 3
+        reset_caches()
+        assert launch() == (10, 2)
+        assert launch() == (10, 3)
         gen_before_ext = fast_calls[-1][0]
 
         # Stale const-guarded entry re-caches after clear rather than falling back forever.
-        launcher(0, (8, 1), (x.dtype, g.dtype, "const1"), (x, g, out, 32, 1, 512, 4))
-        assert len(fallback_calls) == 11 and len(fast_calls) == 3
-        launcher(0, (8, 1), (x.dtype, g.dtype, "const1"), (x, g, out, 32, 1, 512, 4))
-        assert len(fallback_calls) == 11 and len(fast_calls) == 4
+        assert launch(width=1, key="const1") == (11, 3)
+        assert launch(width=1, key="const1") == (11, 4)
 
         # 10. Clear followed by external direct k.run recompile invalidates stale compiled binary too.
-        k.device_caches.clear()
-        k.device_caches[0] = ({}, {}, backend.target, backend, binder)
+        reset_caches()
         ext_compiled = k.run(x, g, out, 32, 64, grid=(8, 1), warmup=False, BLOCK=512, ROWS=4)
         assert ext_compiled.gen_id > gen_before_ext and len(fallback_calls) == 12
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 13 and len(fast_calls) == 4
-        launcher(0, (8, 1), (x.dtype, g.dtype, 64), (x, g, out, 32, 64, 512, 4))
-        assert len(fallback_calls) == 13 and len(fast_calls) == 5
+        assert launch() == (13, 4)
+        assert launch() == (13, 5)
         assert fast_calls[-1][0] == ext_compiled.gen_id
     finally:
         k.device_caches.clear()
@@ -204,8 +181,7 @@ def test_cached_triton_launcher_hits_guards_and_invalidates(monkeypatch):
 
 
 def test_conv_mask_cache_proj_flip_cache_and_conv_doc_positions(monkeypatch):
-    """Cached ``conv_mask`` fp32 conversion (including inference tensors), frozen ``proj.flip(-1)`` cache (including
-    across ``inference_mode`` -> train backward), and zero-``nonzero`` conv positions."""
+    """Cached ``conv_mask`` fp32 and ``proj.flip(-1)`` survive ``inference_mode``; conv positions skip ``nonzero``."""
     apply_inkling2_patches()
 
     # 1. _conv_mask_fp32 caches per tensor version, invalidates on mutation, and stays safe under inference_mode.

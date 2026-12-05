@@ -1,8 +1,8 @@
-"""Fused softcap cross-entropy for Inkling 2's vocabulary head: numerical parity under ``TRITON_INTERPRET=1`` in a
-fresh process across multi-tile vocabs, 16-aligned splits, saturation, compaction, ``num_items_in_batch``, out-of-range
-rejection, ``no_grad`` trainable heads, and production model wiring guards."""
+"""Fused softcap cross-entropy for Inkling 2's vocab head; the kernel probes run interpreted in a fresh process."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -26,76 +26,53 @@ _MARKER = "INKLING2_FUSED_CE_FINDINGS:"
 _PROBE = """
 import os
 os.environ["TRITON_INTERPRET"] = "1"
+from halo.kernels import inkling2_lm_head
+inkling2_lm_head._FUSED_CE_MAX_BLOCK_SIZE = 64  # several vocab tiles at these test vocabs
 from tests.common.inkling2_kernel_probes import {fn}
 print({marker!r} + "|".join({fn}({args})))
 """
 
 
+def _findings(fn: str, args: str = "") -> list[str]:
+    return probe_findings(_PROBE.format(fn=fn, marker=_MARKER, args=args), _MARKER)
+
+
 @pytest.mark.parametrize("vocab", [170, 192], ids=["unaligned_split", "aligned"])
 @pytest.mark.parametrize("softcap", [30.0, None], ids=["softcap30", "no_softcap"])
 def test_multi_tile_parity_and_chunk_seam(vocab, softcap):
-    probe = _PROBE.format(
-        fn="fused_ce_parity_findings",
-        marker=_MARKER,
-        args=f"'bf16', {vocab!r}, {softcap!r}",
-    )
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
+    assert _findings("fused_ce_parity_findings", f"{vocab!r}, {softcap!r}") == []
 
 
 def test_saturated_softcap_sech2_against_fp64():
-    probe = _PROBE.format(fn="fused_ce_saturation_findings", marker=_MARKER, args="")
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
+    assert _findings("fused_ce_saturation_findings") == []
 
 
 def test_edge_cases_all_ignored_bounds_ties_and_no_grad():
-    probe = _PROBE.format(fn="fused_ce_edge_cases_findings", marker=_MARKER, args="")
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
+    assert _findings("fused_ce_edge_cases_findings") == []
 
 
-@pytest.mark.parametrize(
-    "class_name",
-    [
-        "Inkling2ForCausalLM",
-        "Inkling2ForConditionalGeneration",
-        "Inkling2LoopForCausalLM",
-        "Inkling2LoopForConditionalGeneration",
-    ],
-)
-def test_inkling2_forward_wiring(class_name):
-    probe = _PROBE.format(fn="fused_ce_wiring_findings", marker=_MARKER, args=f"{class_name!r}")
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
+@pytest.mark.parametrize("family", ["inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"])
+def test_inkling2_forward_wiring(family):
+    assert _findings("fused_ce_wiring_findings", repr(family)) == []
 
 
 def test_inkling2_fused_ce_production_guards():
-    probe = _PROBE.format(fn="fused_ce_guard_findings", marker=_MARKER, args="")
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
+    assert _findings("fused_ce_guard_findings") == []
 
 
 def test_shared_liger_stamp_and_vocab_padding_helpers():
     """Dispatch and family share one Liger stamp constant, and forward/warm-up share padded-vocab resolution."""
-    assert liger_dispatch.LIGER_APPLIED_CONFIG_ATTR is LIGER_APPLIED_CONFIG_ATTR
-
-    class _DummyCfg:
-        pass
-
-    cfg = _DummyCfg()
-    assert not liger_flag_applied(cfg, "cross_entropy")
-    assert not liger_dispatch.fused_loss_applied(cfg)
+    cfg = SimpleNamespace()
+    flags = lambda: (liger_flag_applied(cfg, "cross_entropy"), liger_dispatch.fused_loss_applied(cfg))  # noqa: E731
+    assert flags() == (False, False)
     set_config_field_run_scoped(
         cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True, "fused_linear_cross_entropy": False}
     )
-    assert liger_flag_applied(cfg, "cross_entropy")
-    assert not liger_dispatch.fused_loss_applied(cfg)
+    assert flags() == (True, False)
     set_config_field_run_scoped(
         cfg, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": False, "fused_linear_cross_entropy": True}
     )
-    assert not liger_flag_applied(cfg, "cross_entropy")
-    assert liger_dispatch.fused_loss_applied(cfg)
+    assert flags() == (False, True)
 
     # Hidden divisible by 16 splits unaligned vocab; hidden % 16 != 0 keeps v_pad == vocab (matching warm-up).
     assert _resolve_padded_vocab(200058, 2304) == (True, 200048, 200064)

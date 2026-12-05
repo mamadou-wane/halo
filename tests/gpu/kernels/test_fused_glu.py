@@ -6,6 +6,7 @@ across two of them, shows.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import NamedTuple
 from unittest.mock import patch
 
@@ -227,29 +228,12 @@ def test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants():
 
 
 def test_softcapped_swiglu_matches_eager(dtype, tol):
-    """Inkling 2's softcapped SwiGLU matches the fp32 eager reference forward and backward, packed and split, and
-    honours varying runtime softcaps in one process."""
+    """Inkling 2's softcapped SwiGLU in both layouts; the caps are runtime values, so one process runs three pairs."""
     for gate_cap, up_cap in ((4.0, 25.0), (1.5, 3.0), (0.5, 2.0)):
         combine = GluCombine.softcapped_swiglu(gate_cap, up_cap)
-        for n in (1, 17, 333, 4096):
-            generator = torch.Generator(device="cuda").manual_seed(n + int(gate_cap * 10))
-            base = torch.randn(n, 2 * 1152, generator=generator, device="cuda", dtype=dtype) * 4
-            grad = torch.randn(n, 1152, generator=generator, device="cuda", dtype=dtype)
-            ref = base.double().requires_grad_(True)
-            ref_out = softcapped_swiglu_eager(*ref.chunk(2, dim=-1), gate_cap, up_cap)
-            ref_out.backward(grad.double())
-
-            packed_in = base.clone().requires_grad_(True)
-            packed_out = combine.packed(packed_in)
-            packed_out.backward(grad)
-            assert max_abs_rel_err(packed_out, ref_out) < tol
-            assert max_abs_rel_err(packed_in.grad, ref.grad) < tol
-
-            gate, up = (half.contiguous().requires_grad_(True) for half in base.chunk(2, dim=-1))
-            split_out = combine(gate, up)
-            split_out.backward(grad)
-            assert torch.equal(packed_out, split_out)
-            assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+        eager = partial(softcapped_swiglu_eager, gate_softcap=gate_cap, up_softcap=up_cap)
+        test_fused_gate_up_layouts_match_eager(combine, eager, dtype, tol, 1152)
+        test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, 1152)
 
 
 def test_the_switch_runs_every_combine_eagerly_on_cuda():
