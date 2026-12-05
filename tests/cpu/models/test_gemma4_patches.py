@@ -10,7 +10,6 @@ import torch
 from transformers.models.gemma4 import modeling_gemma4 as mg
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
-from halo.kernels.gemma4_norms import gemma4_post_ffn_sandwich
 from halo.kernels.gemma4_rope import gemma4_qk_norm_rope
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models import kernel_warmups
@@ -53,7 +52,6 @@ def test_gemma4_rot_half_computes_default_and_proportional_dims():
 def test_apply_family_patches_installs_gemma4_patches_idempotently(monkeypatch):
     monkeypatch.setattr(mg.Gemma4TextAttention, "forward", gemma4_family.UPSTREAM_ATTENTION_FORWARD)
     monkeypatch.setattr(mg.Gemma4TextRouter, "forward", gemma4_family.UPSTREAM_ROUTER_FORWARD)
-    monkeypatch.setattr(mg.Gemma4TextDecoderLayer, "forward", gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD)
     monkeypatch.setattr(kernel_warmups, "_warmups", list(kernel_warmups._warmups))
 
     text_cfg = types.SimpleNamespace(model_type="gemma4_text", sub_configs={})
@@ -62,15 +60,12 @@ def test_apply_family_patches_installs_gemma4_patches_idempotently(monkeypatch):
 
     assert mg.Gemma4TextAttention.forward is gemma4_family._gemma4_attention_forward
     assert mg.Gemma4TextRouter.forward is gemma4_family._gemma4_router_forward
-    assert getattr(mg.Gemma4TextDecoderLayer.forward, "_halo_gemma4_patched", False) is True
     assert gemma4_family.warm_gemma4_kernels in kernel_warmups._warmups
 
     # Idempotent second call does not re-wrap.
-    patched_layer_fwd = mg.Gemma4TextDecoderLayer.forward
     apply_family_patches(text_cfg, None)
     assert mg.Gemma4TextAttention.forward is gemma4_family._gemma4_attention_forward
     assert mg.Gemma4TextRouter.forward is gemma4_family._gemma4_router_forward
-    assert mg.Gemma4TextDecoderLayer.forward is patched_layer_fwd
 
 
 def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
@@ -78,13 +73,11 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     cfg._attn_implementation = "eager"
     attn = mg.Gemma4TextAttention(cfg, layer_idx=1)
     router = mg.Gemma4TextRouter(cfg)
-    layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1)
 
     # One flag at a time, so a predicate reading another flag fails; each defaults on and the cache sees toggles.
     for name, uses in (
         ("HALO_GEMMA4_FUSED_ROPE", gemma4_family.uses_gemma4_fused_rope),
         ("HALO_GEMMA4_FUSED_ROUTER", gemma4_family.uses_gemma4_fused_router),
-        ("HALO_GEMMA4_FUSED_NORMS", gemma4_family.uses_gemma4_fused_norms),
     ):
         monkeypatch.setenv(name, "0")
         assert uses() is False
@@ -97,7 +90,6 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     pe = rotary(hs, pos_ids, "full_attention")
     assert gemma4_family._attention_unfusable_reason(attn, hs, pe) == gemma4_family._EXPECTED_FALLBACK
     assert gemma4_family._router_unfusable_reason(router, hs.reshape(-1, 64)) == gemma4_family._EXPECTED_FALLBACK
-    assert gemma4_family._decoder_norms_unfusable_reason(layer, hs) == gemma4_family._EXPECTED_FALLBACK
 
     # Fused wrappers produce exact upstream outputs on CPU via fallback.
     out_a, _ = gemma4_family._gemma4_attention_forward(attn, hs, pe, None, {})
@@ -108,26 +100,16 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     p_u, w_u, i_u = gemma4_family.UPSTREAM_ROUTER_FORWARD(router, hs.reshape(-1, 64))
     assert torch.equal(p_r, p_u) and torch.equal(w_r, w_u) and torch.equal(i_r, i_u)
 
-    out_l = gemma4_family._gemma4_decoder_layer_forward(
-        layer, hs, shared_kv_states={}, position_embeddings=pe, position_ids=pos_ids
-    )
-    ref_l = gemma4_family.UPSTREAM_DECODER_LAYER_FORWARD(
-        layer, hs, shared_kv_states={}, position_embeddings=pe, position_ids=pos_ids
-    )
-    assert torch.equal(out_l, ref_l)
-
     # Per-module structural eligibility plans cache once per module instance and reject mismatched config.
     attn_plan = gemma4_family._attention_static_plan(attn)
     assert attn_plan[0] is None and gemma4_family._attention_static_plan(attn) is attn_plan
     router_plan = gemma4_family._router_static_plan(router)
     assert router_plan[0] is None and gemma4_family._router_static_plan(router) is router_plan
-    norms_plan = gemma4_family._decoder_norms_static_plan(layer)
-    assert norms_plan[0] is None and gemma4_family._decoder_norms_static_plan(layer) is norms_plan
 
-    bad_layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1)
-    bad_layer.post_feedforward_layernorm_1.eps = 1e-4
-    bad_plan = gemma4_family._decoder_norms_static_plan(bad_layer)
-    assert bad_plan[0] is not None and "epsilons" in bad_plan[0]
+    bad_router = mg.Gemma4TextRouter(cfg)
+    bad_router.norm.with_scale = True
+    bad_plan = gemma4_family._router_static_plan(bad_router)
+    assert bad_plan[0] is not None and "scale" in bad_plan[0]
 
     # Hook guard rejects modules with registered hooks or PEFT ModulesToSave wrappers even after caching.
     handle = router.norm.register_forward_hook(lambda m, inp, out: out)
@@ -142,7 +124,7 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     gemma4_family.warm_gemma4_kernels(torch.nn.Linear(4, 4))
 
 
-def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
+def test_gemma4_rope_and_router_toggles_are_independent(monkeypatch):
     cfg = _tiny_gemma4_config()
     cfg._attn_implementation = "eager"
     layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1)
@@ -151,73 +133,41 @@ def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
     pos_ids = torch.arange(4).unsqueeze(0)
     pe = rotary(hs, pos_ids, "full_attention")
 
-    # Install patched router forward so upstream vs fused router dispatch is observed through layer.router().
+    monkeypatch.setattr(mg.Gemma4TextAttention, "forward", gemma4_family._gemma4_attention_forward)
     monkeypatch.setattr(mg.Gemma4TextRouter, "forward", gemma4_family._gemma4_router_forward)
-    monkeypatch.setattr(gemma4_family, "_decoder_norms_unfusable_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(gemma4_family, "_attention_unfusable_reason", lambda *_a, **_k: None)
     monkeypatch.setattr(gemma4_family, "_router_unfusable_reason", lambda *_a, **_k: None)
 
-    counts = {"fused_norms": 0, "fused_topk": 0, "fused_router_body": 0, "upstream_router": 0}
+    counts = {"fused_attn": 0, "upstream_attn": 0, "fused_router": 0, "upstream_router": 0}
+    orig_attn, orig_router = gemma4_family.UPSTREAM_ATTENTION_FORWARD, gemma4_family.UPSTREAM_ROUTER_FORWARD
 
-    def _fake_rmsnorm(x, w, eps):
-        counts["fused_norms"] += 1
-        return torch.nn.functional.rms_norm(x, (x.shape[-1],), w, eps)
+    def _spy(key, fn):
+        def _wrapped(*args, **kwargs):
+            counts[key] += 1
+            return fn(*args, **kwargs)
 
-    def _fake_split(res, attn, w_pa, w_ff1, w_ff2, w_r, root_s, eps):
-        res2 = res + torch.nn.functional.rms_norm(attn, (attn.shape[-1],), w_pa, eps)
-        flat = res2.reshape(-1, res2.shape[-1])
-        return (
-            res2,
-            torch.nn.functional.rms_norm(res2, (res2.shape[-1],), w_ff1, eps),
-            torch.nn.functional.rms_norm(flat, (flat.shape[-1],), w_ff2, eps),
-            torch.nn.functional.rms_norm(flat, (flat.shape[-1],), None, eps) * w_r * root_s,
-        )
+        return _wrapped
 
-    def _fake_sandwich(res2, mlp, moe, w1, w2, wf, lscale, eps):
-        h1 = torch.nn.functional.rms_norm(mlp, (mlp.shape[-1],), w1, eps)
-        h2 = torch.nn.functional.rms_norm(moe, (moe.shape[-1],), w2, eps)
-        return (res2 + torch.nn.functional.rms_norm(h1 + h2, (mlp.shape[-1],), wf, eps)) * lscale
+    monkeypatch.setattr(gemma4_family, "_fused_attention_body", _spy("fused_attn", orig_attn))
+    monkeypatch.setattr(gemma4_family, "UPSTREAM_ATTENTION_FORWARD", _spy("upstream_attn", orig_attn))
+    monkeypatch.setattr(gemma4_family, "_fused_router_body", _spy("fused_router", orig_router))
+    monkeypatch.setattr(gemma4_family, "UPSTREAM_ROUTER_FORWARD", _spy("upstream_router", orig_router))
 
-    def _spy_topk(logits, pes, top_k):
-        counts["fused_topk"] += 1
-        probs = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
-        vals, idx = torch.topk(probs, k=top_k, dim=-1)
-        return probs, (vals / vals.sum(dim=-1, keepdim=True)) * pes[idx], idx
-
-    orig_upstream_router = gemma4_family.UPSTREAM_ROUTER_FORWARD
-
-    def _spy_fused_router(self_r, x):
-        counts["fused_router_body"] += 1
-        return orig_upstream_router(self_r, x)
-
-    def _spy_upstream_router(self_r, x):
-        counts["upstream_router"] += 1
-        return orig_upstream_router(self_r, x)
-
-    monkeypatch.setattr(gemma4_family, "gemma4_rmsnorm", _fake_rmsnorm)
-    monkeypatch.setattr(gemma4_family, "gemma4_post_attn_split_pre_ffn", _fake_split)
-    monkeypatch.setattr(gemma4_family, "gemma4_post_ffn_sandwich", _fake_sandwich)
-    monkeypatch.setattr(gemma4_family, "gemma4_router_topk_scale", _spy_topk)
-    monkeypatch.setattr(gemma4_family, "_fused_router_body", _spy_fused_router)
-    monkeypatch.setattr(gemma4_family, "UPSTREAM_ROUTER_FORWARD", _spy_upstream_router)
-
-    expected = {
-        ("1", "1"): {"fused_norms": 1, "fused_topk": 1, "fused_router_body": 0, "upstream_router": 0},
-        ("1", "0"): {"fused_norms": 1, "fused_topk": 0, "fused_router_body": 0, "upstream_router": 1},
-        ("0", "1"): {"fused_norms": 0, "fused_topk": 0, "fused_router_body": 1, "upstream_router": 0},
-        ("0", "0"): {"fused_norms": 0, "fused_topk": 0, "fused_router_body": 0, "upstream_router": 1},
-    }
-    monkeypatch.setenv("HALO_GEMMA4_FUSED_ROPE", "0")
-    for (norms_flag, router_flag), want in expected.items():
+    for rope_flag, router_flag in (("1", "1"), ("1", "0"), ("0", "1"), ("0", "0")):
         counts.update(dict.fromkeys(counts, 0))
-        monkeypatch.setenv("HALO_GEMMA4_FUSED_NORMS", norms_flag)
+        monkeypatch.setenv("HALO_GEMMA4_FUSED_ROPE", rope_flag)
         monkeypatch.setenv("HALO_GEMMA4_FUSED_ROUTER", router_flag)
-        gemma4_family._gemma4_decoder_layer_forward(
-            layer, hs, shared_kv_states={}, position_embeddings=pe, position_ids=pos_ids
-        )
-        assert counts == want, f"(norms={norms_flag}, router={router_flag}): got {counts}, want {want}"
+        layer(hs, shared_kv_states={}, position_embeddings=pe, position_ids=pos_ids)
+        want = {
+            "fused_attn": int(rope_flag == "1"),
+            "upstream_attn": int(rope_flag == "0"),
+            "fused_router": int(router_flag == "1"),
+            "upstream_router": int(router_flag == "0"),
+        }
+        assert counts == want, f"(rope={rope_flag}, router={router_flag}): got {counts}, want {want}"
 
 
-def test_gemma4_kernels_reject_grad_on_cos_sin_and_layer_scalar():
+def test_gemma4_kernels_reject_grad_on_cos_sin():
     x = torch.randn(1, 2, 2, 16)
     w = torch.ones(16)
     cos = torch.ones(1, 2, 16, requires_grad=True)
@@ -226,13 +176,6 @@ def test_gemma4_kernels_reject_grad_on_cos_sin_and_layer_scalar():
         gemma4_qk_norm_rope(x, w, cos, sin, 1e-6, 4)
     with pytest.raises(ValueError, match="cos dtype"):
         gemma4_qk_norm_rope(x, w, torch.ones(1, 2, 16, dtype=torch.bfloat16), sin, 1e-6, 4)
-
-    h = torch.randn(1, 2, 16)
-    nw = torch.ones(16)
-    with pytest.raises(ValueError, match="layer_scalar"):
-        gemma4_post_ffn_sandwich(h, h, h, nw, nw, nw, torch.ones(1, requires_grad=True), 1e-6)
-    with pytest.raises(ValueError, match="1 element"):
-        gemma4_post_ffn_sandwich(h, h, h, nw, nw, nw, torch.ones(2), 1e-6)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""CUDA checks of Gemma 4's fused QK-norm/proportional-RoPE, router and sandwich-norm kernels at 2k and 16k
+"""CUDA checks of Gemma 4's fused QK-norm/proportional-RoPE and router kernels at 2k and 16k
 Gemma-4-26B-A4B shapes: parity with fp64 and stock eager ops plus bitwise repeatability, zero mid-run compiles after
 warm-up, parity on one cached sliding and one global ``google/gemma-4-26B-A4B-it`` layer with router top-k flip rates,
 and a print-only 16k timing table."""
@@ -21,14 +21,8 @@ from transformers import AutoConfig
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
-from halo.kernels import gemma4_norms as norm_kernels
 from halo.kernels import gemma4_rope as rope_kernels
 from halo.kernels import gemma4_router as router_kernels
-from halo.kernels.gemma4_norms import (
-    gemma4_post_attn_split_pre_ffn,
-    gemma4_post_ffn_sandwich,
-    gemma4_rmsnorm,
-)
 from halo.kernels.gemma4_rope import (
     gemma4_keqv_norm_rope,
     gemma4_qk_norm_rope,
@@ -44,7 +38,6 @@ from halo.models.families.gemma4 import (
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_ROUTER_FORWARD,
     _attention_unfusable_reason,
-    _decoder_norms_unfusable_reason,
     _fused_attention_body,
     _router_unfusable_reason,
     apply_gemma4_patches,
@@ -77,19 +70,13 @@ _ALL_TRITON_KERNELS = (
     router_kernels._router_norm_scale_bwd_kernel,
     router_kernels._router_renorm_scale_fwd_kernel,
     router_kernels._router_topk_scale_bwd_kernel,
-    norm_kernels._gemma4_rmsnorm_fwd_kernel,
-    norm_kernels._gemma4_rmsnorm_bwd_kernel,
-    norm_kernels._post_attn_split_pre_ffn_fwd_kernel,
-    norm_kernels._post_attn_split_pre_ffn_bwd_kernel,
-    norm_kernels._post_ffn_sandwich_fwd_kernel,
-    norm_kernels._post_ffn_sandwich_bwd_kernel,
 )
 
 
-def _fused_flags(rope: str, router: str, norms: str):
-    """``HALO_GEMMA4_FUSED_{ROPE,ROUTER,NORMS}`` set over a ``with`` body and restored after."""
-    flags = ("HALO_GEMMA4_FUSED_ROPE", "HALO_GEMMA4_FUSED_ROUTER", "HALO_GEMMA4_FUSED_NORMS")
-    return patch.dict(os.environ, dict(zip(flags, (rope, router, norms), strict=True)))
+def _fused_flags(rope: str, router: str):
+    """``HALO_GEMMA4_FUSED_{ROPE,ROUTER}`` set over a ``with`` body and restored after."""
+    flags = ("HALO_GEMMA4_FUSED_ROPE", "HALO_GEMMA4_FUSED_ROUTER")
+    return patch.dict(os.environ, dict(zip(flags, (rope, router), strict=True)))
 
 
 def _make_cos_sin(batch: int, seq_len: int, head_dim: int, rot_half: int, dtype: torch.dtype, seed: int):
@@ -355,112 +342,6 @@ def test_router_parity_and_repeatability() -> None:
         torch.cuda.empty_cache()
 
 
-def test_sandwich_norms_parity_and_repeatability() -> None:
-    root_s = HIDDEN_SIZE**-0.5
-    for dtype in (torch.float32, torch.bfloat16):
-        fwd_tol, bwd_tol = FWD_TOL[dtype], BWD_TOL[dtype]
-        gen = torch.Generator(device="cuda").manual_seed(501)
-        res0 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        attn0 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        mlp0 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        moe0 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        ws0 = [
-            (1.0 + 0.15 * torch.randn(HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)).detach()
-            for _ in range(8)
-        ]
-        lscale = torch.tensor([0.85], device="cuda", dtype=dtype)
-
-        # 1. gemma4_rmsnorm
-        ga = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        x = res0.clone().requires_grad_(True)
-        w = ws0[0].clone().requires_grad_(True)
-        ya = gemma4_rmsnorm(x, w, EPS)
-        dxa, dwa = torch.autograd.grad(ya, (x, w), ga)
-        x_r, w_r = res0.clone().requires_grad_(True), ws0[0].clone().requires_grad_(True)
-        ya_r = gemma4_rmsnorm(x_r, w_r, EPS)
-        dxa_r, dwa_r = torch.autograd.grad(ya_r, (x_r, w_r), ga)
-        assert torch.equal(ya, ya_r) and torch.equal(dxa, dxa_r) and torch.equal(dwa, dwa_r)
-
-        x64, w64 = res0.double().requires_grad_(True), ws0[0].double().requires_grad_(True)
-        ya64 = _fp64_rms_norm(x64, w64, EPS)
-        dxa64, dwa64 = torch.autograd.grad(ya64, (x64, w64), ga.double())
-        _assert_close(f"rmsnorm[{dtype}].y", ya, ya64, fwd_tol)
-        _assert_close(f"rmsnorm[{dtype}].dx", dxa, dxa64, bwd_tol)
-        _assert_close(f"rmsnorm[{dtype}].dw", dwa, dwa64, bwd_tol)
-
-        # 2. gemma4_post_attn_split_pre_ffn
-        gr2 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        gm1 = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        gm2 = torch.randn(SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        grt = torch.randn(SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-
-        r, a = res0.clone().requires_grad_(True), attn0.clone().requires_grad_(True)
-        wb = [t.clone().requires_grad_(True) for t in ws0[1:5]]
-        outs_b = gemma4_post_attn_split_pre_ffn(r, a, wb[0], wb[1], wb[2], wb[3], root_s, EPS)
-        grads_b = torch.autograd.grad(outs_b, (r, a, *wb), (gr2, gm1, gm2, grt))
-
-        r_r, a_r = res0.clone().requires_grad_(True), attn0.clone().requires_grad_(True)
-        wb_r = [t.clone().requires_grad_(True) for t in ws0[1:5]]
-        outs_br = gemma4_post_attn_split_pre_ffn(r_r, a_r, wb_r[0], wb_r[1], wb_r[2], wb_r[3], root_s, EPS)
-        grads_br = torch.autograd.grad(outs_br, (r_r, a_r, *wb_r), (gr2, gm1, gm2, grt))
-        assert all(torch.equal(u, v) for u, v in zip(outs_b, outs_br, strict=True))
-        assert all(torch.equal(u, v) for u, v in zip(grads_b, grads_br, strict=True))
-
-        r64, a64 = res0.double().requires_grad_(True), attn0.double().requires_grad_(True)
-        wb64 = [t.double().requires_grad_(True) for t in ws0[1:5]]
-        res2_64 = r64 + _fp64_rms_norm(a64, wb64[0], EPS)
-        res2_flat64 = res2_64.reshape(-1, HIDDEN_SIZE)
-        outs_b64 = (
-            res2_64,
-            _fp64_rms_norm(res2_64, wb64[1], EPS),
-            _fp64_rms_norm(res2_flat64, wb64[2], EPS),
-            _fp64_rms_norm(res2_flat64, wb64[3], EPS) * root_s,
-        )
-        grads_b64 = torch.autograd.grad(
-            outs_b64, (r64, a64, *wb64), (gr2.double(), gm1.double(), gm2.double(), grt.double())
-        )
-        for i, (got, ref) in enumerate(zip(outs_b, outs_b64, strict=True)):
-            _assert_close(f"post_attn_split[{dtype}].out_{i}", got, ref, fwd_tol)
-        for i, (got, ref) in enumerate(zip(grads_b, grads_b64, strict=True)):
-            _assert_close(f"post_attn_split[{dtype}].grad_{i}", got, ref, bwd_tol)
-
-        # 3. gemma4_post_ffn_sandwich
-        gc = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, generator=gen, device="cuda", dtype=dtype)
-        rc, m1, m2 = (
-            res0.clone().requires_grad_(True),
-            mlp0.clone().requires_grad_(True),
-            moe0.clone().requires_grad_(True),
-        )
-        wc = [t.clone().requires_grad_(True) for t in ws0[5:8]]
-        yc = gemma4_post_ffn_sandwich(rc, m1, m2, wc[0], wc[1], wc[2], lscale, EPS)
-        grads_c = torch.autograd.grad(yc, (rc, m1, m2, *wc), gc)
-
-        rc_r, m1_r, m2_r = (
-            res0.clone().requires_grad_(True),
-            mlp0.clone().requires_grad_(True),
-            moe0.clone().requires_grad_(True),
-        )
-        wc_r = [t.clone().requires_grad_(True) for t in ws0[5:8]]
-        yc_r = gemma4_post_ffn_sandwich(rc_r, m1_r, m2_r, wc_r[0], wc_r[1], wc_r[2], lscale, EPS)
-        grads_cr = torch.autograd.grad(yc_r, (rc_r, m1_r, m2_r, *wc_r), gc)
-        assert torch.equal(yc, yc_r) and all(torch.equal(u, v) for u, v in zip(grads_c, grads_cr, strict=True))
-
-        rc64, m1_64, m2_64 = (
-            res0.double().requires_grad_(True),
-            mlp0.double().requires_grad_(True),
-            moe0.double().requires_grad_(True),
-        )
-        wc64 = [t.double().requires_grad_(True) for t in ws0[5:8]]
-        comb64 = _fp64_rms_norm(m1_64, wc64[0], EPS) + _fp64_rms_norm(m2_64, wc64[1], EPS)
-        yc64 = (rc64 + _fp64_rms_norm(comb64, wc64[2], EPS)) * lscale.double()
-        grads_c64 = torch.autograd.grad(yc64, (rc64, m1_64, m2_64, *wc64), gc.double())
-        _assert_close(f"post_ffn_sandwich[{dtype}].y", yc, yc64, fwd_tol)
-        for i, (got, ref) in enumerate(zip(grads_c, grads_c64, strict=True)):
-            _assert_close(f"post_ffn_sandwich[{dtype}].grad_{i}", got, ref, bwd_tol)
-
-        torch.cuda.empty_cache()
-
-
 def _tiny_gemma4_moe_config() -> Gemma4TextConfig:
     cfg = Gemma4TextConfig(
         hidden_size=256,
@@ -509,7 +390,7 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
             fn.device_caches.clear()
         assert _compiled_binaries() == 0
 
-        with _fused_flags("1", router_flag, "1"):
+        with _fused_flags("1", router_flag):
             finalize_loaded_model(model)
             warm = _compiled_binaries()
             assert warm > 0, f"finalize_loaded_model warmed zero Gemma-4 Triton kernels (router={router_flag})"
@@ -696,13 +577,9 @@ def _run_decoder_layer_capture_idx(
     pos_ids: torch.Tensor,
     *,
     attn_noise_rel: float | None = None,
-    input_norm_noise_rel: float | None = None,
     noise_seed: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, float | None]:
     """Run ``layer`` while capturing ``top_k_index`` at ``layer.experts`` (hook-free on fused norm/router modules)."""
-    assert not (attn_noise_rel is not None and input_norm_noise_rel is not None), (
-        "attn_noise_rel and input_norm_noise_rel are mutually exclusive"
-    )
     captured_idx: list[torch.Tensor] = []
     realized_noise_rel: list[float] = []
 
@@ -716,16 +593,9 @@ def _run_decoder_layer_capture_idx(
         realized_noise_rel.append(realized)
         return (noisy, *output[1:])
 
-    def _inject_input_norm_noise(_mod, _args, output):
-        noisy, realized = _calibrate_bf16_gaussian_perturbation(output, input_norm_noise_rel, seed=noise_seed)
-        realized_noise_rel.append(realized)
-        return noisy
-
     handles = [layer.experts.register_forward_pre_hook(_capture_experts_idx, with_kwargs=True)]
     if attn_noise_rel is not None:
         handles.append(layer.self_attn.register_forward_hook(_inject_attn_noise))
-    elif input_norm_noise_rel is not None:
-        handles.append(layer.input_layernorm.register_forward_hook(_inject_input_norm_noise))
     try:
         out = layer(hs, shared_kv_states={}, position_embeddings=pe, attention_mask=mask, position_ids=pos_ids)
     finally:
@@ -733,7 +603,7 @@ def _run_decoder_layer_capture_idx(
             handle.remove()
 
     assert len(captured_idx) == 1, f"expected 1 experts call per decoder layer forward, saw {len(captured_idx)}"
-    if attn_noise_rel is not None or input_norm_noise_rel is not None:
+    if attn_noise_rel is not None:
         assert len(realized_noise_rel) == 1, f"expected 1 noise hook call, saw {len(realized_noise_rel)}"
     return out, captured_idx[0], (realized_noise_rel[0] if realized_noise_rel else None)
 
@@ -852,16 +722,12 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 attn = layer.self_attn
                 rot_half = gemma4_rot_half(attn)
                 hidden_size = text_cfg.hidden_size
-                eps_in = layer.input_layernorm.eps
-                eps_pre = layer.post_attention_layernorm.eps
-                eps_post = layer.post_feedforward_layernorm.eps
                 if not logged_dtypes:
                     lines.insert(
                         1,
                         (
                             f"dtypes: hs={hs.dtype} cos={cos.dtype} sin={sin.dtype} "
-                            f"q_norm.w={attn.q_norm.weight.dtype} router.scale={layer.router.scale.dtype} "
-                            f"layer_scalar={layer.layer_scalar.dtype}"
+                            f"q_norm.w={attn.q_norm.weight.dtype} router.scale={layer.router.scale.dtype}"
                         ),
                     )
                     logged_dtypes = True
@@ -869,12 +735,8 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 case_key = f"{layer_tag}_{shape_tag}"
                 metrics: dict[str, object] = {}
 
-                # 1. input_layernorm (compare against actual installed HF module)
+                # 1. Q/K/V norm + RoPE (actual HF q_norm/k_norm/v_norm + apply_rotary_pos_emb)
                 h_in_u = layer.input_layernorm(hs)
-                h_in_f = gemma4_rmsnorm(hs, layer.input_layernorm.weight, eps_in)
-                metrics["input_layernorm"] = _pair_err(h_in_f, h_in_u)
-
-                # 2. Q/K/V norm + RoPE (actual HF q_norm/k_norm/v_norm + apply_rotary_pos_emb)
                 hidden_shape = (*hs.shape[:-1], -1, attn.head_dim)
                 raw_q = attn.q_proj(h_in_u).view(hidden_shape)
                 q_u = mg.apply_rotary_pos_emb(attn.q_norm(raw_q), cos, sin, unsqueeze_dim=2).transpose(1, 2)
@@ -895,34 +757,20 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 metrics["attn_v_norm"] = _pair_err(v_f, v_u)
                 del raw_q, raw_k, q_u, q_f, k_u, k_f, v_u, v_f
 
-                # 3. Full attention module
+                # 2. Full attention module
                 attn_u, _ = UPSTREAM_ATTENTION_FORWARD(attn, h_in_u, pe, mask, {})
                 attn_f, _ = _fused_attention_body(attn, h_in_u, pe, mask, {})
                 metrics["self_attn"] = _pair_err(attn_f, attn_u)
 
-                # 4. Post-attn split + pre-FFN norms (actual HF modules)
+                # 3. Router norm-scale, logits, probs, weights, and top-k index flip rate
                 res2_u = hs + layer.post_attention_layernorm(attn_u)
-                h_mlp_u = layer.pre_feedforward_layernorm(res2_u)
                 res2_u_flat = res2_u.reshape(-1, hidden_size)
-                h_moe_u = layer.pre_feedforward_layernorm_2(res2_u_flat)
                 h_r_u = layer.router.norm(res2_u_flat) * layer.router.scale * layer.router.scalar_root_size
-
-                res2_f, h_mlp_f, h_moe_f, h_r_f = gemma4_post_attn_split_pre_ffn(
-                    hs,
-                    attn_u,
-                    layer.post_attention_layernorm.weight,
-                    layer.pre_feedforward_layernorm.weight,
-                    layer.pre_feedforward_layernorm_2.weight,
-                    layer.router.scale,
-                    layer.router.scalar_root_size,
-                    eps_pre,
+                h_r_f = gemma4_router_norm_scale(
+                    res2_u_flat, layer.router.scale, layer.router.scalar_root_size, layer.router.norm.eps
                 )
-                metrics["post_attn_res2"] = _pair_err(res2_f, res2_u)
-                metrics["pre_ffn_mlp"] = _pair_err(h_mlp_f, h_mlp_u)
-                metrics["pre_ffn_moe"] = _pair_err(h_moe_f, h_moe_u)
-                metrics["pre_ffn_router"] = _pair_err(h_r_f, h_r_u)
+                metrics["router_norm_scale"] = _pair_err(h_r_f, h_r_u)
 
-                # 5. Router logits, probs, weights, and top-k index flip rate
                 logits_u = layer.router.proj(h_r_u)
                 logits_f = layer.router.proj(h_r_f)
                 probs_u, w_u, idx_u = UPSTREAM_ROUTER_FORWARD(layer.router, res2_u_flat)
@@ -936,38 +784,17 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 metrics["router_topk_exact_flip_rate"] = exact_flip
                 metrics["router_topk_set_flip_rate"] = set_flip
 
-                # 6. Post-FFN sandwich (on identical mlp_out & moe_out via actual HF modules)
-                mlp_out = layer.mlp(h_mlp_u)
-                moe_out = layer.experts(h_moe_u, idx_u, w_u).reshape(res2_u.shape)
-                h1_u = layer.post_feedforward_layernorm_1(mlp_out)
-                h2_u = layer.post_feedforward_layernorm_2(moe_out)
-                hp_u = layer.post_feedforward_layernorm(h1_u + h2_u)
-                sand_u = res2_u + hp_u
-                sand_u *= layer.layer_scalar
-                sand_f = gemma4_post_ffn_sandwich(
-                    res2_u,
-                    mlp_out,
-                    moe_out,
-                    layer.post_feedforward_layernorm_1.weight,
-                    layer.post_feedforward_layernorm_2.weight,
-                    layer.post_feedforward_layernorm.weight,
-                    layer.layer_scalar,
-                    eps_post,
-                )
-                metrics["post_ffn_sandwich"] = _pair_err(sand_f, sand_u)
-                del mlp_out, moe_out, h1_u, h2_u, hp_u, sand_u, sand_f
-
-                # 7. End-to-end decoder layer: all-off reference, all-on, per-knob ablations, and stock floor.
-                with _fused_flags("0", "0", "0"):
+                # 4. End-to-end decoder layer: all-off reference, all-on, per-knob ablations, and stock floor.
+                with _fused_flags("0", "0"):
                     out_u, idx_full_u, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
 
-                with _fused_flags("1", "1", "1"):
-                    norm_fb = _decoder_norms_unfusable_reason(layer, hs)
-                    if norm_fb is not None:
-                        failures.append(f"{case_key}: decoder norms unexpectedly fell back: {norm_fb}")
+                with _fused_flags("1", "1"):
                     attn_fb = _attention_unfusable_reason(attn, h_in_u, pe)
                     if attn_fb is not None:
                         failures.append(f"{case_key}: attention RoPE unexpectedly fell back: {attn_fb}")
+                    router_fb = _router_unfusable_reason(layer.router, res2_u_flat)
+                    if router_fb is not None:
+                        failures.append(f"{case_key}: router unexpectedly fell back: {router_fb}")
                     out_f, idx_full_f, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
 
                 all_on_stats = _full_layer_variant_metrics(out_f, idx_full_f, out_u, idx_full_u)
@@ -978,9 +805,8 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
 
                 # Per-knob ablations against all-off (anti-vacuity guard confirms the enabled knob stayed fused).
                 for variant_name, flags, unfusable_reason, reason_args in (
-                    ("rope_only", ("1", "0", "0"), _attention_unfusable_reason, (attn, h_in_u, pe)),
-                    ("norms_only", ("0", "0", "1"), _decoder_norms_unfusable_reason, (layer, hs)),
-                    ("router_only", ("0", "1", "0"), _router_unfusable_reason, (layer.router, res2_u_flat)),
+                    ("rope_only", ("1", "0"), _attention_unfusable_reason, (attn, h_in_u, pe)),
+                    ("router_only", ("0", "1"), _router_unfusable_reason, (layer.router, res2_u_flat)),
                 ):
                     with _fused_flags(*flags):
                         fb = unfusable_reason(*reason_args)
@@ -992,24 +818,18 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                     layer_lines.append(_format_full_layer_variant_line(case_key, variant_name, v_stats))
                     del out_v, idx_v
 
-                # Floors: the all-off layer with seeded Gaussian noise on one module's output, sized to that module's
-                # measured fused error (self_attn: the stock floor; input_layernorm: print-only).
-                for variant_name, seed_base, noise_arg, noised, note in (
-                    ("stock_floor", 1700, "attn_noise_rel", "self_attn", "attn_rel"),
-                    ("norms_floor", 2700, "input_norm_noise_rel", "input_layernorm", "in_norm_rel"),
-                ):
-                    noise = {noise_arg: metrics[noised]["fro_rel"]}
-                    seed = seed_base + seq_len + batch + (1 if ltype == "full_attention" else 0)
-                    with _fused_flags("0", "0", "0"):
-                        out_v, idx_v, rel = _run_decoder_layer_capture_idx(
-                            layer, hs, pe, mask, pos_ids, noise_seed=seed, **noise
-                        )
-                    v_stats = _full_layer_variant_metrics(
-                        out_v, idx_v, out_u, idx_full_u, noise_note=f"{note}={rel:.3e}"
+                # Stock floor: the all-off layer with seeded Gaussian noise on self_attn sized to its fused error.
+                seed = 1700 + seq_len + batch + (1 if ltype == "full_attention" else 0)
+                with _fused_flags("0", "0"):
+                    out_v, idx_v, rel = _run_decoder_layer_capture_idx(
+                        layer, hs, pe, mask, pos_ids, noise_seed=seed, attn_noise_rel=metrics["self_attn"]["fro_rel"]
                     )
-                    metrics["full_layer_variants"][variant_name] = v_stats
-                    layer_lines.append(_format_full_layer_variant_line(case_key, variant_name, v_stats))
-                    del out_v, idx_v
+                v_stats = _full_layer_variant_metrics(
+                    out_v, idx_v, out_u, idx_full_u, noise_note=f"attn_rel={rel:.3e}"
+                )
+                metrics["full_layer_variants"]["stock_floor"] = v_stats
+                layer_lines.append(_format_full_layer_variant_line(case_key, "stock_floor", v_stats))
+                del out_v, idx_v
 
                 if ltype == "sliding_attention":
                     hs_for_global = out_u.detach()
@@ -1055,7 +875,7 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                         f"(set_flip={router_stats['set_flip']:.3%}) exceeds 1.0e-3 / 0.1%"
                     )
 
-                del h_in_u, h_in_f, attn_u, attn_f, res2_u, h_mlp_u, h_moe_u, h_r_u, res2_f, h_mlp_f, h_moe_f, h_r_f
+                del h_in_u, attn_u, attn_f, res2_u, res2_u_flat, h_r_u, h_r_f
                 del logits_u, logits_f, probs_u, w_u, idx_u, probs_f, w_f, idx_f, out_u, idx_full_u
                 torch.cuda.empty_cache()
 
@@ -1210,59 +1030,6 @@ def benchmark_16k_timings() -> dict[str, dict[str, float]]:
 
     _bench_pair("router full [16k,2816]->[16k,128] top-8", 30, _router_e, _router_f)
 
-    # 5. Sandwich norms [1, 16k, 2816]
-    res = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, device="cuda", dtype=dtype, requires_grad=True)
-    attn = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, device="cuda", dtype=dtype, requires_grad=True)
-    mlp = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, device="cuda", dtype=dtype, requires_grad=True)
-    moe = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, device="cuda", dtype=dtype, requires_grad=True)
-    ws = [torch.ones(HIDDEN_SIZE, device="cuda", dtype=dtype, requires_grad=True) for _ in range(8)]
-    lscale = torch.ones(1, device="cuda", dtype=dtype)
-    gd = torch.randn(1, SEQ_LEN, HIDDEN_SIZE, device="cuda", dtype=dtype)
-    gd_flat = gd.reshape(-1, HIDDEN_SIZE)
-
-    def _rms_e(bwd: bool):
-        y = F.rms_norm(res, (HIDDEN_SIZE,), ws[0], EPS)
-        if bwd:
-            torch.autograd.grad(y, (res, ws[0]), gd)
-
-    def _rms_f(bwd: bool):
-        y = gemma4_rmsnorm(res, ws[0], EPS)
-        if bwd:
-            torch.autograd.grad(y, (res, ws[0]), gd)
-
-    _bench_pair("gemma4_rmsnorm [1,16k,2816]", 30, _rms_e, _rms_f)
-
-    def _split_e(bwd: bool):
-        r2 = res + F.rms_norm(attn, (HIDDEN_SIZE,), ws[1], EPS)
-        hm = F.rms_norm(r2, (HIDDEN_SIZE,), ws[2], EPS)
-        r2_f = r2.reshape(-1, HIDDEN_SIZE)
-        he = F.rms_norm(r2_f, (HIDDEN_SIZE,), ws[3], EPS)
-        hr = F.rms_norm(r2_f, (HIDDEN_SIZE,), None, EPS) * ws[4] * root_s
-        if bwd:
-            torch.autograd.grad((r2, hm, he, hr), (res, attn, ws[1], ws[2], ws[3], ws[4]), (gd, gd, gd_flat, gd_flat))
-
-    def _split_f(bwd: bool):
-        r2, hm, he, hr = gemma4_post_attn_split_pre_ffn(res, attn, ws[1], ws[2], ws[3], ws[4], root_s, EPS)
-        if bwd:
-            torch.autograd.grad((r2, hm, he, hr), (res, attn, ws[1], ws[2], ws[3], ws[4]), (gd, gd, gd_flat, gd_flat))
-
-    _bench_pair("post_attn_split_pre_ffn [1,16k,2816]", 30, _split_e, _split_f)
-
-    def _sand_e(bwd: bool):
-        h1 = F.rms_norm(mlp, (HIDDEN_SIZE,), ws[5], EPS)
-        h2 = F.rms_norm(moe, (HIDDEN_SIZE,), ws[6], EPS)
-        hp = F.rms_norm(h1 + h2, (HIDDEN_SIZE,), ws[7], EPS)
-        out = (res + hp) * lscale
-        if bwd:
-            torch.autograd.grad(out, (res, mlp, moe, ws[5], ws[6], ws[7]), gd)
-
-    def _sand_f(bwd: bool):
-        out = gemma4_post_ffn_sandwich(res, mlp, moe, ws[5], ws[6], ws[7], lscale, EPS)
-        if bwd:
-            torch.autograd.grad(out, (res, mlp, moe, ws[5], ws[6], ws[7]), gd)
-
-    _bench_pair("post_ffn_sandwich [1,16k,2816]", 30, _sand_e, _sand_f)
-
     lines.append("-" * 118)
     lines.append(
         f"Projected 30-layer non-attention total: eager={total_eager_step:.1f} ms -> fused={total_fused_step:.1f} ms "
@@ -1279,7 +1046,6 @@ def run(ctx) -> dict:
     record_check(checks, "qk_norm_rope_16k_parity", test_qk_norm_rope_parity_and_repeatability)
     record_check(checks, "keqv_and_vnorm_16k_parity", test_keqv_and_vnorm_parity_and_repeatability)
     record_check(checks, "router_16k_parity", test_router_parity_and_repeatability)
-    record_check(checks, "sandwich_norms_16k_parity", test_sandwich_norms_parity_and_repeatability)
     record_check(checks, "warmup_zero_mid_run_compiles", test_warmup_leaves_zero_mid_run_compiles)
 
     def _run_real_layers() -> None:
