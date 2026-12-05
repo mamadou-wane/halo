@@ -5,7 +5,9 @@ preservation, gradient checkpointing preservation, and fallback guards."""
 
 from __future__ import annotations
 
+import logging
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +22,7 @@ from triton.compiler import ASTSource
 
 from halo.kernels import fused_lora, muse_glimmer
 from halo.models import kernel_warmups
+from halo.models.families import muse_glimmer as muse_glimmer_family
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, extract_fused_lora_args
 from tests.common.repo import probe_findings
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -357,7 +360,7 @@ def test_muse_glimmer_patched_decoder_layer_keeps_gradient_checkpointing(use_ree
     assert counts == [2] * len(layers)
 
 
-def test_warmup_preserves_rng_state_and_lora_extractor_guards():
+def test_warmup_preserves_rng_state_and_lora_extractor_guards(caplog):
     def _rng_consuming_warmup(_model):
         torch.randn(16)
         torch.randint(0, 1000, (8,))
@@ -372,13 +375,26 @@ def test_warmup_preserves_rng_state_and_lora_extractor_guards():
     finally:
         kernel_warmups._warmups.remove(_rng_consuming_warmup)
 
-    base = nn.Sequential(nn.Linear(32, 16, bias=False))
+    base = nn.Sequential(nn.Linear(32, 16, bias=False).to(torch.bfloat16))
     peft_model = get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.05, target_modules=["0"]))
     lora_mod = next(m for m in peft_model.modules() if isinstance(m, PeftLoraLinear))
-    x_cpu = torch.randn(4, 32)
+    x_cpu = torch.randn(4, 32, dtype=torch.bfloat16)
     assert extract_fused_lora_args(lora_mod, x_cpu) is None
+
+    # Fake CUDA input: mismatched fp32 adapters must return None and warn exactly once on global rank 0.
+    x_fake_cuda = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cpu"))
+    muse_glimmer_family._warned_fallbacks.clear()
+    with caplog.at_level(logging.WARNING, logger=muse_glimmer_family.__name__):
+        assert extract_fused_lora_args(lora_mod, x_fake_cuda) is None
+        assert extract_fused_lora_args(lora_mod, x_fake_cuda) is None
+    lora_warns = [r.getMessage() for r in caplog.records if "fused LoRA off" in r.getMessage()]
+    assert len(lora_warns) == 1 and "adapters are" in lora_warns[0]
+
+    # Casting adapters to bf16 makes the module eligible; HALO_FUSED_LORA=0 turns it off cleanly.
+    lora_mod.to(torch.bfloat16)
+    assert extract_fused_lora_args(lora_mod, x_fake_cuda) is not None
     with patch.dict(os.environ, {"HALO_FUSED_LORA": "0"}):
-        assert extract_fused_lora_args(lora_mod, x_cpu) is None
+        assert extract_fused_lora_args(lora_mod, x_fake_cuda) is None
 
 
 if __name__ == "__main__":

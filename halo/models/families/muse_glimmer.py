@@ -4,6 +4,8 @@ softcap."""
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn as nn
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
@@ -38,9 +40,13 @@ from halo.kernels.muse_glimmer import (
     uses_muse_glimmer_kernels,
     warm_muse_glimmer_kernels,
 )
+from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 UPSTREAM_DECODER_LAYER_FORWARD = MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = MuseGlimmerTextAttention.forward
@@ -49,7 +55,14 @@ UPSTREAM_CENTERED_NORM_FORWARD = MuseGlimmerTextCenteredRMSNorm.forward
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = MuseGlimmerForConditionalGeneration.forward
 
 _LORA_FAST_DTYPES = (torch.bfloat16, torch.float16)
+_NORM_FAST_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _glu_by_act_type: dict[type, GluCombine | None] = {}
+_warned_fallbacks: set[tuple[str, str]] = set()
+
+
+def _warn_fallback(path: str, reason: str) -> None:
+    if is_global_main_process():
+        warn_once(logger, _warned_fallbacks, (path, reason), "Muse Glimmer %s off: %s.", path, reason)
 
 
 def _is_plain_tensor(t: object) -> bool:
@@ -58,6 +71,20 @@ def _is_plain_tensor(t: object) -> bool:
 
 def _is_plain_centered_norm(mod: object, device: torch.device) -> bool:
     return type(mod) is MuseGlimmerTextCenteredRMSNorm and _is_plain_tensor(mod.weight) and mod.weight.device == device
+
+
+def _norm_fallback_reason(x: torch.Tensor, width: int, norms: tuple[object, ...]) -> str:
+    if torch.is_autocast_enabled("cuda"):
+        return "CUDA autocast is active"
+    if x.dtype not in _NORM_FAST_DTYPES:
+        return f"input dtype is {x.dtype}"
+    if x.shape[-1] != width:
+        return f"input width {x.shape[-1]} != hidden_size {width}"
+    if not can_fuse_muse_norm(x, width):
+        return f"hidden_size={width} exceeds fused norm limit"
+    if any(not _is_plain_centered_norm(n, x.device) for n in norms):
+        return "norm weights are not plain tensors on input device"
+    return "ineligible norm configuration"
 
 
 def _extract_plain_linear(mod: object, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None] | None:
@@ -78,25 +105,32 @@ def extract_fused_lora_args(
     mod: object, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float, float] | None:
     """Return ``(base_w, base_b, lora_a, lora_b, scaling, dropout_p)`` if ``mod`` is an eligible single-adapter CUDA
-    vanilla bf16/fp16 PEFT LoRA Linear, else ``None``."""
+    vanilla bf16/fp16 PEFT LoRA Linear, else ``None`` (logging once per reason on rank 0 when CUDA LoRA falls back)."""
     if (
         not isinstance(mod, PeftLoraLinear)
         or not uses_fused_lora()
         or mod.disable_adapters
         or mod.merged
         or not x.is_cuda
-        or x.dtype not in _LORA_FAST_DTYPES
-        or torch.is_autocast_enabled("cuda")
     ):
+        return None
+    if x.dtype not in _LORA_FAST_DTYPES:
+        _warn_fallback("fused LoRA", f"input dtype is {x.dtype}")
+        return None
+    if torch.is_autocast_enabled("cuda"):
+        _warn_fallback("fused LoRA", "CUDA autocast is active")
         return None
     active = mod.active_adapters
     if len(active) != 1:
+        _warn_fallback("fused LoRA", f"{len(active)} active adapters")
         return None
     adapter = active[0]
     if adapter not in mod.lora_A or adapter in mod.lora_variant:
+        _warn_fallback("fused LoRA", "unsupported LoRA adapter variant")
         return None
     base = mod.base_layer
     if not isinstance(base, nn.Linear) or type(base).forward is not nn.Linear.forward:
+        _warn_fallback("fused LoRA", "base layer is not a plain nn.Linear")
         return None
     la_mod, lb_mod = mod.lora_A[adapter], mod.lora_B[adapter]
     if (
@@ -105,8 +139,12 @@ def extract_fused_lora_args(
         or la_mod.bias is not None
         or lb_mod.bias is not None
     ):
+        _warn_fallback("fused LoRA", "LoRA modules are not bias-free nn.Linear")
         return None
     bw, bb, la, lb = base.weight, base.bias, la_mod.weight, lb_mod.weight
+    if la.dtype != x.dtype or lb.dtype != x.dtype:
+        _warn_fallback("fused LoRA", f"adapters are {la.dtype}/{lb.dtype} for {x.dtype} input")
+        return None
     if not (
         _is_plain_tensor(bw)
         and (bb is None or (_is_plain_tensor(bb) and bb.dtype == x.dtype and bb.device == x.device))
@@ -116,9 +154,8 @@ def extract_fused_lora_args(
         and la.device == x.device
         and lb.device == x.device
         and bw.dtype == x.dtype
-        and la.dtype == x.dtype
-        and lb.dtype == x.dtype
     ):
+        _warn_fallback("fused LoRA", "base/LoRA weights are not plain tensors matching input device and dtype")
         return None
     drop_mod = mod.lora_dropout[adapter]
     if isinstance(drop_mod, nn.Identity):
@@ -126,8 +163,10 @@ def extract_fused_lora_args(
     elif isinstance(drop_mod, nn.Dropout) and not drop_mod.inplace:
         p = float(drop_mod.p) if mod.training else 0.0
     else:
+        _warn_fallback("fused LoRA", f"unsupported dropout module {type(drop_mod).__name__}")
         return None
     if not (0.0 <= p < 1.0):
+        _warn_fallback("fused LoRA", f"dropout probability {p} out of [0, 1)")
         return None
     return bw, bb, la, lb, float(mod.scaling[adapter]), p
 
@@ -139,6 +178,8 @@ def _is_silu_act(act_fn: object) -> bool:
 def _centered_rmsnorm_forward(self: MuseGlimmerTextCenteredRMSNorm, x: torch.Tensor) -> torch.Tensor:
     if can_fuse_muse_norm(x, x.shape[-1]) and _is_plain_tensor(self.weight) and self.weight.device == x.device:
         return fused_muse_centered_rmsnorm(x, self.weight, self.eps)
+    if uses_muse_glimmer_kernels() and x.is_cuda:
+        _warn_fallback("centered RMSNorm", _norm_fallback_reason(x, x.shape[-1], (self,)))
     return UPSTREAM_CENTERED_NORM_FORWARD(self, x)
 
 
@@ -162,6 +203,14 @@ def _decoder_layer_forward(
         and _is_plain_centered_norm(self.pre_feedforward_layernorm, dev)
         and _is_plain_centered_norm(self.post_feedforward_layernorm, dev)
     ):
+        if uses_muse_glimmer_kernels() and hidden_states.is_cuda:
+            norms = (
+                self.input_layernorm,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+                self.post_feedforward_layernorm,
+            )
+            _warn_fallback("fused decoder norms", _norm_fallback_reason(hidden_states, self.hidden_size, norms))
         return UPSTREAM_DECODER_LAYER_FORWARD(
             self,
             hidden_states=hidden_states,
@@ -221,6 +270,18 @@ def _attention_forward(
         and not self.qk_norm.with_scale
         and rope_ok
     ):
+        if uses_muse_glimmer_kernels() and hidden_states.is_cuda:
+            if torch.is_autocast_enabled("cuda"):
+                reason = "CUDA autocast is active"
+            elif hidden_states.ndim != 3:
+                reason = f"hidden_states rank is {hidden_states.ndim}"
+            elif not can_fuse_muse_qk_norm_rope(hidden_states, self.head_dim):
+                reason = f"dtype={hidden_states.dtype}, head_dim={self.head_dim}"
+            elif not (isinstance(self.qk_norm, MuseGlimmerRMSNorm) and not self.qk_norm.with_scale):
+                reason = "qk_norm is not weightless MuseGlimmerRMSNorm"
+            else:
+                reason = "incompatible RoPE cos/sin shape or device"
+            _warn_fallback("fused QK-norm/RoPE", reason)
         return UPSTREAM_ATTENTION_FORWARD(
             self,
             hidden_states=hidden_states,
@@ -239,6 +300,8 @@ def _attention_forward(
         q_raw, k_raw, v_raw = outs[0], outs[1], outs[2]
         gate = outs[3] if ga is not None else self.gate_proj(hidden_states)
     else:
+        if qa is not None or ka is not None or va is not None:
+            _warn_fallback("fused QKV LoRA", "partially adapted Q/K/V or mismatched dropout probabilities")
         q_raw = self.q_proj(hidden_states)
         k_raw = self.k_proj(hidden_states)
         v_raw = self.v_proj(hidden_states)
@@ -267,6 +330,8 @@ def _attention_forward(
     oa = extract_fused_lora_args(self.o_proj, attn_output)
     if oa is not None and gate.shape == attn_output.shape and gate.dtype == attn_output.dtype:
         return fused_gated_lora_linear(gate, attn_output, *oa, is_swiglu=False), attn_weights
+    if oa is not None:
+        _warn_fallback("fused attention-gate LoRA", "gate shape/dtype differs from attention output")
     attn_output = attn_output.contiguous() * torch.sigmoid(gate)
     return self.o_proj(attn_output), attn_weights
 
@@ -278,11 +343,15 @@ def _mlp_forward(self: MuseGlimmerTextMLP, x: torch.Tensor) -> torch.Tensor:
         if ga is not None and ua is not None and ga[5] == ua[5]:
             gate, up = fused_lora_multi_linear(x, (ga[:5], ua[:5]), ga[5])
         else:
+            if ga is not None or ua is not None:
+                _warn_fallback("fused MLP gate/up LoRA", "partially adapted gate/up or mismatched dropout")
             gate, up = self.gate_proj(x), self.up_proj(x)
         if _is_silu_act(self.act_fn):
             da = extract_fused_lora_args(self.down_proj, gate)
             if da is not None and gate.shape == up.shape and gate.dtype == up.dtype:
                 return fused_gated_lora_linear(gate, up, *da, is_swiglu=True)
+            if da is not None:
+                _warn_fallback("fused SwiGLU LoRA", "gate and up shapes or dtypes differ")
         act_type = type(self.act_fn)
         combine = _glu_by_act_type.get(act_type)
         if act_type not in _glu_by_act_type:
@@ -291,6 +360,8 @@ def _mlp_forward(self: MuseGlimmerTextMLP, x: torch.Tensor) -> torch.Tensor:
         if combine is not None:
             return self.down_proj(combine(gate, up))
         return self.down_proj(self.act_fn(gate) * up)
+    if uses_muse_glimmer_kernels() and x.is_cuda:
+        _warn_fallback("fused MLP", "CUDA autocast is active")
     return UPSTREAM_MLP_FORWARD(self, x)
 
 
@@ -326,6 +397,8 @@ def _for_conditional_generation_forward(
         and cap > 0
         and not torch.is_autocast_enabled("cuda")
     ):
+        if uses_muse_glimmer_kernels() and torch.is_autocast_enabled("cuda"):
+            _warn_fallback("fused logit softcap", "CUDA autocast is active")
         return UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD(
             self,
             input_ids=input_ids,
@@ -364,6 +437,8 @@ def _for_conditional_generation_forward(
     if logits.is_cuda and logits.dtype in _LORA_FAST_DTYPES:
         logits = fused_muse_logit_softcap(logits, mult, cap, inplace=not logits.is_leaf)
     else:
+        if logits.is_cuda:
+            _warn_fallback("fused logit softcap", f"logits are {logits.dtype} (requires bf16/fp16)")
         logits = torch.tanh((logits * mult) / cap) * cap
     loss = self.loss_function(logits, labels, tc.vocab_size, **kwargs) if labels is not None else None
     return MuseGlimmerCausalLMOutputWithPast(
