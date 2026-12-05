@@ -12,11 +12,15 @@ import torch.nn.functional as F
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model import gemma4 as liger_gemma4
-from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
+from liger_kernel.transformers.model.loss_utils import (
+    CrossEntropyOutput,
+    LigerForCausalLMLoss,
+    unpack_cross_entropy_result,
+)
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.env import env_non_negative_int
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -135,6 +139,41 @@ def _gemma4_causal_lm_loss(
     *args,
     **kwargs,
 ):
+    # Compact out ignored tokens (e.g. prompt tokens under train_on_completions_only) before Liger FLCE
+    # when opted in (HALO_GEMMA4_FLCE_COMPACT=1) and skipping >= 12.5% of rows; avoids computing
+    # [N, H] @ [H, 262144] forward/backward GEMMs on tokens whose loss and gradient are identically zero.
+    if (
+        env_flag("HALO_GEMMA4_FLCE_COMPACT", False)
+        and hidden_size > 0
+        and isinstance(hidden_states, torch.Tensor)
+        and isinstance(lm_head_weight, torch.Tensor)
+        and not kwargs.get("return_predicted_tokens", False)
+        and len(args) <= 2
+    ):
+        ignore_index = args[1] if len(args) >= 2 else kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+        shift_labels = kwargs.get("shift_labels")
+        if shift_labels is None and isinstance(labels, torch.Tensor):
+            shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+        if isinstance(shift_labels, torch.Tensor):
+            h_flat = hidden_states.reshape(-1, hidden_size)
+            lbl_flat = shift_labels.reshape(-1).to(h_flat.device)
+            if h_flat.shape[0] == lbl_flat.shape[0] and lbl_flat.numel() > 0:
+                valid_idx = torch.nonzero(lbl_flat != ignore_index, as_tuple=False).squeeze(-1)
+                n_valid = valid_idx.numel()
+                if n_valid == 0:
+                    zero_loss = (h_flat[:1].sum() * 0.0 + lm_head_weight[:1, :1].sum() * 0.0).float()
+                    if kwargs.get("return_token_accuracy", False):
+                        return CrossEntropyOutput(
+                            loss=zero_loss,
+                            token_accuracy=torch.zeros((), device=h_flat.device, dtype=torch.float32),
+                            predicted_tokens=None,
+                        )
+                    return zero_loss
+                if n_valid * 8 <= lbl_flat.numel() * 7:
+                    hidden_states = h_flat.index_select(0, valid_idx)
+                    labels = None
+                    kwargs["shift_labels"] = lbl_flat.index_select(0, valid_idx)
+
     if "chunk_mem_const" not in kwargs:
         target_tokens = env_non_negative_int("HALO_GEMMA4_FLCE_CHUNK_TOKENS", DEFAULT_GEMMA4_FLCE_CHUNK_TOKENS)
         if (

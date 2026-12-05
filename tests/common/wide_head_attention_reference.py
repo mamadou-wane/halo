@@ -168,7 +168,13 @@ def _launch(seq: int, batch: int = 1, scale: float = 1.0) -> None:
 
 
 def launch_key_findings() -> list[str]:
-    launched = [kernels._forward_kernel, kernels._delta_kernel, kernels._dv_kernel, kernels._dkdq_kernel]
+    launched = [
+        kernels._forward_gqa_kernel,
+        kernels._delta_kernel,
+        kernels._dv_kernel,
+        kernels._dkdq_kernel,
+        kernels._reduce_hs_kernel,
+    ]
     kernels.supports_wide_head_attention = lambda q, k, v: True
     torch.cuda.synchronize = lambda device=None: None
     with recorded_launch_keys(launched) as launches:
@@ -187,7 +193,7 @@ def launch_key_findings() -> list[str]:
 
 
 def rebuild_forward_kernel_specialized() -> None:
-    kernels._forward_kernel = triton.jit(kernels._forward_kernel.fn)
+    kernels._forward_gqa_kernel = triton.jit(kernels._forward_gqa_kernel.fn)
 
 
 def _dispatched_call_findings(scaling: float | None, heads: int, kv_heads: int, seq: int) -> list[str]:

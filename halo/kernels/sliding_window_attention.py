@@ -263,7 +263,7 @@ class _SlidingWindowAttention(torch.autograd.Function):
         r, k, st = config.forward_rows, config.forward_keys, config.forward_stages
         kw = _kw(heads // key.shape[1], dim, r, k, st, config.warps)
         with _device_ctx(query.device):
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
             descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(out, r))
             _sliding_forward_kernel[(triton.cdiv(seq, r), batch * heads)](
@@ -286,12 +286,16 @@ class _SlidingWindowAttention(torch.autograd.Function):
         group, qk_scale = heads // kv_heads, scale * _LOG2E
         d_query = d_key = d_value = None
         with _device_ctx(query.device):
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
+            shared_k_desc = (
+                _bhsd(key, config.dv_keys) if (needs_v and needs_k and config.dv_keys == config.dk_keys) else None
+            )
             if needs_v:
                 d_value = torch.empty_like(value)
                 r, k, st = config.dv_rows, config.dv_keys, config.dv_stages
-                descs = (_bhsd(query, r), _bhsd(key, k), _bshd(grad, r), _bhsd(d_value, k))
+                k_desc = shared_k_desc if shared_k_desc is not None else _bhsd(key, k)
+                descs = (_bhsd(query, r), k_desc, _bshd(grad, r), _bhsd(d_value, k))
                 kw = _kw(group, dim, r, k, st, config.warps)
                 _sliding_dv_kernel[(triton.cdiv(seq, k), batch * kv_heads)](
                     *descs, lse, qk_scale, seq, window, kv_heads, **kw
@@ -305,7 +309,8 @@ class _SlidingWindowAttention(torch.autograd.Function):
                 if needs_k:
                     d_key = torch.empty_like(key)
                     r, k, st = config.dk_rows, config.dk_keys, config.dk_stages
-                    descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(grad, r), _bhsd(d_key, k))
+                    k_desc = shared_k_desc if shared_k_desc is not None else _bhsd(key, k)
+                    descs = (_bhsd(query, r), k_desc, _bhsd(value, k), _bshd(grad, r), _bhsd(d_key, k))
                     kw = _kw(group, dim, r, k, st, config.warps)
                     _sliding_dk_kernel[(batch * kv_heads, triton.cdiv(seq, k))](*descs, *tail, kv_heads, **kw)
                 if needs_q:
