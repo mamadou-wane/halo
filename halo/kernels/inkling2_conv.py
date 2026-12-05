@@ -41,7 +41,6 @@ def _conv_mask_fp32(conv_mask: torch.Tensor | None) -> torch.Tensor | None:
 def _short_conv_fwd_kernel(
     x_ptr,
     w_ptr,
-    b_ptr,
     mask_ptr,
     pos_ptr,
     out_ptr,
@@ -51,7 +50,6 @@ def _short_conv_fwd_kernel(
     has_mask,
     has_pos,
     K: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
@@ -71,9 +69,6 @@ def _short_conv_fwd_kernel(
     ).to(tl.float32)
 
     acc = x_curr
-    if HAS_BIAS:
-        bias = tl.load(b_ptr + cs, mask=c_in, other=0.0).to(tl.float32)
-        acc += bias[None, :]
 
     cur_pos = tl.zeros((BT,), dtype=tl.int64)
     if has_pos != 0:
@@ -198,14 +193,12 @@ class _FusedShortConv(torch.autograd.Function):
         ctx,
         x: torch.Tensor,
         weight: torch.Tensor,
-        bias: torch.Tensor | None,
         conv_mask: torch.Tensor | None,
         doc_pos: torch.Tensor | None,
         inv_scale: float,
     ) -> torch.Tensor:
         x_c = x.contiguous()
         w_c = weight.contiguous()
-        b_c = bias.contiguous() if bias is not None else None
         m_c = _conv_mask_fp32(conv_mask)
         p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
@@ -216,18 +209,15 @@ class _FusedShortConv(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and channels > 0:
             bc = min(_BC, triton.next_power_of_2(channels))
             grid = (triton.cdiv(seq_len, _BT), triton.cdiv(channels, bc), batch)
-            b_arg = b_c if b_c is not None else w_c
             m_arg = m_c if m_c is not None else device_placeholder(x_c.device, torch.float32)
             p_arg = p_c if p_c is not None else device_placeholder(x_c.device, torch.int64)
-            has_bias = b_c is not None
             _launch_short_conv_fwd(
                 x_c.device.index or 0,
                 grid,
-                (x_c.dtype, w_c.dtype, b_arg.dtype, channels, kernel_size, has_bias, bc),
+                (x_c.dtype, w_c.dtype, channels, kernel_size, bc),
                 (
                     x_c,
                     w_c,
-                    b_arg,
                     m_arg,
                     p_arg,
                     out,
@@ -237,7 +227,6 @@ class _FusedShortConv(torch.autograd.Function):
                     1 if m_c is not None else 0,
                     1 if p_c is not None else 0,
                     kernel_size,
-                    has_bias,
                     _BT,
                     bc,
                 ),
@@ -246,7 +235,6 @@ class _FusedShortConv(torch.autograd.Function):
 
         ctx.save_for_backward(x_c, w_c, m_c, p_c)
         ctx.inv_scale = inv_scale
-        ctx.bias_dtype = bias.dtype if bias is not None else None
         return out
 
     @staticmethod
@@ -285,22 +273,23 @@ class _FusedShortConv(torch.autograd.Function):
                 _LAUNCH_WARPS_4,
             )
 
-        _, need_dw, need_db = ctx.needs_input_grad[:3]
-        dw = _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale).to(w_c.dtype) if need_dw else None
-        db = (dy.float().sum(dim=(0, 1)) * ctx.inv_scale).to(ctx.bias_dtype) if need_db else None
-        return dx, dw, db, None, None, None
+        dw = (
+            _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale).to(w_c.dtype)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return dx, dw, None, None, None
 
 
 def fused_short_conv(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
-    bias: torch.Tensor | None,
     conv_mask: torch.Tensor | None,
     doc_pos: torch.Tensor | None,
     inv_scale: float,
 ) -> torch.Tensor:
-    """Fused ``(causal_conv1d(masked(x), weight, bias) + x) * inv_scale`` in ``[B, T, C]`` layout."""
-    return _FusedShortConv.apply(hidden_states, weight, bias, conv_mask, doc_pos, float(inv_scale))
+    """Fused ``(causal_conv1d(masked(x), weight) + x) * inv_scale`` in ``[B, T, C]`` layout."""
+    return _FusedShortConv.apply(hidden_states, weight, conv_mask, doc_pos, float(inv_scale))
 
 
 @triton.jit(do_not_specialize=["seq_len", "num_heads", "has_mask", "has_pos"])
@@ -591,13 +580,11 @@ def warm_short_conv_kernels(
     weight_dtype: torch.dtype,
     channels: int,
     kernel_size: int,
-    has_bias: bool,
 ) -> None:
     """Compile the short-conv forward and input-gradient kernels at ``channels``, forward and backward."""
     x = torch.zeros(1, 8, channels, device=device, dtype=dtype, requires_grad=True)
     w = torch.zeros(channels, kernel_size, device=device, dtype=weight_dtype)
-    b = torch.zeros(channels, device=device, dtype=weight_dtype) if has_bias else None
-    out = fused_short_conv(x, w, b, None, None, 1.0)
+    out = fused_short_conv(x, w, None, None, 1.0)
     torch.autograd.grad(out, (x,), torch.ones_like(out))
 
 

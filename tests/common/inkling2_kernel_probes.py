@@ -113,13 +113,7 @@ def fused_ce_parity_findings(vocab: int, softcap: float | None) -> list[str]:
         fx = x.clone().requires_grad_(True)
         fw = w.clone().requires_grad_(train_w)
         f_loss, f_acc = fused_softcap_cross_entropy(
-            fx,
-            fw,
-            labels,
-            softcap=softcap,
-            num_items_in_batch=num_items,
-            return_token_accuracy=True,
-            chunk_rows=chunk_rows,
+            fx, fw, labels, softcap=softcap, num_items_in_batch=num_items, chunk_rows=chunk_rows
         )
         (f_loss * grad_scale).backward()
 
@@ -175,7 +169,7 @@ def fused_ce_saturation_findings() -> list[str]:
         findings.append("premise: softcap did not move dx substantially")
 
     fx = x.clone().requires_grad_(True)
-    f_loss, _ = fused_softcap_cross_entropy(fx, w, labels, softcap=30.0, return_token_accuracy=True)
+    f_loss, _ = fused_softcap_cross_entropy(fx, w, labels, softcap=30.0)
     f_loss.backward()
     loss_rel = abs(f_loss.item() - r_loss.item()) / r_loss.item()
     dx_rel = _rel_err(fx.grad, rx.grad)
@@ -196,7 +190,7 @@ def fused_ce_edge_cases_findings() -> list[str]:
     # 1. All-ignored with num_items_in_batch=None -> 0.0 loss (matching Liger CE), exact zero grads, 0.0 accuracy.
     all_ign = torch.full((2, 6), -100, dtype=torch.long)
     fx, fw = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
-    loss_mean, acc_zero = fused_softcap_cross_entropy(fx, fw, all_ign, softcap=30.0, return_token_accuracy=True)
+    loss_mean, acc_zero = fused_softcap_cross_entropy(fx, fw, all_ign, softcap=30.0)
     loss_mean.backward()
     if loss_mean.item() != 0.0 or acc_zero is None or acc_zero.item() != 0.0:
         findings.append(f"all-ignored mean: loss={loss_mean.item()} acc={acc_zero}")
@@ -221,9 +215,7 @@ def fused_ce_edge_cases_findings() -> list[str]:
     r_loss, r_acc = _ref_softcap_ce(rx, rw, shift_labels=shift_l, softcap=30.0)
     r_loss.backward()
     fx, fw = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
-    f_loss, f_acc = fused_softcap_cross_entropy(
-        fx, fw, shift_labels=shift_l, softcap=30.0, return_token_accuracy=True, chunk_rows=4
-    )
+    f_loss, f_acc = fused_softcap_cross_entropy(fx, fw, shift_labels=shift_l, softcap=30.0, chunk_rows=4)
     f_loss.backward()
     loss_rel = abs(f_loss.item() - r_loss.item()) / max(abs(r_loss.item()), 1e-6)
     if loss_rel >= 1e-5:
@@ -239,12 +231,8 @@ def fused_ce_edge_cases_findings() -> list[str]:
     tie_w[95, 0] = 5.0
     tie_x = torch.zeros(1, 2, 32, dtype=torch.bfloat16)
     tie_x[0, 0, 0] = 1.0
-    _, acc_low = fused_softcap_cross_entropy(
-        tie_x, tie_w, shift_labels=torch.tensor([[17, -100]]), softcap=30.0, return_token_accuracy=True
-    )
-    _, acc_high = fused_softcap_cross_entropy(
-        tie_x, tie_w, shift_labels=torch.tensor([[95, -100]]), softcap=30.0, return_token_accuracy=True
-    )
+    _, acc_low = fused_softcap_cross_entropy(tie_x, tie_w, shift_labels=torch.tensor([[17, -100]]), softcap=30.0)
+    _, acc_high = fused_softcap_cross_entropy(tie_x, tie_w, shift_labels=torch.tensor([[95, -100]]), softcap=30.0)
     if acc_low is None or acc_low.item() != 1.0 or acc_high is None or acc_high.item() != 0.0:
         findings.append(f"argmax tie break wrong: low={acc_low} high={acc_high}")
 
@@ -267,9 +255,7 @@ def fused_ce_edge_cases_findings() -> list[str]:
         r_eval_loss, r_eval_acc = _ref_softcap_ce(x_nc, trainable_w, labels, softcap=30.0)
         torch.mm = _counting_mm
         try:
-            f_eval_loss, f_eval_acc = fused_softcap_cross_entropy(
-                x_nc, trainable_w, labels, softcap=30.0, return_token_accuracy=True
-            )
+            f_eval_loss, f_eval_acc = fused_softcap_cross_entropy(x_nc, trainable_w, labels, softcap=30.0)
         finally:
             torch.mm = orig_mm
     eval_rel = abs(f_eval_loss.item() - r_eval_loss.item()) / max(abs(r_eval_loss.item()), 1e-6)

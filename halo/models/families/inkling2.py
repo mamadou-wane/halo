@@ -327,14 +327,11 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         weight = self.conv1d.weight
         if cache is None and kwargs.get("seq_idx") is None and _is_fused_cuda(hidden_states, weight):
+            if self.conv1d.bias is not None:
+                raise ValueError("fused_short_conv does not support conv1d bias")
             doc_pos = _conv_doc_positions(self, hidden_states)
             return fused_short_conv(
-                hidden_states,
-                weight.squeeze(1),
-                self.conv1d.bias,
-                conv_mask,
-                doc_pos,
-                1.0 / math.sqrt(self.conv_kernel_size + 1),
+                hidden_states, weight.squeeze(1), conv_mask, doc_pos, 1.0 / math.sqrt(self.conv_kernel_size + 1)
             )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
@@ -579,7 +576,6 @@ def _finish_head_after_backbone(
             softcap=softcap,
             ignore_index=loss_kwargs.get("ignore_index", -100),
             num_items_in_batch=loss_kwargs.get("num_items_in_batch"),
-            return_token_accuracy=True,
         )
         logits = None
     else:
@@ -805,11 +801,11 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                     calls.add((warm_message_gate_kernels, device, *(w.dtype for w in weights), hidden))
                 calls.update((warm_message_gate_kernels, device, dt, dt, dt, hidden) for dt in compute_dtypes)
         elif isinstance(module, _SHORT_CONV_CLASSES):
-            w, has_bias = module.conv1d.weight, module.conv1d.bias is not None
+            w = module.conv1d.weight
             device = cuda_device_for(w)
             if device is not None:
                 calls.update(
-                    (warm_short_conv_kernels, device, dt, w_dt, w.shape[0], w.shape[-1], has_bias)
+                    (warm_short_conv_kernels, device, dt, w_dt, w.shape[0], w.shape[-1])
                     for dt in dtypes_for(w.dtype)
                     for w_dt in with_stored(dt, w.dtype)
                 )

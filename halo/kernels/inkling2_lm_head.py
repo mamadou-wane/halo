@@ -97,7 +97,6 @@ def _softcap_ce_fwd_bwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
     WRITE_GRAD: tl.constexpr,
-    RETURN_ACCURACY: tl.constexpr,
 ):
     """Online softcap CE and argmax hit of one row (target already checked in ``[0, n_cols)``, row stride may exceed
     ``n_cols``); ``WRITE_GRAD`` overwrites the row with ``d_logits / denom``, folded in fp32 so ``dX`` rounds once
@@ -121,19 +120,17 @@ def _softcap_ce_fwd_bwd_kernel(
         new_m = tl.maximum(m, tile_m)
         d = tl.where(d == 0.0, 0.0, d * tl.exp(m - new_m)) + tl.sum(tl.exp(x_masked - new_m), axis=0)
         m = new_m
-        if RETURN_ACCURACY:
-            tile_idx = tl.min(tl.where(x_masked == tile_m, offs, n_cols), axis=0)
-            better = tile_m > best_val
-            best_val = tl.where(better, tile_m, best_val)
-            best_idx = tl.where(better, tile_idx, best_idx)
+        tile_idx = tl.min(tl.where(x_masked == tile_m, offs, n_cols), axis=0)
+        better = tile_m > best_val
+        best_val = tl.where(better, tile_m, best_val)
+        best_idx = tl.where(better, tile_idx, best_idx)
 
     raw_y = tl.load(row_ptr + y).to(tl.float32)
     y_logit = softcap * _tanh_and_sech2_fp32(raw_y * inv_softcap)[0] if HAS_SOFTCAP else raw_y
 
     lse = m + tl.log(d)
     tl.store(loss_ptr + pid, lse - y_logit)
-    if RETURN_ACCURACY:
-        tl.store(correct_ptr + pid, tl.where(best_idx == y, 1.0, 0.0))
+    tl.store(correct_ptr + pid, tl.where(best_idx == y, 1.0, 0.0))
 
     if WRITE_GRAD:
         inv_denom = tl.load(inv_denom_ptr).to(tl.float32)
@@ -166,7 +163,6 @@ def _softcap_ce_rows(
     vocab: int,
     softcap: float | None,
     write_grad: bool,
-    return_accuracy: bool,
 ) -> None:
     """Launch one program per row of ``logits``, whose row stride may exceed ``vocab``."""
     block_size = min(_FUSED_CE_MAX_BLOCK_SIZE, max(64, triton.next_power_of_2(vocab)))
@@ -178,7 +174,7 @@ def _softcap_ce_rows(
     _launch_softcap_ce(
         logits.device.index or 0,
         (logits.shape[0],),
-        (logits.dtype, vocab, row_stride, block_size, has_softcap, write_grad, return_accuracy, num_warps),
+        (logits.dtype, vocab, row_stride, block_size, has_softcap, write_grad, num_warps),
         (
             logits,
             row_stride,
@@ -192,7 +188,6 @@ def _softcap_ce_rows(
             block_size,
             has_softcap,
             write_grad,
-            return_accuracy,
         ),
         _WARPS_KW[num_warps],
     )
@@ -232,7 +227,6 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
         softcap: float | None,
         ignore_index: int,
         num_items_in_batch: torch.Tensor | int | float | None,
-        return_token_accuracy: bool,
         chunk_rows: int | None,
         grad_enabled: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -272,11 +266,9 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
 
         logits_buf = torch.empty((chunk, v_pad), device=hidden.device, dtype=weight.dtype)
         loss_buf = torch.empty((chunk,), device=hidden.device, dtype=torch.float32)
-        correct_buf = (
-            torch.empty((chunk,), device=hidden.device, dtype=torch.float32) if return_token_accuracy else loss_buf
-        )
+        correct_buf = torch.empty((chunk,), device=hidden.device, dtype=torch.float32)
         ce_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        correct_sum = torch.zeros((), device=hidden.device, dtype=torch.float32) if return_token_accuracy else None
+        correct_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
 
         dx_sup = torch.empty((n_sup, hidden_dim), device=hidden.device, dtype=weight.dtype) if need_dx else None
         dw_acc = (
@@ -304,20 +296,9 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
             if split_aligned:
                 torch.mm(x_chunk, w_tail.t(), out=logits_buf[:rows, v_align:vocab])
 
-            _softcap_ce_rows(
-                logits_buf[:rows],
-                y_chunk,
-                loss_buf,
-                correct_buf,
-                inv_denom,
-                vocab,
-                softcap,
-                write_grad,
-                return_token_accuracy,
-            )
+            _softcap_ce_rows(logits_buf[:rows], y_chunk, loss_buf, correct_buf, inv_denom, vocab, softcap, write_grad)
             ce_sum.add_(loss_buf[:rows].sum())
-            if correct_sum is not None:
-                correct_sum.add_(correct_buf[:rows].sum())
+            correct_sum.add_(correct_buf[:rows].sum())
 
             if write_grad:
                 # logits_buf row stride is v_pad (a multiple of 16), so the main block is directly 16-aligned.
@@ -327,11 +308,7 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
                 _head_grads(blocks, x_chunk, dx_sup[start:end] if need_dx else None, dw_acc, multi_chunk)
 
         loss = ce_sum / denom
-        token_accuracy = (
-            correct_sum / float(n_sup)
-            if correct_sum is not None
-            else torch.zeros((), device=hidden.device, dtype=torch.float32)
-        )
+        token_accuracy = correct_sum / float(n_sup)
         ctx.save_for_backward(dx_sup, None if all_supervised else idx, dw_acc)
         ctx.mark_non_differentiable(token_accuracy)
         return loss, token_accuracy
@@ -343,7 +320,7 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
         if ctx.n_sup == 0:
             dx = torch.zeros(ctx.x_shape, device=grad_loss.device, dtype=x_dtype) if ctx.needs_input_grad[0] else None
             dw = torch.zeros(ctx.w_shape, device=grad_loss.device, dtype=w_dtype) if ctx.needs_input_grad[1] else None
-            return dx, dw, None, None, None, None, None, None, None
+            return dx, dw, None, None, None, None, None, None
 
         dx_sup, idx, dw_acc = ctx.saved_tensors
         scale = grad_loss.float()
@@ -360,7 +337,7 @@ class _FusedSoftcapCrossEntropy(torch.autograd.Function):
             dx = None
 
         dw = (dw_acc.float() * scale).to(w_dtype) if dw_acc is not None else None
-        return dx, dw, None, None, None, None, None, None, None
+        return dx, dw, None, None, None, None, None, None
 
 
 def supports_fused_softcap_ce(hidden: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -383,9 +360,8 @@ def fused_softcap_cross_entropy(
     softcap: float | None = None,
     ignore_index: int = -100,
     num_items_in_batch: torch.Tensor | int | float | None = None,
-    return_token_accuracy: bool = False,
     chunk_rows: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compacted, 16-aligned, chunked bf16 fused softcap cross-entropy matching ``ForCausalLMLoss`` over
     ``softcap(lm_head(hidden_states).float())`` (single rounding into ``dX`` when ``grad_loss`` is a power of two)."""
     if weight.dtype not in FUSED_CE_DTYPES:
@@ -397,18 +373,16 @@ def fused_softcap_cross_entropy(
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
         shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
-    loss, token_accuracy = _FusedSoftcapCrossEntropy.apply(
+    return _FusedSoftcapCrossEntropy.apply(
         hidden_states,
         weight,
         shift_labels,
         softcap,
         int(ignore_index),
         num_items_in_batch,
-        bool(return_token_accuracy),
         chunk_rows,
         torch.is_grad_enabled(),
     )
-    return loss, token_accuracy if return_token_accuracy else None
 
 
 def warm_softcap_ce_kernels(
@@ -425,7 +399,7 @@ def warm_softcap_ce_kernels(
     inv_denom = torch.ones((1,), device=device, dtype=torch.float32)
     for write_grad in (True, False):
         _softcap_ce_rows(
-            logits, targets, loss_buf, acc_buf, inv_denom, vocab_size, 30.0 if has_softcap else None, write_grad, True
+            logits, targets, loss_buf, acc_buf, inv_denom, vocab_size, 30.0 if has_softcap else None, write_grad
         )
 
 
