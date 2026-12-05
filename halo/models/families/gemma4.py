@@ -1,13 +1,14 @@
 """Gemma 4 family patches: fused QK-norm/proportional-RoPE, atomic-free MoE router, and sandwich norms.
 
-Every patch preserves the upstream forward as reference and fallback (gated independently by
-``HALO_GEMMA4_FUSED_ROPE``, ``HALO_GEMMA4_FUSED_ROUTER``, and ``HALO_GEMMA4_FUSED_NORMS``) and verifies upstream
-signatures at install time so transformers drift fails loudly.
+Each patch keeps the upstream forward as reference and fallback, gated by ``HALO_GEMMA4_FUSED_ROPE``,
+``HALO_GEMMA4_FUSED_ROUTER`` and ``HALO_GEMMA4_FUSED_NORMS``, and checks upstream signatures at install time.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
+import itertools
 import logging
 import os
 
@@ -47,9 +48,6 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_FUSED_EXPERTS = 1024
 _MAX_FUSED_HIDDEN = 8192
 _EXPECTED_FALLBACK = "off CUDA, empty or unsupported shape"
-_ATTN_PLAN_ATTR = "_halo_gemma4_attn_plan"
-_ROUTER_PLAN_ATTR = "_halo_gemma4_router_plan"
-_NORMS_PLAN_ATTR = "_halo_gemma4_norms_plan"
 _warned_fallbacks: set[str] = set()
 _flag_cache: dict[str, tuple[str | None, bool]] = {}
 
@@ -60,7 +58,7 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 
 
 def _cached_env_flag(name: str, default: bool) -> bool:
-    """Cache parsed env flag keyed on the raw env value so hot forwards avoid repeated parsing while honoring toggles."""
+    """``env_flag(name, default)``, re-parsed only when the raw value changes, so hot forwards still honour toggles."""
     raw = os.environ.get(name)
     cached = _flag_cache.get(name)
     if cached is not None and cached[0] == raw:
@@ -128,12 +126,10 @@ def _log_fallback(component: str, reason: str) -> None:
 
 
 def gemma4_rot_half(attn: nn.Module) -> int | None:
-    """Number of rotated half-head dimensions for a Gemma 4 attention layer.
+    """Rotated half-head pairs of a Gemma 4 attention layer, or ``None`` for an unsupported geometry.
 
-    Global layers with ``rope_type == "proportional"`` have unit attention scaling and rotate
-    ``int(partial_rotary_factor * head_dim // 2)`` pairs while leaving the remaining ``head_dim - 2 * rot_half``
-    dimensions as exact identity (``cos=1, sin=0``). All other RoPE modes rotate the full ``head_dim // 2`` pairs
-    assuming HF's ``cat(freqs, freqs)`` layout.
+    A ``proportional`` layer rotates ``int(partial_rotary_factor * head_dim // 2)`` pairs and keeps the rest identity
+    (``cos=1, sin=0``); other modes rotate all ``head_dim // 2`` pairs of HF's ``cat(freqs, freqs)`` layout.
     """
     head_dim = getattr(attn, "head_dim", 0)
     if head_dim <= 0 or head_dim % 2 != 0:
@@ -148,56 +144,45 @@ def gemma4_rot_half(attn: nn.Module) -> int | None:
     return half
 
 
-def _attention_static_plan(attn: nn.Module) -> tuple:
-    """Cache structural/config eligibility for ``Gemma4TextAttention`` once per module instance."""
-    plan = getattr(attn, _ATTN_PLAN_ATTR, None)
-    if plan is not None:
+def _cached_on_module(attr: str):
+    """Build a module's static plan on its first call and keep it on the module as ``attr``."""
+
+    def decorate(build):
+        @functools.wraps(build)
+        def plan(module: nn.Module) -> tuple:
+            cached = getattr(module, attr, None)
+            if cached is None:
+                cached = build(module)
+                setattr(module, attr, cached)
+            return cached
+
         return plan
-    head_dim = attn.head_dim
-    rot_half = gemma4_rot_half(attn)
+
+    return decorate
+
+
+@_cached_on_module("_halo_gemma4_attn_plan")
+def _attention_static_plan(attn: nn.Module) -> tuple:
+    """Structural/config eligibility of a ``Gemma4TextAttention``; a reason leads an unfusable plan."""
+    head_dim, rot_half, q_norm = attn.head_dim, gemma4_rot_half(attn), attn.q_norm
+    unfusable = (head_dim, 0, False, False, 0.0, 0.0, 0.0, ())
     if rot_half is None:
-        plan = (
-            f"unsupported head_dim/rope configuration (head_dim={head_dim})",
-            head_dim,
-            0,
-            False,
-            False,
-            0.0,
-            0.0,
-            0.0,
-            (),
-        )
-    elif not getattr(attn.q_norm, "with_scale", False):
-        plan = ("q_norm has disabled scale", head_dim, rot_half, False, False, 0.0, 0.0, 0.0, ())
-    elif attn.is_kv_shared_layer:
-        plan = (None, head_dim, rot_half, True, False, attn.q_norm.eps, 0.0, 0.0, (attn.q_norm,))
-    else:
-        k_norm, v_norm = attn.k_norm, attn.v_norm
-        if not getattr(k_norm, "with_scale", False):
-            plan = ("k_norm has disabled scale", head_dim, rot_half, False, False, 0.0, 0.0, 0.0, ())
-        elif getattr(v_norm, "with_scale", True):
-            plan = ("v_norm has unexpected scale weight", head_dim, rot_half, False, False, 0.0, 0.0, 0.0, ())
-        else:
-            use_keqv = attn.v_proj is None and k_norm.eps == v_norm.eps
-            plan = (
-                None,
-                head_dim,
-                rot_half,
-                False,
-                use_keqv,
-                attn.q_norm.eps,
-                k_norm.eps,
-                v_norm.eps,
-                (attn.q_norm, k_norm, v_norm),
-            )
-    setattr(attn, _ATTN_PLAN_ATTR, plan)
-    return plan
+        return (f"unsupported head_dim/rope configuration (head_dim={head_dim})", *unfusable)
+    if not getattr(q_norm, "with_scale", False):
+        return ("q_norm has disabled scale", *unfusable)
+    if attn.is_kv_shared_layer:
+        return (None, head_dim, rot_half, True, False, q_norm.eps, 0.0, 0.0, (q_norm,))
+    k_norm, v_norm = attn.k_norm, attn.v_norm
+    if not getattr(k_norm, "with_scale", False):
+        return ("k_norm has disabled scale", *unfusable)
+    if getattr(v_norm, "with_scale", True):
+        return ("v_norm has unexpected scale weight", *unfusable)
+    use_keqv = attn.v_proj is None and k_norm.eps == v_norm.eps
+    return (None, head_dim, rot_half, False, use_keqv, q_norm.eps, k_norm.eps, v_norm.eps, (q_norm, k_norm, v_norm))
 
 
 def _attention_unfusable_reason(
-    attn: nn.Module,
-    hidden_states: torch.Tensor,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attn: nn.Module, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None
 ) -> str | None:
     if not hidden_states.is_cuda or hidden_states.numel() == 0 or hidden_states.ndim != 3:
         return _EXPECTED_FALLBACK
@@ -205,9 +190,7 @@ def _attention_unfusable_reason(
         return f"dtype {hidden_states.dtype} incompatible with fused kernel or active autocast"
     if position_embeddings is None or len(position_embeddings) != 2:
         return "missing position_embeddings"
-    static_reason, head_dim, _rot_half, is_kv_shared, _use_keqv, _qe, _ke, _ve, hook_mods = _attention_static_plan(
-        attn
-    )
+    static_reason, head_dim, _, is_kv_shared, *_, hook_mods = _attention_static_plan(attn)
     if static_reason is not None:
         return static_reason
     cos, sin = position_embeddings
@@ -219,10 +202,9 @@ def _attention_unfusable_reason(
     if cos.requires_grad or sin.requires_grad:
         return "cos/sin require grad"
     batch, seq_len, _ = hidden_states.shape
-    if cos.shape[0] not in (1, batch) or cos.shape[1:] != (seq_len, head_dim):
-        return f"unexpected cos shape {tuple(cos.shape)}"
-    if sin.shape[0] not in (1, batch) or sin.shape[1:] != (seq_len, head_dim):
-        return f"unexpected sin shape {tuple(sin.shape)}"
+    for name, table in (("cos", cos), ("sin", sin)):
+        if table.shape[0] not in (1, batch) or table.shape[1:] != (seq_len, head_dim):
+            return f"unexpected {name} shape {tuple(table.shape)}"
     for mod in hook_mods:
         if _has_hooks(mod):
             return "q/k/v_norm has hooks"
@@ -296,40 +278,38 @@ def _gemma4_attention_forward(
     cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if not uses_gemma4_fused_rope():
-        return UPSTREAM_ATTENTION_FORWARD(
-            self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
-        )
-    reason = _attention_unfusable_reason(self, hidden_states, position_embeddings)
-    if reason is not None:
+    if uses_gemma4_fused_rope():
+        reason = _attention_unfusable_reason(self, hidden_states, position_embeddings)
+        if reason is None:
+            past_kv = kwargs.pop("past_key_values", None)
+            if cache is None:
+                cache = past_kv
+            return _fused_attention_body(
+                self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
+            )
         _log_fallback("attention_rope", reason)
-        return UPSTREAM_ATTENTION_FORWARD(
-            self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
-        )
-    past_kv = kwargs.pop("past_key_values", None)
-    if cache is None:
-        cache = past_kv
-    return _fused_attention_body(
+    return UPSTREAM_ATTENTION_FORWARD(
         self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
     )
 
 
-def _router_static_plan(router: nn.Module) -> tuple:
-    """Cache structural/config eligibility for ``Gemma4TextRouter`` once per module instance."""
-    plan = getattr(router, _ROUTER_PLAN_ATTR, None)
-    if plan is not None:
-        return plan
-    hidden_size = router.hidden_size
-    num_experts = router.config.num_experts
-    top_k = router.config.top_k_experts
+def _router_static_reason(router: nn.Module) -> str | None:
+    num_experts, top_k = router.config.num_experts, router.config.top_k_experts
     if getattr(router.norm, "with_scale", True):
-        plan = ("router.norm has unexpected scale weight", hidden_size, top_k, 0.0, 0.0, ())
-    elif num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
-        plan = (f"unsupported expert/top_k shape ({num_experts}, {top_k})", hidden_size, top_k, 0.0, 0.0, ())
-    else:
-        plan = (None, hidden_size, top_k, router.norm.eps, router.scalar_root_size, (router, router.norm))
-    setattr(router, _ROUTER_PLAN_ATTR, plan)
-    return plan
+        return "router.norm has unexpected scale weight"
+    if num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
+        return f"unsupported expert/top_k shape ({num_experts}, {top_k})"
+    return None
+
+
+@_cached_on_module("_halo_gemma4_router_plan")
+def _router_static_plan(router: nn.Module) -> tuple:
+    """Structural/config eligibility of a ``Gemma4TextRouter``; a reason leads an unfusable plan."""
+    hidden_size, top_k = router.hidden_size, router.config.top_k_experts
+    reason = _router_static_reason(router)
+    if reason is not None:
+        return (reason, hidden_size, top_k, 0.0, 0.0, ())
+    return (None, hidden_size, top_k, router.norm.eps, router.scalar_root_size, (router, router.norm))
 
 
 def _router_unfusable_reason(router: nn.Module, hidden_states: torch.Tensor) -> str | None:
@@ -337,7 +317,7 @@ def _router_unfusable_reason(router: nn.Module, hidden_states: torch.Tensor) -> 
         return _EXPECTED_FALLBACK
     if not _is_fusable_dtype(hidden_states):
         return f"dtype {hidden_states.dtype} incompatible with fused kernel or active autocast"
-    static_reason, hidden_size, _top_k, _eps, _root_s, hook_mods = _router_static_plan(router)
+    static_reason, hidden_size, *_, hook_mods = _router_static_plan(router)
     if hidden_states.shape[-1] != hidden_size:
         return _EXPECTED_FALLBACK
     if static_reason is not None:
@@ -371,77 +351,41 @@ def _gemma4_router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Ten
     return _fused_router_body(self, hidden_states)
 
 
+@_cached_on_module("_halo_gemma4_norms_plan")
 def _decoder_norms_static_plan(layer: nn.Module) -> tuple:
-    """Cache structural/config eligibility for ``Gemma4TextDecoderLayer`` once per module instance."""
-    plan = getattr(layer, _NORMS_PLAN_ATTR, None)
-    if plan is not None:
-        return plan
+    """Structural/config eligibility of a ``Gemma4TextDecoderLayer``; a reason leads an unfusable plan."""
     if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
-        plan = (_EXPECTED_FALLBACK, 0, 0.0, 0.0, 0.0, 0, 0.0, (), ())
-    else:
-        router = layer.router
-        hidden_size = router.hidden_size
-        norms = (
-            layer.input_layernorm,
-            layer.post_attention_layernorm,
-            layer.pre_feedforward_layernorm,
-            layer.pre_feedforward_layernorm_2,
-            layer.post_feedforward_layernorm_1,
-            layer.post_feedforward_layernorm_2,
-            layer.post_feedforward_layernorm,
-        )
-        num_experts = router.config.num_experts
-        top_k = router.config.top_k_experts
-        pre_eps = layer.post_attention_layernorm.eps
-        post_eps = layer.post_feedforward_layernorm.eps
-        if hidden_size <= 0 or hidden_size > _MAX_FUSED_HIDDEN:
-            plan = (f"unsupported hidden_size {hidden_size}", hidden_size, 0.0, 0.0, 0.0, top_k, 0.0, (), ())
-        elif any(not getattr(norm, "with_scale", False) for norm in norms):
-            plan = ("decoder norm has disabled scale", hidden_size, 0.0, 0.0, 0.0, top_k, 0.0, (), ())
-        elif getattr(router.norm, "with_scale", True):
-            plan = ("router.norm has unexpected scale", hidden_size, 0.0, 0.0, 0.0, top_k, 0.0, (), ())
-        elif num_experts <= 0 or num_experts > _MAX_FUSED_EXPERTS or not (1 <= top_k <= num_experts):
-            plan = (
-                f"unsupported expert/top_k shape ({num_experts}, {top_k})",
-                hidden_size,
-                0.0,
-                0.0,
-                0.0,
-                top_k,
-                0.0,
-                (),
-                (),
-            )
-        elif (
-            layer.pre_feedforward_layernorm.eps != pre_eps
-            or layer.pre_feedforward_layernorm_2.eps != pre_eps
-            or router.norm.eps != pre_eps
-            or layer.post_feedforward_layernorm_1.eps != post_eps
-            or layer.post_feedforward_layernorm_2.eps != post_eps
-        ):
-            plan = ("mismatched norm epsilons across sandwich block", hidden_size, 0.0, 0.0, 0.0, top_k, 0.0, (), ())
-        else:
-            plan = (
-                None,
-                hidden_size,
-                layer.input_layernorm.eps,
-                pre_eps,
-                post_eps,
-                top_k,
-                router.scalar_root_size,
-                norms,
-                (*norms, router, router.norm),
-            )
-    setattr(layer, _NORMS_PLAN_ATTR, plan)
-    return plan
+        return (_EXPECTED_FALLBACK, 0, 0.0, 0.0, 0.0, 0, 0.0, (), ())
+    router = layer.router
+    hidden_size, top_k = router.hidden_size, router.config.top_k_experts
+    norms = (
+        layer.input_layernorm,
+        layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm,
+        layer.pre_feedforward_layernorm_2,
+        layer.post_feedforward_layernorm_1,
+        layer.post_feedforward_layernorm_2,
+        layer.post_feedforward_layernorm,
+    )
+    pre_eps, post_eps = layer.post_attention_layernorm.eps, layer.post_feedforward_layernorm.eps
+    unfusable = (hidden_size, 0.0, 0.0, 0.0, top_k, 0.0, (), ())
+    if hidden_size <= 0 or hidden_size > _MAX_FUSED_HIDDEN:
+        return (f"unsupported hidden_size {hidden_size}", *unfusable)
+    if any(not getattr(norm, "with_scale", False) for norm in norms):
+        return ("decoder norm has disabled scale", *unfusable)
+    if (router_reason := _router_static_reason(router)) is not None:
+        return (router_reason, *unfusable)
+    # norms[2:4] are the pre-FFN norms and norms[4:6] the two post-FFN branch norms.
+    if any(n.eps != pre_eps for n in (*norms[2:4], router.norm)) or any(n.eps != post_eps for n in norms[4:6]):
+        return ("mismatched norm epsilons across sandwich block", *unfusable)
+    in_eps, root_s = layer.input_layernorm.eps, router.scalar_root_size
+    return (None, hidden_size, in_eps, pre_eps, post_eps, top_k, root_s, norms, (*norms, router, router.norm))
 
 
 def _decoder_norms_unfusable_reason(layer: nn.Module, hidden_states: torch.Tensor) -> str | None:
     if not hidden_states.is_cuda or hidden_states.numel() == 0 or hidden_states.ndim != 3:
         return _EXPECTED_FALLBACK
-    static_reason, hidden_size, _in_eps, _pre_eps, _post_eps, _top_k, _root_s, norms, hook_mods = (
-        _decoder_norms_static_plan(layer)
-    )
+    static_reason, hidden_size, *_, norms, hook_mods = _decoder_norms_static_plan(layer)
     if static_reason is not None:
         return static_reason
     if not _is_fusable_dtype(hidden_states):
@@ -464,21 +408,6 @@ def _decoder_norms_unfusable_reason(layer: nn.Module, hidden_states: torch.Tenso
     if not _is_fusable_param(lscale, dev) or lscale.numel() != 1 or lscale.requires_grad:
         return "layer_scalar is unsupported, non-scalar, or requires grad"
     return None
-
-
-def _route_fused_or_upstream(
-    layer: nn.Module,
-    residual_2: torch.Tensor,
-    h_router: torch.Tensor,
-    top_k: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run fused top-k routing on ``h_router`` when enabled, else delegate to ``layer.router`` (keeping flags independent)."""
-    if uses_gemma4_fused_router():
-        expert_scores = layer.router.proj(h_router)
-        _, top_k_weights, top_k_index = gemma4_router_topk_scale(expert_scores, layer.router.per_expert_scale, top_k)
-        return top_k_weights, top_k_index
-    _, top_k_weights, top_k_index = layer.router(residual_2.reshape(-1, residual_2.shape[-1]))
-    return top_k_weights, top_k_index
 
 
 def _fused_decoder_layer_body(
@@ -514,7 +443,12 @@ def _fused_decoder_layer_body(
         pre_eps,
     )
 
-    top_k_weights, top_k_index = _route_fused_or_upstream(self, residual_2, h_router, top_k)
+    # The router flag stays independent of the norms flag: off, routing runs through ``self.router``.
+    if uses_gemma4_fused_router():
+        expert_scores = self.router.proj(h_router)
+        _, top_k_weights, top_k_index = gemma4_router_topk_scale(expert_scores, self.router.per_expert_scale, top_k)
+    else:
+        _, top_k_weights, top_k_index = self.router(residual_2.reshape(-1, residual_2.shape[-1]))
     mlp_out = self.mlp(h_mlp)
     moe_out = self.experts(h_moe, top_k_index, top_k_weights).reshape(residual_2.shape)
 
@@ -574,22 +508,19 @@ def _gemma4_decoder_layer_forward(
 
 
 def _resolve_compute_dtypes(model: nn.Module) -> tuple[torch.dtype, ...]:
-    dtypes: list[torch.dtype] = []
-    if torch.is_autocast_enabled("cuda"):
-        dt = torch.get_autocast_dtype("cuda")
-        if dt in _SUPPORTED_DTYPES:
-            dtypes.append(dt)
-    for param in model.parameters():
-        if param.dtype in _SUPPORTED_DTYPES:
-            if param.dtype not in dtypes:
-                dtypes.append(param.dtype)
-            break
     cfg = text_config(getattr(model, "config", None))
-    for attr in ("dtype", "torch_dtype"):
-        val = getattr(cfg, attr, None)
-        if isinstance(val, torch.dtype) and val in _SUPPORTED_DTYPES and val not in dtypes:
-            dtypes.append(val)
-    return tuple(dtypes) if dtypes else (torch.bfloat16,)
+    candidates = (
+        torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
+        next((p.dtype for p in model.parameters() if p.dtype in _SUPPORTED_DTYPES), None),
+        getattr(cfg, "dtype", None),
+        getattr(cfg, "torch_dtype", None),
+    )
+    dtypes = tuple(dict.fromkeys(d for d in candidates if isinstance(d, torch.dtype) and d in _SUPPORTED_DTYPES))
+    return dtypes or (torch.bfloat16,)
+
+
+def _resolve_weight_dtypes(compute_dtype: torch.dtype, *weights: torch.Tensor) -> set[torch.dtype]:
+    return {compute_dtype, *(w.dtype for w in weights if w.dtype in _SUPPORTED_DTYPES)}
 
 
 def warm_gemma4_kernels(model: nn.Module) -> None:
@@ -607,163 +538,66 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
     compute_dtypes = _resolve_compute_dtypes(model)
 
-    if uses_gemma4_fused_rope() and attns:
-        seen_rope: set[tuple[int, int, bool, float, torch.dtype, torch.dtype, bool]] = set()
-        for compute_dtype in compute_dtypes:
-            for attn in attns:
-                rot_half = gemma4_rot_half(attn)
-                if rot_half is None:
-                    continue
-                q_wdtypes = {compute_dtype}
-                if attn.q_norm.weight.dtype in _SUPPORTED_DTYPES:
-                    q_wdtypes.add(attn.q_norm.weight.dtype)
-                if not attn.is_kv_shared_layer and attn.k_norm.weight.dtype in _SUPPORTED_DTYPES:
-                    q_wdtypes.add(attn.k_norm.weight.dtype)
-                for w_dtype in q_wdtypes:
-                    for w_grad in (True, False):
-                        q_key = (attn.head_dim, rot_half, False, attn.q_norm.eps, compute_dtype, w_dtype, w_grad)
-                        if q_key not in seen_rope:
-                            seen_rope.add(q_key)
-                            warm_gemma4_rope_kernels(
-                                device,
-                                compute_dtype,
-                                w_dtype,
-                                ((1, attn.head_dim, rot_half, False, attn.q_norm.eps),),
-                                weight_requires_grad=w_grad,
-                            )
-                if not attn.is_kv_shared_layer and attn.v_proj is None and attn.k_norm.eps == attn.v_norm.eps:
-                    k_wdtypes = {compute_dtype}
-                    if attn.k_norm.weight.dtype in _SUPPORTED_DTYPES:
-                        k_wdtypes.add(attn.k_norm.weight.dtype)
-                    for kw_dtype in k_wdtypes:
-                        for k_grad in (True, False):
-                            kv_key = (attn.head_dim, rot_half, True, attn.k_norm.eps, compute_dtype, kw_dtype, k_grad)
-                            if kv_key not in seen_rope:
-                                seen_rope.add(kv_key)
-                                warm_gemma4_rope_kernels(
-                                    device,
-                                    compute_dtype,
-                                    kw_dtype,
-                                    ((1, attn.head_dim, rot_half, True, attn.k_norm.eps),),
-                                    weight_requires_grad=k_grad,
-                                )
+    # functools.cache warms each distinct argument set once across layers.
+    if uses_gemma4_fused_rope():
+        warm_rope = functools.cache(functools.partial(warm_gemma4_rope_kernels, device))
+        for compute_dtype, attn in itertools.product(compute_dtypes, attns):
+            rot_half = gemma4_rot_half(attn)
+            if rot_half is None:
+                continue
+            kv_shared = attn.is_kv_shared_layer
+            q_specs = ((1, attn.head_dim, rot_half, False, attn.q_norm.eps),)
+            q_weights = (attn.q_norm.weight,) if kv_shared else (attn.q_norm.weight, attn.k_norm.weight)
+            for w_dtype, grad in itertools.product(_resolve_weight_dtypes(compute_dtype, *q_weights), (True, False)):
+                warm_rope(compute_dtype, w_dtype, q_specs, weight_requires_grad=grad)
+            if not kv_shared and attn.v_proj is None and attn.k_norm.eps == attn.v_norm.eps:
+                kv_specs = ((1, attn.head_dim, rot_half, True, attn.k_norm.eps),)
+                k_dtypes = _resolve_weight_dtypes(compute_dtype, attn.k_norm.weight)
+                for w_dtype, grad in itertools.product(k_dtypes, (True, False)):
+                    warm_rope(compute_dtype, w_dtype, kv_specs, weight_requires_grad=grad)
 
-    if uses_gemma4_fused_router() and routers:
-        seen_router: set[tuple[int, int, int, float, torch.dtype, torch.dtype, torch.dtype, bool]] = set()
-        for compute_dtype in compute_dtypes:
-            for router in routers:
-                num_experts = router.config.num_experts
-                top_k = router.config.top_k_experts
-                if num_experts > _MAX_FUSED_EXPERTS:
-                    continue
-                s_dtype = router.scale.dtype if router.scale.dtype in _SUPPORTED_DTYPES else compute_dtype
-                p_dtypes = {compute_dtype}
-                if router.per_expert_scale.dtype in _SUPPORTED_DTYPES:
-                    p_dtypes.add(router.per_expert_scale.dtype)
-                for p_dtype in p_dtypes:
-                    for grad_flag in (True, False):
-                        r_key = (
-                            router.hidden_size,
-                            num_experts,
-                            top_k,
-                            router.norm.eps,
-                            compute_dtype,
-                            s_dtype,
-                            p_dtype,
-                            grad_flag,
-                        )
-                        if r_key not in seen_router:
-                            seen_router.add(r_key)
-                            warm_gemma4_router_kernels(
-                                device,
-                                compute_dtype,
-                                s_dtype,
-                                p_dtype,
-                                router.hidden_size,
-                                num_experts,
-                                top_k,
-                                router.norm.eps,
-                                scale_requires_grad=grad_flag,
-                                pes_requires_grad=grad_flag,
-                            )
+    if uses_gemma4_fused_router():
+        warm_router = functools.cache(functools.partial(warm_gemma4_router_kernels, device))
+        for compute_dtype, router in itertools.product(compute_dtypes, routers):
+            num_experts, top_k = router.config.num_experts, router.config.top_k_experts
+            if num_experts > _MAX_FUSED_EXPERTS:
+                continue
+            s_dtype = router.scale.dtype if router.scale.dtype in _SUPPORTED_DTYPES else compute_dtype
+            dims = (router.hidden_size, num_experts, top_k, router.norm.eps)
+            p_dtypes = _resolve_weight_dtypes(compute_dtype, router.per_expert_scale)
+            for p_dtype, grad in itertools.product(p_dtypes, (True, False)):
+                warm_router(compute_dtype, s_dtype, p_dtype, *dims, scale_requires_grad=grad, pes_requires_grad=grad)
 
-    if uses_gemma4_fused_norms() and layers:
+    if uses_gemma4_fused_norms():
         router_fused = uses_gemma4_fused_router()
-        seen_norms: set[tuple[int, float, torch.dtype, torch.dtype, torch.dtype, bool, bool]] = set()
-        for compute_dtype in compute_dtypes:
-            for layer in layers:
-                if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
-                    continue
-                hidden_size = layer.hidden_size
-                if hidden_size > _MAX_FUSED_HIDDEN:
-                    continue
-                w_dtypes = {compute_dtype}
-                if layer.input_layernorm.weight.dtype in _SUPPORTED_DTYPES:
-                    w_dtypes.add(layer.input_layernorm.weight.dtype)
-                l_dtype = layer.layer_scalar.dtype if layer.layer_scalar.dtype in _SUPPORTED_DTYPES else compute_dtype
-                for w_dtype in w_dtypes:
-                    for w_grad in (True, False):
-                        n_key = (
-                            hidden_size,
-                            layer.input_layernorm.eps,
-                            compute_dtype,
-                            w_dtype,
-                            l_dtype,
-                            w_grad,
-                            router_fused,
-                        )
-                        if n_key not in seen_norms:
-                            seen_norms.add(n_key)
-                            warm_gemma4_norm_kernels(
-                                device,
-                                compute_dtype,
-                                w_dtype,
-                                l_dtype,
-                                hidden_size,
-                                layer.input_layernorm.eps,
-                                weights_require_grad=w_grad,
-                                warm_router_branch=router_fused,
-                            )
+        warm_norms = functools.cache(
+            functools.partial(warm_gemma4_norm_kernels, device, warm_router_branch=router_fused)
+        )
+        for compute_dtype, layer in itertools.product(compute_dtypes, layers):
+            if not getattr(layer, "enable_moe_block", False) or getattr(layer, "hidden_size_per_layer_input", 0):
+                continue
+            if layer.hidden_size > _MAX_FUSED_HIDDEN:
+                continue
+            norm, scalar = layer.input_layernorm, layer.layer_scalar
+            l_dtype = scalar.dtype if scalar.dtype in _SUPPORTED_DTYPES else compute_dtype
+            for w_dtype, grad in itertools.product(_resolve_weight_dtypes(compute_dtype, norm.weight), (True, False)):
+                warm_norms(compute_dtype, w_dtype, l_dtype, layer.hidden_size, norm.eps, weights_require_grad=grad)
 
 
 def apply_gemma4_patches() -> None:
     """Idempotently install Gemma 4's fused attention, router, and decoder-layer forwards and register warm-up."""
-    attn_cls = modeling_gemma4.Gemma4TextAttention
-    if attn_cls.forward is not _gemma4_attention_forward:
-        verify_upstream_parameters(
-            attn_cls.forward,
-            ("self", "hidden_states", "position_embeddings", "attention_mask", "shared_kv_states", "cache", "kwargs"),
-            "apply_gemma4_patches(Gemma4TextAttention)",
-        )
-        patch_layer_forward(attn_cls, _gemma4_attention_forward)
-
-    router_cls = modeling_gemma4.Gemma4TextRouter
-    if router_cls.forward is not _gemma4_router_forward:
-        verify_upstream_parameters(
-            router_cls.forward,
-            ("self", "hidden_states"),
-            "apply_gemma4_patches(Gemma4TextRouter)",
-        )
-        patch_layer_forward(router_cls, _gemma4_router_forward)
-
-    layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
-    if not getattr(layer_cls.forward, "_halo_gemma4_patched", False):
-        verify_upstream_parameters(
-            layer_cls.forward,
-            (
-                "self",
-                "hidden_states",
-                "per_layer_input",
-                "shared_kv_states",
-                "position_embeddings",
-                "attention_mask",
-                "position_ids",
-                "cache",
-                "kwargs",
-            ),
-            "apply_gemma4_patches(Gemma4TextDecoderLayer)",
-        )
-        _gemma4_decoder_layer_forward._halo_gemma4_patched = True
-        patch_layer_forward(layer_cls, _gemma4_decoder_layer_forward)
+    for owner, forward in (
+        (modeling_gemma4.Gemma4TextAttention, _gemma4_attention_forward),
+        (modeling_gemma4.Gemma4TextRouter, _gemma4_router_forward),
+        (modeling_gemma4.Gemma4TextDecoderLayer, _gemma4_decoder_layer_forward),
+    ):
+        # The marker survives the checkpointing wrapper ``patch_layer_forward`` puts around a decoder layer's forward.
+        if getattr(owner.forward, "_halo_gemma4_patched", False):
+            continue
+        # follow_wrapped=False reads the replacement's own parameters, not the upstream ones functools.wraps exposes.
+        expected = tuple(inspect.signature(forward, follow_wrapped=False).parameters)
+        verify_upstream_parameters(owner.forward, expected, f"apply_gemma4_patches({owner.__name__})")
+        forward._halo_gemma4_patched = True
+        patch_layer_forward(owner, forward)
 
     register_kernel_warmup(warm_gemma4_kernels)

@@ -31,22 +31,7 @@ def test_flce_chunk_mem_const_matches_liger_formula_and_caps_transient_memory(su
     """Every Gemma 4 geometry hits ``min(BT, 2048)`` tokens/chunk with <= 1.00 GiB transient bf16 logits."""
     vocab_size = 262_144
     target = DEFAULT_GEMMA4_FLCE_CHUNK_TOKENS
-    assert target == 2048
-
-    # Gemma-4-26B-A4B exact chunk counts at canonical sequence lengths (all 64 chunks under default C=1).
-    expected_26b = {
-        2048: (2048, 1),
-        4096: (2048, 2),
-        8192: (2048, 4),
-        16384: (2048, 8),
-        32768: (2048, 16),
-    }
-    for num_tokens, (want_chunk, want_chunks) in expected_26b.items():
-        with subtests.test(f"26b_a4b_{num_tokens}"):
-            c = flce_chunk_mem_const(num_tokens, 2816, vocab_size, target)
-            chunk_size, num_chunks = _liger_chunk_geometry(num_tokens, 2816, vocab_size, c)
-            assert (chunk_size, num_chunks) == (want_chunk, want_chunks)
-            assert chunk_size * vocab_size * 2 <= 1024**3
+    assert target == 2048  # 2048 tokens x 262,144 bf16 logits = 1 GiB, so the chunk bound below caps the memory.
 
     for hidden_size in (1536, 2560, 2816, 5376):
         for num_tokens in (512, 1024, 2047, 2048, 2049, 3000, 4096, 8192, 16383, 16384, 32768, 65536):
@@ -54,7 +39,6 @@ def test_flce_chunk_mem_const_matches_liger_formula_and_caps_transient_memory(su
                 c = flce_chunk_mem_const(num_tokens, hidden_size, vocab_size, target)
                 chunk_size, _ = _liger_chunk_geometry(num_tokens, hidden_size, vocab_size, c)
                 assert chunk_size == min(num_tokens, target)
-                assert chunk_size * vocab_size * 2 <= 1024**3
 
     # Non-power-of-two target must never overshoot the requested chunk budget.
     for num_tokens in (2048, 3000, 3001, 4096, 5000, 16384):
@@ -89,55 +73,37 @@ def test_gemma4_flce_patch_is_scoped_idempotent_and_honors_env_and_explicit_over
         "patch must stay scoped to liger_kernel.transformers.model.gemma4"
     )
 
-    # Use tiny tensors whose shapes mirror V/H ratio via hidden_size=16, vocab=1504 (V/H == 94, like Gemma 4 26B-A4B).
+    # hidden_size=16 and vocab=1504 keep Gemma 4 26B-A4B's V/H ratio of 94 on tiny tensors.
     hidden_size, vocab_size = 16, 1504
     weight = torch.empty((vocab_size, hidden_size))
 
+    def _chunk_consts(loss, num_tokens: int, **kwargs) -> list[int]:
+        captured.clear()
+        labels = torch.zeros((1, num_tokens), dtype=torch.long)
+        hidden = torch.empty((1, num_tokens, hidden_size))
+        loss(hidden_states=hidden, lm_head_weight=weight, labels=labels, hidden_size=hidden_size, **kwargs)
+        return list(captured)
+
     # Anti-vacuity: loss_utils.LigerForCausalLMLoss (other families) stays on upstream default C=1.
-    h_2k = torch.empty((1, 2048, hidden_size))
-    labels_2k = torch.zeros((1, 2048), dtype=torch.long)
-    liger_loss_utils.LigerForCausalLMLoss(
-        hidden_states=h_2k, lm_head_weight=weight, labels=labels_2k, hidden_size=hidden_size
-    )
-    assert captured == [1]
+    assert _chunk_consts(liger_loss_utils.LigerForCausalLMLoss, 2048) == [1]
 
     # Gemma 4 default (HALO_GEMMA4_FLCE_CHUNK_TOKENS=2048): 2k -> C=94 (1 chunk), 16k -> C=13 (8 chunks).
     monkeypatch.delenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", raising=False)
-    captured.clear()
-    liger_gemma4.LigerForCausalLMLoss(
-        hidden_states=h_2k, lm_head_weight=weight, labels=labels_2k, hidden_size=hidden_size
-    )
-    h_16k = torch.empty((1, 16384, hidden_size))
-    labels_16k = torch.zeros((1, 16384), dtype=torch.long)
-    liger_gemma4.LigerForCausalLMLoss(
-        hidden_states=h_16k, lm_head_weight=weight, labels=labels_16k, hidden_size=hidden_size
-    )
-    assert captured == [
-        flce_chunk_mem_const(2048, hidden_size, vocab_size, 2048),
-        flce_chunk_mem_const(16384, hidden_size, vocab_size, 2048),
-    ]
-    assert _liger_chunk_geometry(2048, hidden_size, vocab_size, captured[0]) == (2048, 1)
-    assert _liger_chunk_geometry(16384, hidden_size, vocab_size, captured[1]) == (2048, 8)
+    for num_tokens, geometry in ((2048, (2048, 1)), (16384, (2048, 8))):
+        (c,) = _chunk_consts(liger_gemma4.LigerForCausalLMLoss, num_tokens)
+        assert c == flce_chunk_mem_const(num_tokens, hidden_size, vocab_size, 2048)
+        assert _liger_chunk_geometry(num_tokens, hidden_size, vocab_size, c) == geometry
 
     # HALO_GEMMA4_FLCE_CHUNK_TOKENS=0 disables the override and restores upstream default C=1.
     monkeypatch.setenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", "0")
-    captured.clear()
-    liger_gemma4.LigerForCausalLMLoss(
-        hidden_states=h_2k, lm_head_weight=weight, labels=labels_2k, hidden_size=hidden_size
-    )
-    assert captured == [1]
+    assert _chunk_consts(liger_gemma4.LigerForCausalLMLoss, 2048) == [1]
 
     # Custom positive budget (4096) and explicit caller override both take effect.
     monkeypatch.setenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", "4096")
-    captured.clear()
-    liger_gemma4.LigerForCausalLMLoss(
-        hidden_states=h_16k, lm_head_weight=weight, labels=labels_16k, hidden_size=hidden_size
-    )
-    liger_gemma4.LigerForCausalLMLoss(
-        hidden_states=h_16k, lm_head_weight=weight, labels=labels_16k, hidden_size=hidden_size, chunk_mem_const=7
-    )
-    assert captured == [flce_chunk_mem_const(16384, hidden_size, vocab_size, 4096), 7]
-    assert _liger_chunk_geometry(16384, hidden_size, vocab_size, captured[0]) == (4096, 4)
+    (c,) = _chunk_consts(liger_gemma4.LigerForCausalLMLoss, 16384)
+    assert c == flce_chunk_mem_const(16384, hidden_size, vocab_size, 4096)
+    assert _liger_chunk_geometry(16384, hidden_size, vocab_size, c) == (4096, 4)
+    assert _chunk_consts(liger_gemma4.LigerForCausalLMLoss, 16384, chunk_mem_const=7) == [7]
 
 
 def test_gemma4_multimodal_and_causal_forwards_pass_chunk_budget_and_survive_trl_reapplication():
@@ -199,6 +165,10 @@ if modeling_gemma4.Gemma4ForConditionalGeneration.forward is not liger_gemma4.mu
 if liger_loss_utils.LigerForCausalLMLoss is not _UPSTREAM_GEMMA4_CAUSAL_LM_LOSS:
     failures.append("loss_utils.LigerForCausalLMLoss was mutated globally")
 
+class _Out(tuple):
+    past_key_values = hidden_states = attentions = None
+
+# Zero hidden states, and an empty language_model for Liger's instance-level re-patch to walk.
 class _StubBackbone(torch.nn.Module):
     def __init__(self, hidden_size: int):
         super().__init__()
@@ -209,25 +179,7 @@ class _StubBackbone(torch.nn.Module):
         self.language_model = lang
 
     def forward(self, input_ids=None, **kwargs):
-        bsz, seqlen = input_ids.shape
-        return types.SimpleNamespace(
-            last_hidden_state=torch.zeros((bsz, seqlen, self.hidden_size)),
-            past_key_values=None,
-            hidden_states=None,
-            attentions=None,
-            __getitem__=lambda self_ns, idx: self_ns.last_hidden_state if idx == 0 else None,
-        )
-
-    def __call__(self, *args, **kwargs):
-        out = self.forward(*args, **kwargs)
-        class _Out(tuple):
-            pass
-        res = _Out((out.last_hidden_state,))
-        res.last_hidden_state = out.last_hidden_state
-        res.past_key_values = None
-        res.hidden_states = None
-        res.attentions = None
-        return res
+        return _Out((torch.zeros((*input_ids.shape, self.hidden_size)),))
 
 model = object.__new__(modeling_gemma4.Gemma4ForConditionalGeneration)
 torch.nn.Module.__init__(model)

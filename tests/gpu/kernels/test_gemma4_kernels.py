@@ -1,21 +1,15 @@
 #!/usr/bin/env python
-"""B300 / CUDA verification for Gemma 4's fused QK-norm/proportional-RoPE, router, and sandwich-norm stack.
-
-Checks at real 2k and 16k Gemma-4-26B-A4B shapes (bf16 and fp32, forward and backward):
-- Parity against both an fp64 reference and the stock eager ops (including B>1 multi-row batches), plus bitwise
-  repeatability (``torch.equal``).
-- Zero mid-run Triton compiles after ``finalize_loaded_model`` warm-up (both B=1 and B=2).
-- Real-layer forward parity on one cached sliding layer and one cached global layer of ``google/gemma-4-26B-A4B-it``
-  at 2k and 16k tokens, reporting per-module max/rel error and router top-k index flip rate.
-- Print-only 16k bf16 timing table (3 warmups, 10 iters, ``torch.cuda.Event``) comparing fused vs stock eager.
-"""
+"""CUDA checks of Gemma 4's fused QK-norm/proportional-RoPE, router and sandwich-norm kernels at 2k and 16k
+Gemma-4-26B-A4B shapes: parity with fp64 and stock eager ops plus bitwise repeatability, zero mid-run compiles after
+warm-up, parity on one cached sliding and one global ``google/gemma-4-26B-A4B-it`` layer with router top-k flip rates,
+and a print-only 16k timing table."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -92,18 +86,10 @@ _ALL_TRITON_KERNELS = (
 )
 
 
-@contextlib.contextmanager
-def _env_overrides(**overrides: str):
-    prev = {k: os.environ.get(k) for k in overrides}
-    os.environ.update(overrides)
-    try:
-        yield
-    finally:
-        for k, val in prev.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
+def _fused_flags(rope: str, router: str, norms: str):
+    """``HALO_GEMMA4_FUSED_{ROPE,ROUTER,NORMS}`` set over a ``with`` body and restored after."""
+    flags = ("HALO_GEMMA4_FUSED_ROPE", "HALO_GEMMA4_FUSED_ROUTER", "HALO_GEMMA4_FUSED_NORMS")
+    return patch.dict(os.environ, dict(zip(flags, (rope, router, norms), strict=True)))
 
 
 def _make_cos_sin(batch: int, seq_len: int, head_dim: int, rot_half: int, dtype: torch.dtype, seed: int):
@@ -523,11 +509,7 @@ def test_warmup_leaves_zero_mid_run_compiles() -> None:
             fn.device_caches.clear()
         assert _compiled_binaries() == 0
 
-        with _env_overrides(
-            HALO_GEMMA4_FUSED_ROPE="1",
-            HALO_GEMMA4_FUSED_ROUTER=router_flag,
-            HALO_GEMMA4_FUSED_NORMS="1",
-        ):
+        with _fused_flags("1", router_flag, "1"):
             finalize_loaded_model(model)
             warm = _compiled_binaries()
             assert warm > 0, f"finalize_loaded_model warmed zero Gemma-4 Triton kernels (router={router_flag})"
@@ -976,14 +958,10 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 del mlp_out, moe_out, h1_u, h2_u, hp_u, sand_u, sand_f
 
                 # 7. End-to-end decoder layer: all-off reference, all-on, per-knob ablations, and stock floor.
-                with _env_overrides(
-                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
-                ):
+                with _fused_flags("0", "0", "0"):
                     out_u, idx_full_u, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
 
-                with _env_overrides(
-                    HALO_GEMMA4_FUSED_ROPE="1", HALO_GEMMA4_FUSED_ROUTER="1", HALO_GEMMA4_FUSED_NORMS="1"
-                ):
+                with _fused_flags("1", "1", "1"):
                     norm_fb = _decoder_norms_unfusable_reason(layer, hs)
                     if norm_fb is not None:
                         failures.append(f"{case_key}: decoder norms unexpectedly fell back: {norm_fb}")
@@ -999,40 +977,13 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 del out_f, idx_full_f
 
                 # Per-knob ablations against all-off (anti-vacuity guard confirms the enabled knob stayed fused).
-                ablation_specs = (
-                    (
-                        "rope_only",
-                        {
-                            "HALO_GEMMA4_FUSED_ROPE": "1",
-                            "HALO_GEMMA4_FUSED_ROUTER": "0",
-                            "HALO_GEMMA4_FUSED_NORMS": "0",
-                        },
-                    ),
-                    (
-                        "norms_only",
-                        {
-                            "HALO_GEMMA4_FUSED_ROPE": "0",
-                            "HALO_GEMMA4_FUSED_ROUTER": "0",
-                            "HALO_GEMMA4_FUSED_NORMS": "1",
-                        },
-                    ),
-                    (
-                        "router_only",
-                        {
-                            "HALO_GEMMA4_FUSED_ROPE": "0",
-                            "HALO_GEMMA4_FUSED_ROUTER": "1",
-                            "HALO_GEMMA4_FUSED_NORMS": "0",
-                        },
-                    ),
-                )
-                for variant_name, env_map in ablation_specs:
-                    with _env_overrides(**env_map):
-                        if variant_name == "rope_only":
-                            fb = _attention_unfusable_reason(attn, h_in_u, pe)
-                        elif variant_name == "norms_only":
-                            fb = _decoder_norms_unfusable_reason(layer, hs)
-                        else:
-                            fb = _router_unfusable_reason(layer.router, res2_u_flat)
+                for variant_name, flags, unfusable_reason, reason_args in (
+                    ("rope_only", ("1", "0", "0"), _attention_unfusable_reason, (attn, h_in_u, pe)),
+                    ("norms_only", ("0", "0", "1"), _decoder_norms_unfusable_reason, (layer, hs)),
+                    ("router_only", ("0", "1", "0"), _router_unfusable_reason, (layer.router, res2_u_flat)),
+                ):
+                    with _fused_flags(*flags):
+                        fb = unfusable_reason(*reason_args)
                         if fb is not None:
                             failures.append(f"{case_key}.{variant_name}: unexpectedly fell back: {fb}")
                         out_v, idx_v, _ = _run_decoder_layer_capture_idx(layer, hs, pe, mask, pos_ids)
@@ -1041,47 +992,24 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                     layer_lines.append(_format_full_layer_variant_line(case_key, variant_name, v_stats))
                     del out_v, idx_v
 
-                # Stock floor: all-off layer with seeded Gaussian noise on self_attn output matching measured self_attn fro_rel.
-                floor_seed = 1700 + seq_len + batch + (1 if ltype == "full_attention" else 0)
-                with _env_overrides(
-                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
+                # Floors: the all-off layer with seeded Gaussian noise on one module's output, sized to that module's
+                # measured fused error (self_attn: the stock floor; input_layernorm: print-only).
+                for variant_name, seed_base, noise_arg, noised, note in (
+                    ("stock_floor", 1700, "attn_noise_rel", "self_attn", "attn_rel"),
+                    ("norms_floor", 2700, "input_norm_noise_rel", "input_layernorm", "in_norm_rel"),
                 ):
-                    out_fl, idx_fl, floor_attn_rel = _run_decoder_layer_capture_idx(
-                        layer,
-                        hs,
-                        pe,
-                        mask,
-                        pos_ids,
-                        attn_noise_rel=metrics["self_attn"]["fro_rel"],
-                        noise_seed=floor_seed,
+                    noise = {noise_arg: metrics[noised]["fro_rel"]}
+                    seed = seed_base + seq_len + batch + (1 if ltype == "full_attention" else 0)
+                    with _fused_flags("0", "0", "0"):
+                        out_v, idx_v, rel = _run_decoder_layer_capture_idx(
+                            layer, hs, pe, mask, pos_ids, noise_seed=seed, **noise
+                        )
+                    v_stats = _full_layer_variant_metrics(
+                        out_v, idx_v, out_u, idx_full_u, noise_note=f"{note}={rel:.3e}"
                     )
-                floor_stats = _full_layer_variant_metrics(
-                    out_fl, idx_fl, out_u, idx_full_u, noise_note=f"attn_rel={floor_attn_rel:.3e}"
-                )
-                metrics["full_layer_variants"]["stock_floor"] = floor_stats
-                layer_lines.append(_format_full_layer_variant_line(case_key, "stock_floor", floor_stats))
-                del out_fl, idx_fl
-
-                # Norms floor (print-only): all-off with seeded Gaussian noise on input_layernorm matching measured fro_rel.
-                norms_floor_seed = 2700 + seq_len + batch + (1 if ltype == "full_attention" else 0)
-                with _env_overrides(
-                    HALO_GEMMA4_FUSED_ROPE="0", HALO_GEMMA4_FUSED_ROUTER="0", HALO_GEMMA4_FUSED_NORMS="0"
-                ):
-                    out_nf, idx_nf, norms_floor_rel = _run_decoder_layer_capture_idx(
-                        layer,
-                        hs,
-                        pe,
-                        mask,
-                        pos_ids,
-                        input_norm_noise_rel=metrics["input_layernorm"]["fro_rel"],
-                        noise_seed=norms_floor_seed,
-                    )
-                norms_floor_stats = _full_layer_variant_metrics(
-                    out_nf, idx_nf, out_u, idx_full_u, noise_note=f"in_norm_rel={norms_floor_rel:.3e}"
-                )
-                metrics["full_layer_variants"]["norms_floor"] = norms_floor_stats
-                layer_lines.append(_format_full_layer_variant_line(case_key, "norms_floor", norms_floor_stats))
-                del out_nf, idx_nf
+                    metrics["full_layer_variants"][variant_name] = v_stats
+                    layer_lines.append(_format_full_layer_variant_line(case_key, variant_name, v_stats))
+                    del out_v, idx_v
 
                 if ltype == "sliding_attention":
                     hs_for_global = out_u.detach()
@@ -1089,36 +1017,19 @@ def _eval_real_gemma4_26b_layers_fused_vs_upstream() -> dict[str, dict]:
                 report[case_key] = metrics
                 for sub_name, sub_val in metrics.items():
                     if isinstance(sub_val, dict) and "max_abs" in sub_val and "fro_rel" in sub_val:
-                        lines.append(
-                            f"{case_key:30s} | {sub_name:20s} | {sub_val['max_abs']:10.3e} | {sub_val['fro_rel']:10.3e}"
-                        )
+                        rel = sub_val["fro_rel"]
+                        lines.append(f"{case_key:30s} | {sub_name:20s} | {sub_val['max_abs']:10.3e} | {rel:10.3e}")
+                        # Every submodule is bounded here; the whole layer is bounded against the stock floor below.
+                        if sub_name != "full_decoder_layer" and rel > 2e-3:
+                            failures.append(f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3")
                 lines.append(
                     f"{case_key:30s} | {'router_topk_flips':20s} | exact={exact_flip:7.3%} | set={set_flip:7.3%}"
                 )
-
-                for sub_name in (
-                    "input_layernorm",
-                    "attn_q_rope",
-                    "attn_k_rope",
-                    "attn_v_norm",
-                    "self_attn",
-                    "post_attn_res2",
-                    "pre_ffn_mlp",
-                    "pre_ffn_moe",
-                    "pre_ffn_router",
-                    "router_logits",
-                    "router_probs",
-                    "router_weights",
-                    "post_ffn_sandwich",
-                ):
-                    rel = metrics[sub_name]["fro_rel"]
-                    if rel > 2e-3:
-                        failures.append(f"{case_key}.{sub_name}: fro_rel={rel:.3e} > 2.0e-3")
                 if set_flip > 0.01:
                     failures.append(f"{case_key}: router top-k set flip rate {set_flip:.3%} > 1.0%")
                 # Stock plus noise sized to the attention difference exceeds the old 5e-3 all-token bound via MoE route flips.
                 all_m = all_on_stats["matched"]
-                floor_m = floor_stats["matched"]
+                floor_m = metrics["full_layer_variants"]["stock_floor"]["matched"]
                 if all_m["max_abs"] > floor_m["max_abs"]:
                     failures.append(
                         f"{case_key}.all_on matched max_abs={all_m['max_abs']:.3e} > "

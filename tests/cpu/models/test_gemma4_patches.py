@@ -80,20 +80,16 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
     router = mg.Gemma4TextRouter(cfg)
     layer = mg.Gemma4TextDecoderLayer(cfg, layer_idx=1)
 
-    monkeypatch.setenv("HALO_GEMMA4_FUSED_ROPE", "0")
-    monkeypatch.setenv("HALO_GEMMA4_FUSED_ROUTER", "0")
-    monkeypatch.setenv("HALO_GEMMA4_FUSED_NORMS", "0")
-    assert gemma4_family.uses_gemma4_fused_rope() is False
-    assert gemma4_family.uses_gemma4_fused_router() is False
-    assert gemma4_family.uses_gemma4_fused_norms() is False
-
-    # Defaults: rope/router/norms default on and respond immediately to env toggles through the cache.
-    monkeypatch.delenv("HALO_GEMMA4_FUSED_ROPE")
-    monkeypatch.delenv("HALO_GEMMA4_FUSED_ROUTER")
-    monkeypatch.delenv("HALO_GEMMA4_FUSED_NORMS")
-    assert gemma4_family.uses_gemma4_fused_rope() is True
-    assert gemma4_family.uses_gemma4_fused_router() is True
-    assert gemma4_family.uses_gemma4_fused_norms() is True
+    # One flag at a time, so a predicate reading another flag fails; each defaults on and the cache sees toggles.
+    for name, uses in (
+        ("HALO_GEMMA4_FUSED_ROPE", gemma4_family.uses_gemma4_fused_rope),
+        ("HALO_GEMMA4_FUSED_ROUTER", gemma4_family.uses_gemma4_fused_router),
+        ("HALO_GEMMA4_FUSED_NORMS", gemma4_family.uses_gemma4_fused_norms),
+    ):
+        monkeypatch.setenv(name, "0")
+        assert uses() is False
+        monkeypatch.delenv(name)
+        assert uses() is True
 
     rotary = mg.Gemma4TextRotaryEmbedding(cfg)
     hs = torch.randn(1, 4, 64)
@@ -135,15 +131,11 @@ def test_gemma4_env_toggles_and_fallback_guards(monkeypatch):
 
     # Hook guard rejects modules with registered hooks or PEFT ModulesToSave wrappers even after caching.
     handle = router.norm.register_forward_hook(lambda m, inp, out: out)
-    try:
-        assert gemma4_family._has_hooks(router.norm) is True
-    finally:
-        handle.remove()
+    assert gemma4_family._has_hooks(router.norm) is True
+    handle.remove()
     router.norm.modules_to_save = {}
-    try:
-        assert gemma4_family._has_hooks(router.norm) is True
-    finally:
-        delattr(router.norm, "modules_to_save")
+    assert gemma4_family._has_hooks(router.norm) is True
+    del router.norm.modules_to_save
     assert gemma4_family._has_hooks(router.norm) is False
 
     # Warmup is a clean no-op on CPU / non-Gemma models.
@@ -191,7 +183,6 @@ def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
         vals, idx = torch.topk(probs, k=top_k, dim=-1)
         return probs, (vals / vals.sum(dim=-1, keepdim=True)) * pes[idx], idx
 
-    orig_fused_router = gemma4_family._fused_router_body
     orig_upstream_router = gemma4_family.UPSTREAM_ROUTER_FORWARD
 
     def _spy_fused_router(self_r, x):
@@ -208,7 +199,6 @@ def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
     monkeypatch.setattr(gemma4_family, "gemma4_router_topk_scale", _spy_topk)
     monkeypatch.setattr(gemma4_family, "_fused_router_body", _spy_fused_router)
     monkeypatch.setattr(gemma4_family, "UPSTREAM_ROUTER_FORWARD", _spy_upstream_router)
-    assert orig_fused_router is not None
 
     expected = {
         ("1", "1"): {"fused_norms": 1, "fused_topk": 1, "fused_router_body": 0, "upstream_router": 0},
@@ -218,8 +208,7 @@ def test_gemma4_norms_and_router_toggles_are_independent(monkeypatch):
     }
     monkeypatch.setenv("HALO_GEMMA4_FUSED_ROPE", "0")
     for (norms_flag, router_flag), want in expected.items():
-        for k in counts:
-            counts[k] = 0
+        counts.update(dict.fromkeys(counts, 0))
         monkeypatch.setenv("HALO_GEMMA4_FUSED_NORMS", norms_flag)
         monkeypatch.setenv("HALO_GEMMA4_FUSED_ROUTER", router_flag)
         gemma4_family._gemma4_decoder_layer_forward(
