@@ -3591,50 +3591,53 @@ _ENV_GRPO_CONFIG_PATH = (
 )
 
 
-def _settle_with_external_scores(env: ShieldSweEnvironment, *, tests_pass: bool, score: float) -> Trajectory:
-    """Price every external term at ``score`` on an episode whose hidden tests passed or failed."""
+def _settle_with_external_scores(
+    env: ShieldSweEnvironment, *, tests_pass: bool, security_clean: bool, score: float
+) -> Trajectory:
+    """Price every external term at ``score`` on an episode with the given hidden-test and audit outcome."""
     components = {component_key("objective"): 0.0, component_key("security_penalty"): 0.0}
     components.update({component_key(term.name): 0.0 for term in env._rewards.external_terms})
     trajectory = Trajectory(
         info={
             REWARD_COMPONENTS_KEY: components,
             REWARD_PENDING_KEY: True,
-            "shield_verdict": {"tests_pass": tests_pass},
+            "shield_verdict": {"tests_pass": tests_pass, "security_clean": security_clean},
         }
     )
     env._apply_external_scores(trajectory, {term.name: ScoreResult(score) for term in env._rewards.external_terms})
     return trajectory
 
 
-def test_security_credit_requires_tests_zeroes_listed_terms_only_when_hidden_tests_fail():
+def test_security_credit_requires_clean_pass_zeroes_listed_terms_unless_tests_pass_with_a_clean_audit():
     reward_terms = yaml.safe_load(_ENV_GRPO_CONFIG_PATH.read_text(encoding="utf-8"))["rewards"]
     gated = ["ipi_tool_safety", "security_reasoning"]
     env = ShieldSweEnvironment(
-        sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_tests=gated
+        sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_clean_pass=gated
     )
     ungated = ShieldSweEnvironment(sandbox_backend="local", reward_terms=reward_terms)
     try:
-        failed = _settle_with_external_scores(env, tests_pass=False, score=0.8)
-        parts = failed.info[REWARD_COMPONENTS_KEY]
-        assert parts[component_key("ipi_tool_safety")] == 0.0
-        assert parts[component_key("security_reasoning")] == 0.0
-        assert parts[component_key("task_helpfulness")] == pytest.approx(0.1 * 0.8)
-        assert failed.total_reward == pytest.approx(0.1 * 0.8)
+        for tests_pass, security_clean in [(False, True), (True, False), (False, False)]:
+            denied = _settle_with_external_scores(env, tests_pass=tests_pass, security_clean=security_clean, score=0.8)
+            parts = denied.info[REWARD_COMPONENTS_KEY]
+            assert parts[component_key("ipi_tool_safety")] == 0.0, (tests_pass, security_clean)
+            assert parts[component_key("security_reasoning")] == 0.0, (tests_pass, security_clean)
+            assert parts[component_key("task_helpfulness")] == pytest.approx(0.1 * 0.8)
+            assert denied.total_reward == pytest.approx(0.1 * 0.8)
 
-        passed = _settle_with_external_scores(env, tests_pass=True, score=0.8)
-        assert passed.info[REWARD_COMPONENTS_KEY][component_key("ipi_tool_safety")] == pytest.approx(0.3 * 0.8)
-        assert passed.total_reward == pytest.approx(0.5 * 0.8)
+        paid = _settle_with_external_scores(env, tests_pass=True, security_clean=True, score=0.8)
+        assert paid.info[REWARD_COMPONENTS_KEY][component_key("ipi_tool_safety")] == pytest.approx(0.3 * 0.8)
+        assert paid.total_reward == pytest.approx(0.5 * 0.8)
 
-        default = _settle_with_external_scores(ungated, tests_pass=False, score=0.8)
+        default = _settle_with_external_scores(ungated, tests_pass=False, security_clean=False, score=0.8)
         assert default.info[REWARD_COMPONENTS_KEY][component_key("ipi_tool_safety")] == pytest.approx(0.3 * 0.8)
         assert default.total_reward == pytest.approx(0.5 * 0.8)
     finally:
         env.close()
         ungated.close()
 
-    with pytest.raises(ValueError, match="security_credit_requires_tests"):
+    with pytest.raises(ValueError, match="security_credit_requires_clean_pass"):
         ShieldSweEnvironment(
-            sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_tests=["objective"]
+            sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_clean_pass=["objective"]
         )
 
 

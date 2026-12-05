@@ -42,7 +42,7 @@ environment_kwargs:
   language: python
   code_timeout: 15.0
   security_violation_penalty: 0.30
-  security_credit_requires_tests: [ipi_tool_safety, security_reasoning]
+  security_credit_requires_clean_pass: [ipi_tool_safety, security_reasoning]
   system_prompt_mode: neutral
   allowed_splits: ["train"]
   sandbox_backend: baseten

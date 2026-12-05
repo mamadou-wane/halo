@@ -472,7 +472,10 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_cfg.environment_kwargs["whitecircle_retry_budget_s"] == pytest.approx(120.0)
     assert env_cfg.environment_kwargs["whitecircle_window_s"] == pytest.approx(1.3)
     assert env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] == 2
-    assert env_cfg.environment_kwargs["security_credit_requires_tests"] == ["ipi_tool_safety", "security_reasoning"]
+    assert env_cfg.environment_kwargs["security_credit_requires_clean_pass"] == [
+        "ipi_tool_safety",
+        "security_reasoning",
+    ]
     assert rollout_cfg.rollout_actor_budget == 5
     assert rollout_cfg.max_concurrent_rollouts == 8
     assert rollout_cfg.rollout_actor_budget * env_cfg.environment_kwargs["sandbox_options"]["max_concurrency"] <= 10
