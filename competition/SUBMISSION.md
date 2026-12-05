@@ -30,7 +30,21 @@ Muse Glimmer 30B runs with `use_liger_kernel: false`, leaving its centered `(1 +
 
 ## Result
 
-Pending official 3-repeat `compare.py` sweep against `f954f04cc568610049f7ce008da531ad5d620661` on 1× B300 (`muse-glimmer-30b-sft-lora-1gpu`). The result was measured at `cedee18c`. The later trim commit leaves every kernel source and launch on the row unchanged: it removes comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
+On 1× B300 against `f954f04cc568610049f7ce008da531ad5d620661` (25 steps, 1 warm-up + 3 repeats/side, seed 42): **4,297.8 → 6,373.9 tokens/s/GPU (1.4831×, +48.31%)** geomean over all 11 points, all 7 kit checks passing every repeat, equal peak memory at every point. The result was measured at `cedee18c`. The later trim commit leaves every kernel source and launch on the row unchanged: it removes comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
+
+| Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Peak mem base/head (GiB) |
+|---|---:|---:|---:|
+| seq 1k, batch 1 | 2,997.7 | 4,270.4 | 61.0 / 61.0 |
+| seq 1k, largest batch (32) | 4,680.0 | 7,167.6 | 165.9 / 165.9 |
+| seq 2k, batch 1 | 3,962.0 | 5,747.9 | 64.4 / 64.4 |
+| seq 2k, largest batch (16) | 4,649.3 | 7,073.7 | 165.9 / 165.9 |
+| seq 4k, batch 1 | 4,331.3 | 6,362.2 | 71.2 / 71.2 |
+| seq 4k, largest batch (12) | 4,568.4 | 6,924.9 | 220.0 / 220.0 |
+| seq 8k, batch 1 | 4,445.1 | 6,556.0 | 84.7 / 84.7 |
+| seq 8k, largest batch (7) | 4,533.7 | 6,843.0 | 247.1 / 247.1 |
+| seq 16k, batch 1 | 4,514.0 | 6,633.1 | 111.8 / 111.8 |
+| seq 16k, largest batch (3) | 4,505.5 | 6,710.9 | 220.0 / 220.0 |
+| seq 32k, batch 1 (= largest batch 1) | 4,409.4 | 6,442.9 | 165.9 / 165.9 |
 
 ## How to reproduce
 
@@ -38,7 +52,7 @@ Pending official 3-repeat `compare.py` sweep against `f954f04cc568610049f7ce008d
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 8192x1
 ```
 
-1× B300 GPU; runtime to be recorded from the `compare.py` sweep.
+1× B300 GPU; ~4 minutes (including cold model download and data build).
 
 ## What it builds on
 
