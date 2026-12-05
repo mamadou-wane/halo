@@ -52,12 +52,10 @@ def _extract_guards(
     sig_vals = [signature.get(p.name, "") for p in params]
     div16_ptrs: list[int] = []
     div16_ints: list[int] = []
-    i32_ints: list[int] = []
+    i32_ints = [
+        i for i, (p, ty) in enumerate(zip(params, sig_vals, strict=True)) if ty == "i32" and not p.is_constexpr
+    ]
     const_guards: list[tuple[int, Any]] = []
-
-    for i, (param, ty) in enumerate(zip(params, sig_vals, strict=True)):
-        if ty == "i32" and not param.is_constexpr:
-            i32_ints.append(i)
 
     for path, attr_list in attrs.items():
         if not (isinstance(path, tuple) and len(path) == 1):
@@ -88,39 +86,19 @@ def _extract_guards(
 
 
 class CachedTritonLauncher:
-    """Fast launch wrapper around one ``triton.JITFunction``.
+    """Fast launch wrapper around one ``triton.JITFunction``. Callers pass a hashable ``key`` covering every tensor
+    dtype, ``tl.constexpr`` value and launch option, ``all_args`` in ``jit_fn.params`` order, and the ``launch_kwargs``
+    (e.g. ``{"num_warps": 4}``) a cache miss compiles with."""
 
-    Callers pass ``grid``, a hashable ``key`` covering all tensor dtypes, ``tl.constexpr`` values, and launch options
-    (e.g. ``num_warps``), ``all_args`` matching ``jit_fn.params`` in positional order (runtime args followed by
-    constexprs), and ``launch_kwargs`` (e.g. ``{"num_warps": 4}``) used on cache miss.
-    """
-
-    __slots__ = ("_jit_fn", "_is_jit", "_n_runtime", "_constexpr_names", "_cache")
+    __slots__ = ("_jit_fn", "_is_jit", "_cache")
 
     def __init__(self, jit_fn) -> None:
         self._jit_fn = jit_fn
-        params = getattr(jit_fn, "params", None)
-        self._is_jit = params is not None and hasattr(jit_fn, "device_caches")
-        if self._is_jit:
-            first_const = next((i for i, p in enumerate(params) if p.is_constexpr), len(params))
-            # Verify all constexpr parameters sit at the tail in positional order.
-            if any(not p.is_constexpr for p in params[first_const:]):
-                raise ValueError(f"{jit_fn.__name__}: constexpr parameters must trail runtime parameters")
-            self._n_runtime = first_const
-            self._constexpr_names = tuple(p.name for p in params[first_const:])
-        else:
-            self._n_runtime = 0
-            self._constexpr_names = ()
+        self._is_jit = hasattr(jit_fn, "device_caches")
         self._cache: dict[tuple[int, Any], _LaunchEntry] = {}
 
     def _fallback(self, grid: tuple[int, ...], all_args: tuple[Any, ...], launch_kwargs: dict[str, Any] | None):
-        if not self._is_jit:
-            return self._jit_fn.run(*all_args, grid=grid, warmup=False, **(launch_kwargs or {}))
-        n_rt = self._n_runtime
-        kw = dict(zip(self._constexpr_names, all_args[n_rt:], strict=True))
-        if launch_kwargs:
-            kw.update(launch_kwargs)
-        return self._jit_fn.run(*all_args[:n_rt], grid=grid, warmup=False, **kw)
+        return self._jit_fn.run(*all_args, grid=grid, warmup=False, **(launch_kwargs or {}))
 
     def __call__(
         self,
@@ -134,7 +112,6 @@ class CachedTritonLauncher:
         if (
             not self._is_jit
             or _rt_knobs.debug
-            or _rt_knobs.interpret
             or _comp_knobs.instrumentation_mode
             or _rt_knobs.launch_enter_hook is not _enter_hook
             or _rt_knobs.launch_exit_hook is not _exit_hook
@@ -147,59 +124,35 @@ class CachedTritonLauncher:
         dev_entry = jit_fn.device_caches.get(device_idx)
         cache_key = (device_idx, key)
         if dev_entry is not None:
-            kernel_cache = dev_entry[0]
             entry = self._cache.get(cache_key)
-            if entry is not None and kernel_cache.get(entry.cache_key) is entry.compiled:
-                ok = True
+            if entry is not None and dev_entry[0].get(entry.cache_key) is entry.compiled:
                 for i in entry.div16_ptrs:
                     if all_args[i].data_ptr() & 15:
-                        ok = False
-                        break
-                if ok:
-                    for i in entry.div16_ints:
-                        if all_args[i] & 15:
-                            ok = False
-                            break
-                if ok:
-                    for i in entry.i32_ints:
-                        v = all_args[i]
-                        if v < _I32_MIN or v > _I32_MAX:
-                            ok = False
-                            break
-                if ok:
-                    for i, val in entry.const_guards:
-                        if all_args[i] != val:
-                            ok = False
-                            break
-                if ok:
-                    g_len = len(grid)
-                    g0 = grid[0]
-                    g1 = grid[1] if g_len > 1 else 1
-                    g2 = grid[2] if g_len > 2 else 1
-                    stream = driver.active.get_current_stream(device_idx)
-                    entry.run(g0, g1, g2, stream, entry.function, entry.packed_metadata, None, None, None, *all_args)
-                    return None
-                return self._fallback(grid, all_args, launch_kwargs)
+                        return self._fallback(grid, all_args, launch_kwargs)
+                for i in entry.div16_ints:
+                    if all_args[i] & 15:
+                        return self._fallback(grid, all_args, launch_kwargs)
+                for i in entry.i32_ints:
+                    if not _I32_MIN <= all_args[i] <= _I32_MAX:
+                        return self._fallback(grid, all_args, launch_kwargs)
+                for i, val in entry.const_guards:
+                    if all_args[i] != val:
+                        return self._fallback(grid, all_args, launch_kwargs)
+                g_len = len(grid)
+                g1 = grid[1] if g_len > 1 else 1
+                g2 = grid[2] if g_len > 2 else 1
+                stream = driver.active.get_current_stream(device_idx)
+                entry.run(grid[0], g1, g2, stream, entry.function, entry.packed_metadata, None, None, None, *all_args)
+                return None
 
         compiled = self._fallback(grid, all_args, launch_kwargs)
         if compiled is not None and hasattr(compiled, "run") and hasattr(compiled, "function"):
             dev_entry = jit_fn.device_caches.get(device_idx)
-            if dev_entry is not None:
-                guards = _extract_guards(jit_fn, compiled)
-                if guards is not None:
-                    kernel_cache = dev_entry[0]
-                    triton_key = next((k for k, v in kernel_cache.items() if v is compiled), None)
-                    if triton_key is not None:
-                        div16_ptrs, div16_ints, i32_ints, const_guards = guards
-                        self._cache[cache_key] = _LaunchEntry(
-                            triton_key,
-                            compiled,
-                            compiled.run,
-                            compiled.function,
-                            compiled.packed_metadata,
-                            div16_ptrs,
-                            div16_ints,
-                            i32_ints,
-                            const_guards,
-                        )
+            guards = _extract_guards(jit_fn, compiled) if dev_entry is not None else None
+            if guards is not None:
+                triton_key = next((k for k, v in dev_entry[0].items() if v is compiled), None)
+                if triton_key is not None:
+                    self._cache[cache_key] = _LaunchEntry(
+                        triton_key, compiled, compiled.run, compiled.function, compiled.packed_metadata, *guards
+                    )
         return compiled

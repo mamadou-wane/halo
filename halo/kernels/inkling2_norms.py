@@ -15,7 +15,6 @@ _L2_EPS = tl.constexpr(1e-6)
 _SCALE_GRAD_ROWS = 4096
 # One-element per-(device, dtype) placeholders so optional Triton pointer args keep fixed pointer dtypes.
 _placeholders: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-_WARPS_KW = {4: {"num_warps": 4}}
 
 
 def device_placeholder(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -27,13 +26,9 @@ def device_placeholder(device: torch.device, dtype: torch.dtype) -> torch.Tensor
     return tensor
 
 
-def _clip_tile(bd: int) -> tuple[int, int]:
-    """Rows per CTA and warps: batch narrow heads (e.g. d_rel=16) to avoid tiny 1-warp launches."""
-    if bd <= 32:
-        return 16, 4
-    if bd <= 64:
-        return 8, 4
-    return 4, 4
+def _clip_rows(bd: int) -> int:
+    """Rows per CTA: batch narrow heads (e.g. d_rel=16) to avoid tiny 1-warp launches."""
+    return 16 if bd <= 32 else 8 if bd <= 64 else 4
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "num_heads", "pos_stride_b"])
@@ -168,145 +163,70 @@ class _FusedHeadL2Clip(torch.autograd.Function):
         log_alpha: float,
         log_n_floor: float,
     ) -> torch.Tensor:
-        orig_shape = x.shape
         x_c = x.contiguous()
         sc_c = scale.contiguous() if scale is not None else None
-        if position_ids is None:
-            pos_c = None
-        elif position_ids.dtype is torch.int64 and position_ids.is_contiguous():
+        if position_ids is None or (position_ids.dtype is torch.int64 and position_ids.is_contiguous()):
             pos_c = position_ids
         else:
             pos_c = position_ids.to(torch.int64).contiguous()
-
-        head_dim = orig_shape[-1]
+        head_dim = x.shape[-1]
         if sc_c is None and pos_c is None:
             n_rows = x_c.numel() // head_dim
             batch, seq_len, num_heads = 1, 1, max(n_rows, 1)
         else:
-            batch, seq_len, num_heads, _ = orig_shape
+            batch, seq_len, num_heads, _ = x.shape
             n_rows = batch * seq_len * num_heads
         pos_stride_b = pos_c.stride(0) if (pos_c is not None and pos_c.shape[0] > 1) else 0
+        bd = triton.next_power_of_2(head_dim)
+        dims = (n_rows, seq_len, num_heads, head_dim, pos_stride_b, threshold, log_alpha, log_n_floor)
+        consts = (sc_c is not None, pos_c is not None, _clip_rows(bd), bd)
         out = torch.empty_like(x_c)
-
         if n_rows > 0:
-            bd = triton.next_power_of_2(head_dim)
-            rows, warps = _clip_tile(bd)
             sc_arg = sc_c if sc_c is not None else x_c
             pos_arg = pos_c if pos_c is not None else x_c
-            has_scale = sc_c is not None
-            has_log = pos_c is not None
             _launch_head_l2_clip_fwd(
                 x_c.device.index or 0,
-                (triton.cdiv(n_rows, rows),),
-                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, head_dim, has_scale, has_log, rows, bd, warps),
-                (
-                    x_c,
-                    sc_arg,
-                    pos_arg,
-                    out,
-                    n_rows,
-                    seq_len,
-                    num_heads,
-                    head_dim,
-                    pos_stride_b,
-                    threshold,
-                    log_alpha,
-                    log_n_floor,
-                    has_scale,
-                    has_log,
-                    rows,
-                    bd,
-                ),
-                _WARPS_KW[warps],
+                (triton.cdiv(n_rows, consts[2]),),
+                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, head_dim, *consts),
+                (x_c, sc_arg, pos_arg, out, *dims, *consts),
             )
-
         ctx.save_for_backward(x_c, sc_c, pos_c)
-        ctx.params = (
-            orig_shape,
-            batch,
-            seq_len,
-            num_heads,
-            head_dim,
-            n_rows,
-            threshold,
-            log_alpha,
-            log_n_floor,
-            pos_stride_b,
-            scale.dtype if scale is not None else None,
-        )
+        ctx.params = (x.shape, batch * seq_len, dims, consts)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         x_c, sc_c, pos_c = ctx.saved_tensors
-        (
-            orig_shape,
-            batch,
-            seq_len,
-            num_heads,
-            head_dim,
-            n_rows,
-            threshold,
-            log_alpha,
-            log_n_floor,
-            pos_stride_b,
-            scale_dtype,
-        ) = ctx.params
+        shape, n_tokens, dims, consts = ctx.params
+        n_rows, _, num_heads, head_dim = dims[:4]
         dy = grad_out.contiguous()
         need_dsc = sc_c is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(x_c)
         # Keep gu_ptr fixed at fp32* so trained and frozen scale share one compiled binary.
         gu = (
-            torch.empty((batch * seq_len, num_heads, head_dim), device=x_c.device, dtype=torch.float32)
+            torch.empty((n_tokens, num_heads, head_dim), device=x_c.device, dtype=torch.float32)
             if need_dsc
             else device_placeholder(x_c.device, torch.float32)
         )
-
         if n_rows > 0:
-            bd = triton.next_power_of_2(head_dim)
-            rows, warps = _clip_tile(bd)
             sc_arg = sc_c if sc_c is not None else x_c
             pos_arg = pos_c if pos_c is not None else x_c
-            has_scale = sc_c is not None
-            has_log = pos_c is not None
             _launch_head_l2_clip_bwd(
                 x_c.device.index or 0,
-                (triton.cdiv(n_rows, rows),),
-                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, dy.dtype, head_dim, has_scale, has_log, rows, bd, warps),
-                (
-                    x_c,
-                    sc_arg,
-                    pos_arg,
-                    dy,
-                    dx,
-                    gu,
-                    n_rows,
-                    seq_len,
-                    num_heads,
-                    head_dim,
-                    pos_stride_b,
-                    threshold,
-                    log_alpha,
-                    log_n_floor,
-                    1 if need_dsc else 0,
-                    has_scale,
-                    has_log,
-                    rows,
-                    bd,
-                ),
-                _WARPS_KW[warps],
+                (triton.cdiv(n_rows, consts[2]),),
+                (x_c.dtype, sc_arg.dtype, pos_arg.dtype, dy.dtype, head_dim, *consts),
+                (x_c, sc_arg, pos_arg, dy, dx, gu, *dims, int(need_dsc), *consts),
             )
-
         d_scale = None
         if need_dsc:
-            x_tok = x_c.view(batch * seq_len, num_heads, head_dim)
+            x_tok = x_c.view(n_tokens, num_heads, head_dim)
             d_scale_fp32 = torch.zeros((num_heads, head_dim), device=x_c.device, dtype=torch.float32)
-            for s in range(0, batch * seq_len, _SCALE_GRAD_ROWS):
-                e = min(s + _SCALE_GRAD_ROWS, batch * seq_len)
+            for s in range(0, n_tokens, _SCALE_GRAD_ROWS):
+                e = min(s + _SCALE_GRAD_ROWS, n_tokens)
                 d_scale_fp32 += (gu[s:e] * x_tok[s:e].float()).sum(dim=0)
-            d_scale = d_scale_fp32.to(scale_dtype)
-        return dx.view(orig_shape), d_scale, None, None, None, None
+            d_scale = d_scale_fp32.to(sc_c.dtype)
+        return dx.view(shape), d_scale, None, None, None, None
 
 
 def fused_head_l2_clip(
@@ -367,13 +287,12 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         r = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
-            rows, warps = _clip_tile(bd)
+            rows = _clip_rows(bd)
             _launch_unweighted_rmsnorm_fwd(
                 x2d.device.index or 0,
                 (triton.cdiv(n_rows, rows),),
-                (x2d.dtype, width, rows, bd, warps),
+                (x2d.dtype, width),
                 (x2d, out, r, n_rows, width, eps, rows, bd),
-                _WARPS_KW[warps],
             )
         ctx.save_for_backward(x2d, r)
         ctx.shape = shape
@@ -388,13 +307,12 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         dx = torch.empty_like(x2d)
         if n_rows > 0:
             bd = triton.next_power_of_2(width)
-            rows, warps = _clip_tile(bd)
+            rows = _clip_rows(bd)
             _launch_unweighted_rmsnorm_bwd(
                 x2d.device.index or 0,
                 (triton.cdiv(n_rows, rows),),
-                (x2d.dtype, dy.dtype, width, rows, bd, warps),
+                (x2d.dtype, dy.dtype, width),
                 (x2d, r, dy, dx, n_rows, width, rows, bd),
-                _WARPS_KW[warps],
             )
         return dx.view(ctx.shape), None
 
@@ -454,10 +372,7 @@ class _FusedSigmoidMul(torch.autograd.Function):
             block, rows = 512, 4
             grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block))
             _launch_sigmoid_mul_fwd(
-                x2d.device.index or 0,
-                grid,
-                (x2d.dtype, g2d.dtype, width),
-                (x2d, g2d, out, n_rows, width, block, rows),
+                x2d.device.index or 0, grid, (x2d.dtype, g2d.dtype, width), (x2d, g2d, out, n_rows, width, block, rows)
             )
         ctx.save_for_backward(x2d, g2d)
         ctx.shape = shape
@@ -483,17 +398,12 @@ class _FusedSigmoidMul(torch.autograd.Function):
         return dx.view(ctx.shape), dg.view(ctx.shape)
 
 
-def fused_sigmoid_mul(x: torch.Tensor, gate_logit: torch.Tensor) -> torch.Tensor:
-    """Fused ``(x.float() * sigmoid(gate_logit.float())).to(x.dtype)``."""
-    return _FusedSigmoidMul.apply(x, gate_logit)
+# Fused ``(x.float() * sigmoid(gate_logit.float())).to(x.dtype)``.
+fused_sigmoid_mul = _FusedSigmoidMul.apply
 
 
 def warm_head_l2_clip_kernels(
-    device: torch.device,
-    dtype: torch.dtype,
-    scale_dtype: torch.dtype | None,
-    head_dim: int,
-    has_log: bool,
+    device: torch.device, dtype: torch.dtype, scale_dtype: torch.dtype | None, head_dim: int, has_log: bool
 ) -> None:
     """Compile the L2-clip kernels at ``head_dim`` (no-op above 256), forward and backward."""
     if head_dim > 256:
