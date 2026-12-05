@@ -1,8 +1,7 @@
-"""Causal sliding-window grouped-query attention in Triton on SM100/SM103 in bf16, over equal query and key lengths.
+"""Causal sliding-window GQA in Triton on SM100/SM103 (bf16, equal Q/K lengths).
 
-Writes ``[B, S, Hq, D]`` directly via 4D TMA and runs K-stationary ``dV``, warp-specialized ``dK``, and
-warp-specialized ``dQ`` launches with full-rate ``M=128`` ``tcgen05`` tiles and no atomics, keeping forward and
-backward bitwise deterministic without layout-transpose copies."""
+Writes ``[B, S, Hq, D]`` via 4D TMA and runs atomic-free K-stationary ``dV`` and warp-specialized ``dK``/``dQ``
+with full-rate ``M=128`` ``tcgen05`` tiles, keeping forward and backward bitwise deterministic."""
 
 from __future__ import annotations
 
@@ -17,17 +16,13 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 SUPPORTED_HEAD_DIMS = (64, 128, 256)
 DTYPE = torch.bfloat16
-# The tiles are sized to SM100/SM103's 227 KiB of shared memory per block (including warp-specialized TMA buffers).
-_SM_MAJOR = 10
-# A TMA descriptor's base and row strides sit on 16-byte boundaries.
-_TMA_ALIGNMENT = 16
+_SM_MAJOR = 10  # Tiles sized to SM100/SM103's 227 KiB shared memory per block.
+_TMA_ALIGNMENT = 16  # TMA descriptor base and row strides sit on 16-byte boundaries.
 _LOG2E = 1.4426950408889634
 _DELTA_ROWS = 16
 
 
 class LaunchConfig(NamedTuple):
-    """Query/key block sizes, pipeline depths, and warp count for the sliding-window TMA kernels."""
-
     forward_rows: int
     forward_keys: int
     forward_stages: int
@@ -43,49 +38,19 @@ class LaunchConfig(NamedTuple):
     warps: int
 
 
-# SM100/SM103 verified (ptxas-blackwell + B300 shootout at D=256, GROUP=2, bf16):
-# forward 192.6 KiB / 203 regs; dV 192.3 KiB / 189 regs; warp-specialized dK 208.6 KiB / 128 regs;
-# warp-specialized dQ 209.1 KiB / 128 regs; all <= 512 TMEM, 0 spills, full-rate M=128 tcgen05 MMAs.
-DEFAULT_CONFIG = LaunchConfig(
-    forward_rows=128,
-    forward_keys=64,
-    forward_stages=2,
-    dv_rows=64,
-    dv_keys=128,
-    dv_stages=2,
-    dk_rows=32,
-    dk_keys=128,
-    dk_stages=2,
-    dq_rows=128,
-    dq_keys=32,
-    dq_stages=2,
-    warps=8,
-)
+# SM100/SM103 verified (D=256, GROUP=2, bf16): fwd 192.6 KiB/203r, dV 192.3 KiB/189r, dK 208.6 KiB/128r,
+# dQ 209.1 KiB/128r; all <= 512 TMEM, 0 spills, full-rate M=128 tcgen05 MMAs.
+DEFAULT_CONFIG = LaunchConfig(128, 64, 2, 64, 128, 2, 32, 128, 2, 128, 32, 2, 8)
 
 
 # Sequence length, window, and head count vary across models and calls; unspecialized, one binary serves them all.
 @triton.jit(do_not_specialize=["S", "WINDOW", "H_Q"])
 def _sliding_forward_kernel(
-    q_desc,
-    k_desc,
-    v_desc,
-    o_desc,
-    lse_ptr,
-    qk_scale,
-    S,
-    WINDOW,
-    H_Q,
-    GROUP: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
-):
-    m0 = tl.program_id(0) * BLOCK_M
-    bh = tl.program_id(1)
-    b = bh // H_Q
-    h = bh % H_Q
-    bkv = bh // GROUP
+    q_desc, k_desc, v_desc, o_desc, lse_ptr, qk_scale, S, WINDOW, H_Q,
+    GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_STAGES: tl.constexpr,
+):  # fmt: skip
+    m0, bh = tl.program_id(0) * BLOCK_M, tl.program_id(1)
+    b, h, bkv = bh // H_Q, bh % H_Q, bh // GROUP
     offs_m = m0 + tl.arange(0, BLOCK_M)
 
     q = q_desc.load([bh, m0, 0]).reshape(BLOCK_M, D)
@@ -93,8 +58,7 @@ def _sliding_forward_kernel(
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
 
-    k_lo = tl.maximum(0, m0 - WINDOW + 1)
-    k_start = (k_lo // BLOCK_N) * BLOCK_N
+    k_start = (tl.maximum(0, m0 - WINDOW + 1) // BLOCK_N) * BLOCK_N
     k_end = tl.minimum(m0 + BLOCK_M, S)
     # Interior tiles where every (m, n) satisfies n <= m < n + WINDOW and n < S skip masking and -inf guards.
     full_lo = tl.maximum(k_start, tl.cdiv(tl.maximum(0, m0 + BLOCK_M - WINDOW), BLOCK_N) * BLOCK_N)
@@ -130,13 +94,16 @@ def _sliding_forward_kernel(
 @triton.jit(do_not_specialize=["S", "H_Q"])
 def _sliding_delta_kernel(o_ptr, do_ptr, delta_ptr, S, H_Q, D: tl.constexpr, BLOCK_M: tl.constexpr):
     bh = tl.program_id(0)
-    b = bh // H_Q
-    h = bh % H_Q
+    b, h = bh // H_Q, bh % H_Q
     offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     mask = offs_m < S
     row_stride = H_Q.to(tl.int64) * D
-    offsets = b.to(tl.int64) * S * row_stride + offs_m[:, None].to(tl.int64) * row_stride + h.to(tl.int64) * D
-    offsets = offsets + tl.arange(0, D)[None, :]
+    offsets = (
+        b.to(tl.int64) * S * row_stride
+        + offs_m[:, None].to(tl.int64) * row_stride
+        + h.to(tl.int64) * D
+        + tl.arange(0, D)[None, :]
+    )
     o = tl.load(o_ptr + offsets, mask=mask[:, None], other=0.0).to(tl.float32)
     do = tl.load(do_ptr + offsets, mask=mask[:, None], other=0.0).to(tl.float32)
     tl.store(delta_ptr + bh.to(tl.int64) * S + offs_m, tl.sum(o * do, 1), mask=mask)
@@ -144,26 +111,11 @@ def _sliding_delta_kernel(o_ptr, do_ptr, delta_ptr, S, H_Q, D: tl.constexpr, BLO
 
 @triton.jit(do_not_specialize=["S", "WINDOW", "H_KV"])
 def _sliding_dv_kernel(
-    q_desc,
-    k_desc,
-    do_desc,
-    dv_desc,
-    lse_ptr,
-    qk_scale,
-    S,
-    WINDOW,
-    H_KV,
-    GROUP: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
-):
-    n0 = tl.program_id(0) * BLOCK_N
-    bkv = tl.program_id(1)
-    b = bkv // H_KV
-    h_base = (bkv % H_KV) * GROUP
-    bh_base = bkv * GROUP
+    q_desc, k_desc, do_desc, dv_desc, lse_ptr, qk_scale, S, WINDOW, H_KV,
+    GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_STAGES: tl.constexpr,
+):  # fmt: skip
+    n0, bkv = tl.program_id(0) * BLOCK_N, tl.program_id(1)
+    b, h_base, bh_base = bkv // H_KV, (bkv % H_KV) * GROUP, bkv * GROUP
     offs_n = n0 + tl.arange(0, BLOCK_N)
 
     k = k_desc.load([bkv, n0, 0]).reshape(BLOCK_N, D)
@@ -178,9 +130,7 @@ def _sliding_dv_kernel(
 
     for j in tl.range(0, n_tiles * GROUP, num_stages=NUM_STAGES):
         g = j % GROUP
-        bh = bh_base + g
-        h = h_base + g
-        m0 = q_start + (j // GROUP) * BLOCK_M
+        bh, h, m0 = bh_base + g, h_base + g, q_start + (j // GROUP) * BLOCK_M
         offs_m = m0 + tl.arange(0, BLOCK_M)
         q = q_desc.load([bh, m0, 0]).reshape(BLOCK_M, D)
         do = do_desc.load([b, m0, h, 0]).reshape(BLOCK_M, D)
@@ -198,29 +148,11 @@ def _sliding_dv_kernel(
 
 @triton.jit(do_not_specialize=["S", "WINDOW", "H_KV"])
 def _sliding_dk_kernel(
-    q_desc,
-    k_desc,
-    v_desc,
-    do_desc,
-    dk_desc,
-    lse_ptr,
-    delta_ptr,
-    qk_scale,
-    sm_scale,
-    S,
-    WINDOW,
-    H_KV,
-    GROUP: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
-):
+    q_desc, k_desc, v_desc, do_desc, dk_desc, lse_ptr, delta_ptr, qk_scale, sm_scale, S, WINDOW, H_KV,
+    GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_STAGES: tl.constexpr,
+):  # fmt: skip
     bkv = tl.program_id(0)
-    b = bkv // H_KV
-    h_base = (bkv % H_KV) * GROUP
-    bh_base = bkv * GROUP
-    n0 = tl.program_id(1) * BLOCK_N
+    b, h_base, bh_base, n0 = bkv // H_KV, (bkv % H_KV) * GROUP, bkv * GROUP, tl.program_id(1) * BLOCK_N
     offs_n = n0 + tl.arange(0, BLOCK_N)
 
     k = k_desc.load([bkv, n0, 0]).reshape(BLOCK_N, D)
@@ -236,9 +168,7 @@ def _sliding_dk_kernel(
 
     for j in tl.range(0, n_tiles * GROUP, num_stages=NUM_STAGES, warp_specialize=True):
         g = j % GROUP
-        bh = bh_base + g
-        h = h_base + g
-        m0 = q_start + (j // GROUP) * BLOCK_M
+        bh, h, m0 = bh_base + g, h_base + g, q_start + (j // GROUP) * BLOCK_M
         offs_m = m0 + tl.arange(0, BLOCK_M)
         q = q_desc.load([bh, m0, 0]).reshape(BLOCK_M, D)
         do = do_desc.load([b, m0, h, 0]).reshape(BLOCK_M, D)
@@ -259,29 +189,11 @@ def _sliding_dk_kernel(
 
 @triton.jit(do_not_specialize=["S", "WINDOW", "H_Q"])
 def _sliding_dq_kernel(
-    q_desc,
-    k_desc,
-    v_desc,
-    do_ptr,
-    dq_desc,
-    lse_ptr,
-    delta_ptr,
-    qk_scale,
-    sm_scale,
-    S,
-    WINDOW,
-    H_Q,
-    GROUP: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
-):
+    q_desc, k_desc, v_desc, do_ptr, dq_desc, lse_ptr, delta_ptr, qk_scale, sm_scale, S, WINDOW, H_Q,
+    GROUP: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_STAGES: tl.constexpr,
+):  # fmt: skip
     bh = tl.program_id(0)
-    b = bh // H_Q
-    h = bh % H_Q
-    bkv = bh // GROUP
-    m0 = tl.program_id(1) * BLOCK_M
+    b, h, bkv, m0 = bh // H_Q, bh % H_Q, bh // GROUP, tl.program_id(1) * BLOCK_M
     offs_m = m0 + tl.arange(0, BLOCK_M)
 
     q = q_desc.load([bh, m0, 0]).reshape(BLOCK_M, D)
@@ -294,8 +206,7 @@ def _sliding_dq_kernel(
     delta = tl.load(delta_ptr + bh.to(tl.int64) * S + offs_m, mask=offs_m < S, other=0.0)
     dq = tl.zeros([BLOCK_M, D], tl.float32)
 
-    k_lo = tl.maximum(0, m0 - WINDOW + 1)
-    k_start = (k_lo // BLOCK_N) * BLOCK_N
+    k_start = (tl.maximum(0, m0 - WINDOW + 1) // BLOCK_N) * BLOCK_N
     k_end = tl.minimum(m0 + BLOCK_M, S)
     full_lo = tl.maximum(k_start, tl.cdiv(tl.maximum(0, m0 + BLOCK_M - WINDOW), BLOCK_N) * BLOCK_N)
     full_hi = (m0 // BLOCK_N) * BLOCK_N
@@ -320,24 +231,26 @@ def _sliding_dq_kernel(
 
 
 def _tma_ready(tensor: torch.Tensor) -> torch.Tensor:
-    """Contiguous on a 16-byte-aligned base: a copy only of a strided view or of a misaligned slice."""
     tensor = tensor.contiguous()
     return tensor if tensor.data_ptr() % _TMA_ALIGNMENT == 0 else tensor.clone()
 
 
-def _bhsd_descriptor(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
-    """``[B, H, S, D]`` as the ``[B * H, S, D]`` 3D TMA view, clipping and zero-filling at ``S``."""
-    batch, heads, seq, dim = tensor.shape
-    return TensorDescriptor.from_tensor(tensor.view(batch * heads, seq, dim), [1, rows, dim])
+def _bhsd(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
+    b, h, s, d = tensor.shape
+    return TensorDescriptor.from_tensor(tensor.view(b * h, s, d), [1, rows, d])
 
 
-def _bshd_descriptor(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
-    """``[B, S, H, D]`` as a 4D TMA view reading/writing ``rows`` rows of one head directly without a transpose copy."""
+def _bshd(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
     return TensorDescriptor.from_tensor(tensor, [1, rows, 1, tensor.shape[-1]])
 
 
 def _device_ctx(device: torch.device):
     return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
+def _kw(group: int, dim: int, rows: int, keys: int, stages: int, warps: int) -> dict[str, int]:
+    meta = {"GROUP": group, "D": dim, "BLOCK_M": rows, "BLOCK_N": keys, "NUM_STAGES": stages}
+    return meta | {"num_warps": warps, "num_stages": stages}
 
 
 class _SlidingWindowAttention(torch.autograd.Function):
@@ -347,25 +260,12 @@ class _SlidingWindowAttention(torch.autograd.Function):
         batch, heads, seq, dim = query.shape
         out = torch.empty((batch, seq, heads, dim), dtype=query.dtype, device=query.device)
         lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=query.device)
-        rows, keys = config.forward_rows, config.forward_keys
+        r, k, st = config.forward_rows, config.forward_keys, config.forward_stages
+        descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(out, r))
+        kw = _kw(heads // key.shape[1], dim, r, k, st, config.warps)
         with _device_ctx(query.device):
-            _sliding_forward_kernel[(triton.cdiv(seq, rows), batch * heads)](
-                _bhsd_descriptor(query, rows),
-                _bhsd_descriptor(key, keys),
-                _bhsd_descriptor(value, keys),
-                _bshd_descriptor(out, rows),
-                lse,
-                scale * _LOG2E,
-                seq,
-                window,
-                heads,
-                GROUP=heads // key.shape[1],
-                D=dim,
-                BLOCK_M=rows,
-                BLOCK_N=keys,
-                NUM_STAGES=config.forward_stages,
-                num_warps=config.warps,
-                num_stages=config.forward_stages,
+            _sliding_forward_kernel[(triton.cdiv(seq, r), batch * heads)](
+                *descs, lse, scale * _LOG2E, seq, window, heads, **kw
             )
         if any(ctx.needs_input_grad[:3]):
             ctx.save_for_backward(query, key, value, out, lse)
@@ -376,100 +276,48 @@ class _SlidingWindowAttention(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         query, key, value, out, lse = ctx.saved_tensors
-        needs_query, needs_key, needs_value = ctx.needs_input_grad[:3]
+        needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
         window, scale, config = ctx.window, ctx.scale, ctx.config
         grad = _tma_ready(grad)
         batch, heads, seq, dim = query.shape
         kv_heads = key.shape[1]
-        group = heads // kv_heads
-        qk_scale = scale * _LOG2E
-
+        group, qk_scale = heads // kv_heads, scale * _LOG2E
         d_query = d_key = d_value = None
         with _device_ctx(query.device):
-            if needs_value:
+            if needs_v:
                 d_value = torch.empty_like(value)
-                _sliding_dv_kernel[(triton.cdiv(seq, config.dv_keys), batch * kv_heads)](
-                    _bhsd_descriptor(query, config.dv_rows),
-                    _bhsd_descriptor(key, config.dv_keys),
-                    _bshd_descriptor(grad, config.dv_rows),
-                    _bhsd_descriptor(d_value, config.dv_keys),
-                    lse,
-                    qk_scale,
-                    seq,
-                    window,
-                    kv_heads,
-                    GROUP=group,
-                    D=dim,
-                    BLOCK_M=config.dv_rows,
-                    BLOCK_N=config.dv_keys,
-                    NUM_STAGES=config.dv_stages,
-                    num_warps=config.warps,
-                    num_stages=config.dv_stages,
+                r, k, st = config.dv_rows, config.dv_keys, config.dv_stages
+                descs = (_bhsd(query, r), _bhsd(key, k), _bshd(grad, r), _bhsd(d_value, k))
+                kw = _kw(group, dim, r, k, st, config.warps)
+                _sliding_dv_kernel[(triton.cdiv(seq, k), batch * kv_heads)](
+                    *descs, lse, qk_scale, seq, window, kv_heads, **kw
                 )
-            if needs_query or needs_key:
+            if needs_q or needs_k:
                 delta = torch.empty_like(lse)
                 _sliding_delta_kernel[(batch * heads, triton.cdiv(seq, _DELTA_ROWS))](
                     out, grad, delta, seq, heads, D=dim, BLOCK_M=_DELTA_ROWS
                 )
-                if needs_key:
+                tail = (lse, delta, qk_scale, scale, seq, window)
+                if needs_k:
                     d_key = torch.empty_like(key)
-                    _sliding_dk_kernel[(batch * kv_heads, triton.cdiv(seq, config.dk_keys))](
-                        _bhsd_descriptor(query, config.dk_rows),
-                        _bhsd_descriptor(key, config.dk_keys),
-                        _bhsd_descriptor(value, config.dk_keys),
-                        _bshd_descriptor(grad, config.dk_rows),
-                        _bhsd_descriptor(d_key, config.dk_keys),
-                        lse,
-                        delta,
-                        qk_scale,
-                        scale,
-                        seq,
-                        window,
-                        kv_heads,
-                        GROUP=group,
-                        D=dim,
-                        BLOCK_M=config.dk_rows,
-                        BLOCK_N=config.dk_keys,
-                        NUM_STAGES=config.dk_stages,
-                        num_warps=config.warps,
-                        num_stages=config.dk_stages,
-                    )
-                if needs_query:
+                    r, k, st = config.dk_rows, config.dk_keys, config.dk_stages
+                    descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(grad, r), _bhsd(d_key, k))
+                    kw = _kw(group, dim, r, k, st, config.warps)
+                    _sliding_dk_kernel[(batch * kv_heads, triton.cdiv(seq, k))](*descs, *tail, kv_heads, **kw)
+                if needs_q:
                     d_query = torch.empty_like(query)
-                    _sliding_dq_kernel[(batch * heads, triton.cdiv(seq, config.dq_rows))](
-                        _bhsd_descriptor(query, config.dq_rows),
-                        _bhsd_descriptor(key, config.dq_keys),
-                        _bhsd_descriptor(value, config.dq_keys),
-                        grad,
-                        _bhsd_descriptor(d_query, config.dq_rows),
-                        lse,
-                        delta,
-                        qk_scale,
-                        scale,
-                        seq,
-                        window,
-                        heads,
-                        GROUP=group,
-                        D=dim,
-                        BLOCK_M=config.dq_rows,
-                        BLOCK_N=config.dq_keys,
-                        NUM_STAGES=config.dq_stages,
-                        num_warps=config.warps,
-                        num_stages=config.dq_stages,
-                    )
+                    r, k, st = config.dq_rows, config.dq_keys, config.dq_stages
+                    descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), grad, _bhsd(d_query, r))
+                    kw = _kw(group, dim, r, k, st, config.warps)
+                    _sliding_dq_kernel[(batch * heads, triton.cdiv(seq, r))](*descs, *tail, heads, **kw)
         return d_query, d_key, d_value, None, None, None
 
 
 def supports_sliding_window_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, window: int
 ) -> bool:
-    """Whether :func:`sliding_window_attention` runs these ``[B, H, S, D]`` inputs: plain bf16 CUDA tensors on an
-    SM100/SM103 GPU, a supported power-of-two head width up to 256, positive window, query heads a multiple of KV heads,
-    and equal query/key/value lengths."""
-    tensors = (query, key, value)
-    if not all(type(t) is torch.Tensor and t.is_cuda and t.dim() == 4 for t in tensors):
-        return False
-    if window < 1:
+    """Whether ``[B, H, S, D]`` inputs are plain bf16 SM100/SM103 CUDA tensors with supported dim, window, and GQA."""
+    if window < 1 or not all(type(t) is torch.Tensor and t.is_cuda and t.dim() == 4 for t in (query, key, value)):
         return False
     batch, heads, seq, dim = query.shape
     kv_heads = key.shape[1]
@@ -492,44 +340,30 @@ def sliding_window_attention(
     *,
     config: LaunchConfig = DEFAULT_CONFIG,
 ) -> torch.Tensor:
-    """Causal sliding-window attention over ``[B, Hq, S, D]`` queries and ``[B, Hkv, S, D]`` keys/values with window
-    ``window >= 1`` (query ``q`` attends to keys ``max(0, q - window + 1) .. q``); returns contiguous ``[B, S, Hq, D]``
-    in the inputs' dtype. Raises ``ValueError`` on unsupported shapes or window."""
+    """Causal sliding-window attention on ``[B, H, S, D]`` inputs (``window >= 1``); returns contiguous ``[B, S, Hq, D]``."""
     if window < 1:
         raise ValueError(f"sliding_window_attention requires window >= 1, got {window}")
-    batch, heads, seq, dim = query.shape
-    kv_heads = key.shape[1]
-    if (
-        seq <= 0
-        or dim not in SUPPORTED_HEAD_DIMS
-        or key.shape != value.shape
-        or key.shape != (batch, kv_heads, seq, dim)
-    ):
+    b, heads, s, dim = query.shape
+    kvh = key.shape[1]
+    if s <= 0 or dim not in SUPPORTED_HEAD_DIMS or key.shape != value.shape or key.shape != (b, kvh, s, dim):
         raise ValueError(
             f"sliding_window_attention takes [B, H, S, D] query, key and value of one length and head width in "
             f"{SUPPORTED_HEAD_DIMS}, got query {tuple(query.shape)}, key {tuple(key.shape)}, value {tuple(value.shape)}"
         )
-    if heads % kv_heads:
-        raise ValueError(f"sliding_window_attention: {heads} query heads do not group over {kv_heads} KV heads")
+    if heads % kvh:
+        raise ValueError(f"sliding_window_attention: {heads} query heads do not group over {kvh} KV heads")
     return _SlidingWindowAttention.apply(query, key, value, int(window), float(scale), config)
 
 
 def warm_sliding_window_attention(
-    heads: int,
-    kv_heads: int,
-    head_dim: int,
-    window: int,
-    *,
-    dtype: torch.dtype,
-    device: torch.device,
-    config: LaunchConfig = DEFAULT_CONFIG,
-) -> bool:
-    """Compile the forward and every backward binary of this geometry once and wait for them; ``False``, launching
-    nothing, where :func:`supports_sliding_window_attention` refuses it. Rank-local."""
+    heads: int, kv_heads: int, head_dim: int, window: int, *,
+    dtype: torch.dtype, device: torch.device, config: LaunchConfig = DEFAULT_CONFIG,
+) -> bool:  # fmt: skip
+    """Compile forward and backward binaries for this geometry once and synchronize; returns ``False`` if unsupported."""
     seq = max(config.forward_rows, config.dv_keys, config.dk_keys, config.dq_rows)
     inputs = [
-        torch.zeros(1, count, seq, head_dim, dtype=dtype, device=device, requires_grad=True)
-        for count in (heads, kv_heads, kv_heads)
+        torch.zeros(1, c, seq, head_dim, dtype=dtype, device=device, requires_grad=True)
+        for c in (heads, kv_heads, kv_heads)
     ]
     if not supports_sliding_window_attention(*inputs, window):
         return False
