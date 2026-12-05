@@ -37,14 +37,6 @@ def _conv_mask_fp32(conv_mask: torch.Tensor | None) -> torch.Tensor | None:
     return out
 
 
-def _doc_pos_i64(doc_pos: torch.Tensor | None) -> torch.Tensor | None:
-    if doc_pos is None:
-        return None
-    if doc_pos.dtype is torch.int64 and doc_pos.is_contiguous():
-        return doc_pos
-    return doc_pos.to(torch.int64).contiguous()
-
-
 @triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
 def _short_conv_fwd_kernel(
     x_ptr,
@@ -75,9 +67,7 @@ def _short_conv_fwd_kernel(
 
     batch_base = b * seq_len * channels
     x_curr = tl.load(
-        x_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        mask=t_in[:, None] & c_in[None, :],
-        other=0.0,
+        x_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & c_in[None, :], other=0.0
     ).to(tl.float32)
 
     acc = x_curr
@@ -109,11 +99,7 @@ def _short_conv_fwd_kernel(
         acc += tl.where(valid[:, None], x_src * w_lag[None, :], 0.0)
 
     out = (acc * inv_scale).to(out_ptr.dtype.element_ty)
-    tl.store(
-        out_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        out,
-        mask=t_in[:, None] & c_in[None, :],
-    )
+    tl.store(out_ptr + batch_base + ts[:, None] * channels + cs[None, :], out, mask=t_in[:, None] & c_in[None, :])
 
 
 @triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
@@ -144,9 +130,7 @@ def _short_conv_bwd_dx_kernel(
 
     batch_base = b * seq_len * channels
     dy_curr = tl.load(
-        dy_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        mask=t_in[:, None] & c_in[None, :],
-        other=0.0,
+        dy_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & c_in[None, :], other=0.0
     ).to(tl.float32)
 
     conv_acc = tl.zeros((BT, BC), dtype=tl.float32)
@@ -172,49 +156,36 @@ def _short_conv_bwd_dx_kernel(
         conv_acc = conv_acc * m[:, None]
 
     dx = ((dy_curr + conv_acc) * inv_scale).to(dx_ptr.dtype.element_ty)
-    tl.store(
-        dx_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        dx,
-        mask=t_in[:, None] & c_in[None, :],
-    )
+    tl.store(dx_ptr + batch_base + ts[:, None] * channels + cs[None, :], dx, mask=t_in[:, None] & c_in[None, :])
 
 
-def _short_conv_param_grads(
+def _short_conv_weight_grad(
     x: torch.Tensor,
     dy: torch.Tensor,
     conv_mask: torch.Tensor | None,
     doc_pos: torch.Tensor | None,
     kernel_size: int,
     inv_scale: float,
-    need_dw: bool,
-    need_db: bool,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Deterministic FP32 weight/bias gradients (skipped completely when conv params are frozen)."""
-    batch, seq_len, channels = x.shape
-    dw = torch.zeros((channels, kernel_size), device=x.device, dtype=torch.float32) if need_dw else None
-    db = dy.float().sum(dim=(0, 1)) * inv_scale if need_db else None
-    if need_dw:
-        assert dw is not None
-        for t0 in range(0, seq_len, _DW_CHUNK_TOKENS):
-            t1 = min(t0 + _DW_CHUNK_TOKENS, seq_len)
-            dy_c = dy[:, t0:t1, :].float()
-            for lag in range(kernel_size):
-                s0 = max(t0 - lag, 0)
-                s1 = t1 - lag
-                if s1 <= s0:
-                    continue
-                # Destination indices [s0 + lag, s1 + lag) align with source indices [s0, s1).
-                d_start = (s0 + lag) - t0
-                d_end = (s1 + lag) - t0
-                x_src = x[:, s0:s1, :].float()
-                if conv_mask is not None:
-                    x_src = x_src * conv_mask[:, s0:s1, None].float()
-                dy_slice = dy_c[:, d_start:d_end, :]
-                if doc_pos is not None:
-                    reach = (doc_pos[s0 + lag : s1 + lag] >= lag).float()[None, :, None]
-                    dy_slice = dy_slice * reach
-                dw[:, kernel_size - 1 - lag] += (dy_slice * x_src).sum(dim=(0, 1)) * inv_scale
-    return dw, db
+) -> torch.Tensor:
+    """Deterministic fp32 weight gradient in conv1d's ``[C, K]`` layout, accumulated over token chunks."""
+    _, seq_len, channels = x.shape
+    dw = torch.zeros((channels, kernel_size), device=x.device, dtype=torch.float32)
+    for t0 in range(0, seq_len, _DW_CHUNK_TOKENS):
+        t1 = min(t0 + _DW_CHUNK_TOKENS, seq_len)
+        dy_c = dy[:, t0:t1, :].float()
+        for lag in range(kernel_size):
+            s0 = max(t0 - lag, 0)
+            if t1 - lag <= s0:
+                continue
+            # Destination tokens [s0 + lag, t1) read source tokens [s0, t1 - lag).
+            x_src = x[:, s0 : t1 - lag, :].float()
+            if conv_mask is not None:
+                x_src = x_src * conv_mask[:, s0 : t1 - lag, None].float()
+            dy_slice = dy_c[:, s0 + lag - t0 :, :]
+            if doc_pos is not None:
+                dy_slice = dy_slice * (doc_pos[s0 + lag : t1] >= lag).float()[None, :, None]
+            dw[:, kernel_size - 1 - lag] += (dy_slice * x_src).sum(dim=(0, 1)) * inv_scale
+    return dw
 
 
 _launch_short_conv_fwd = CachedTritonLauncher(_short_conv_fwd_kernel)
@@ -236,7 +207,7 @@ class _FusedShortConv(torch.autograd.Function):
         w_c = weight.contiguous()
         b_c = bias.contiguous() if bias is not None else None
         m_c = _conv_mask_fp32(conv_mask)
-        p_c = _doc_pos_i64(doc_pos)
+        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
         batch, seq_len, channels = x_c.shape
         kernel_size = w_c.shape[1]
@@ -275,7 +246,6 @@ class _FusedShortConv(torch.autograd.Function):
 
         ctx.save_for_backward(x_c, w_c, m_c, p_c)
         ctx.inv_scale = inv_scale
-        ctx.weight_dtype = weight.dtype
         ctx.bias_dtype = bias.dtype if bias is not None else None
         return out
 
@@ -315,13 +285,9 @@ class _FusedShortConv(torch.autograd.Function):
                 _LAUNCH_WARPS_4,
             )
 
-        need_dw = ctx.needs_input_grad[1]
-        need_db = ctx.bias_dtype is not None and ctx.needs_input_grad[2]
-        dw, db = (None, None)
-        if need_dw or need_db:
-            dw_fp32, db_fp32 = _short_conv_param_grads(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale, need_dw, need_db)
-            dw = dw_fp32.to(ctx.weight_dtype) if dw_fp32 is not None else None
-            db = db_fp32.to(ctx.bias_dtype) if db_fp32 is not None else None
+        _, need_dw, need_db = ctx.needs_input_grad[:3]
+        dw = _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale).to(w_c.dtype) if need_dw else None
+        db = (dy.float().sum(dim=(0, 1)) * ctx.inv_scale).to(ctx.bias_dtype) if need_db else None
         return dx, dw, db, None, None, None
 
 
@@ -369,9 +335,7 @@ def _dyn_short_conv_fwd_kernel(
 
     batch_base = b * seq_len * channels
     x_curr = tl.load(
-        x_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        mask=t_in[:, None] & d_in[None, :],
-        other=0.0,
+        x_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & d_in[None, :], other=0.0
     ).to(tl.float32)
 
     acc = x_curr
@@ -382,11 +346,7 @@ def _dyn_short_conv_fwd_kernel(
     dw_batch_base = b * seq_len * num_heads * K
     for lag in tl.static_range(K):
         w_stat = tl.load(sw_ptr + lag * channels + cs, mask=d_in, other=0.0).to(tl.float32)
-        w_dyn = tl.load(
-            dw_ptr + dw_batch_base + (ts * num_heads + h) * K + lag,
-            mask=t_in,
-            other=0.0,
-        ).to(tl.float32)
+        w_dyn = tl.load(dw_ptr + dw_batch_base + (ts * num_heads + h) * K + lag, mask=t_in, other=0.0).to(tl.float32)
         src_t = ts - lag
         valid = t_in & (src_t >= 0)
         if has_pos != 0:
@@ -406,11 +366,7 @@ def _dyn_short_conv_fwd_kernel(
         acc += tl.where(valid[:, None], x_src * w_eff, 0.0)
 
     out = (acc * inv_scale).to(out_ptr.dtype.element_ty)
-    tl.store(
-        out_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        out,
-        mask=t_in[:, None] & d_in[None, :],
-    )
+    tl.store(out_ptr + batch_base + ts[:, None] * channels + cs[None, :], out, mask=t_in[:, None] & d_in[None, :])
 
 
 @triton.jit(do_not_specialize=["seq_len", "num_heads", "has_mask", "has_pos"])
@@ -449,9 +405,7 @@ def _dyn_short_conv_bwd_kernel(
     dw_batch_base = b * seq_len * num_heads * K
 
     dy_curr = tl.load(
-        dy_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        mask=t_in[:, None] & d_in[None, :],
-        other=0.0,
+        dy_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & d_in[None, :], other=0.0
     ).to(tl.float32)
 
     cur_pos = tl.zeros((BT,), dtype=tl.int64)
@@ -476,11 +430,7 @@ def _dyn_short_conv_bwd_kernel(
             m_src = tl.load(mask_ptr + b * seq_len + src_t, mask=src_valid, other=0.0).to(tl.float32)
             x_src = x_src * m_src[:, None]
         ddw = tl.sum(tl.where(src_valid[:, None], dy_curr * x_src, 0.0), axis=1) * inv_scale
-        tl.store(
-            ddw_ptr + dw_batch_base + (ts * num_heads + h) * K + lag,
-            ddw.to(ddw_ptr.dtype.element_ty),
-            mask=t_in,
-        )
+        tl.store(ddw_ptr + dw_batch_base + (ts * num_heads + h) * K + lag, ddw.to(ddw_ptr.dtype.element_ty), mask=t_in)
 
         # 2. dx conv contribution from future token dst_t = t + lag
         dst_t = ts + lag
@@ -496,11 +446,9 @@ def _dyn_short_conv_bwd_kernel(
                 mask=dst_valid[:, None] & d_in[None, :],
                 other=0.0,
             ).to(tl.float32)
-        w_dyn_dst = tl.load(
-            dw_ptr + dw_batch_base + (dst_t * num_heads + h) * K + lag,
-            mask=dst_valid,
-            other=0.0,
-        ).to(tl.float32)
+        w_dyn_dst = tl.load(dw_ptr + dw_batch_base + (dst_t * num_heads + h) * K + lag, mask=dst_valid, other=0.0).to(
+            tl.float32
+        )
         w_eff_dst = w_stat[None, :] + w_dyn_dst[:, None]
         conv_acc += tl.where(dst_valid[:, None], dy_dst * w_eff_dst, 0.0)
 
@@ -509,11 +457,7 @@ def _dyn_short_conv_bwd_kernel(
         conv_acc = conv_acc * m_cur[:, None]
 
     dx = ((dy_curr + conv_acc) * inv_scale).to(dx_ptr.dtype.element_ty)
-    tl.store(
-        dx_ptr + batch_base + ts[:, None] * channels + cs[None, :],
-        dx,
-        mask=t_in[:, None] & d_in[None, :],
-    )
+    tl.store(dx_ptr + batch_base + ts[:, None] * channels + cs[None, :], dx, mask=t_in[:, None] & d_in[None, :])
 
 
 _launch_dyn_short_conv_fwd = CachedTritonLauncher(_dyn_short_conv_fwd_kernel)
@@ -535,7 +479,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         sw_c = static_weight.contiguous()
         dw_c = dynamic_weights.contiguous()
         m_c = _conv_mask_fp32(conv_mask)
-        p_c = _doc_pos_i64(doc_pos)
+        p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
 
         batch, seq_len, channels = x_c.shape
         kernel_size = sw_c.shape[0]
@@ -574,7 +518,6 @@ class _FusedDynamicShortConv(torch.autograd.Function):
 
         ctx.save_for_backward(x_c, sw_c, dw_c, m_c, p_c)
         ctx.inv_scale = inv_scale
-        ctx.static_dtype = static_weight.dtype
         return out
 
     @staticmethod
@@ -623,9 +566,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         dsw = None
         if ctx.needs_input_grad[1]:
             # static_weight is [K, C] ordered by lag directly (transpose + reverse of conv1d layout).
-            dw_conv, _ = _short_conv_param_grads(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale, True, False)
-            assert dw_conv is not None
-            dsw = dw_conv.flip(-1).transpose(0, 1).contiguous().to(ctx.static_dtype)
+            dw_conv = _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale)
+            dsw = dw_conv.flip(-1).transpose(0, 1).contiguous().to(sw_c.dtype)
         return dx, dsw, ddw, None, None, None
 
 
