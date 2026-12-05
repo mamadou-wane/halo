@@ -1,10 +1,12 @@
 """Muse Glimmer patched forwards on CUDA: fused centered (1 + w) sandwich RMSNorms with residual adds, fused weightless
-QK-norm + RoPE (and NoPE), shared-input multi-projection and gated-activation LoRA fusions, and in-place logit softcap."""
+QK-norm + RoPE (and NoPE), scoped multi-projection and gated-activation LoRA fusions, and in-place bf16/fp16 logit
+softcap."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerCausalLMOutputWithPast,
@@ -20,7 +22,12 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 )
 
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
-from halo.kernels.fused_lora import fused_gated_lora_linear, fused_lora_multi_linear
+from halo.kernels.fused_lora import (
+    fused_gated_lora_linear,
+    fused_lora_multi_linear,
+    uses_fused_lora,
+    warm_fused_lora_kernels,
+)
 from halo.kernels.muse_glimmer import (
     can_fuse_muse_norm,
     can_fuse_muse_qk_norm_rope,
@@ -31,7 +38,6 @@ from halo.kernels.muse_glimmer import (
     uses_muse_glimmer_kernels,
     warm_muse_glimmer_kernels,
 )
-from halo.models.fused_lora import extract_fused_lora_args
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -42,6 +48,7 @@ UPSTREAM_MLP_FORWARD = MuseGlimmerTextMLP.forward
 UPSTREAM_CENTERED_NORM_FORWARD = MuseGlimmerTextCenteredRMSNorm.forward
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = MuseGlimmerForConditionalGeneration.forward
 
+_LORA_FAST_DTYPES = (torch.bfloat16, torch.float16)
 _glu_by_act_type: dict[type, GluCombine | None] = {}
 
 
@@ -65,6 +72,64 @@ def _extract_plain_linear(mod: object, x: torch.Tensor) -> tuple[torch.Tensor, t
     ):
         return w, b
     return None
+
+
+def extract_fused_lora_args(
+    mod: object, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float, float] | None:
+    """Return ``(base_w, base_b, lora_a, lora_b, scaling, dropout_p)`` if ``mod`` is an eligible single-adapter CUDA
+    vanilla bf16/fp16 PEFT LoRA Linear, else ``None``."""
+    if (
+        not isinstance(mod, PeftLoraLinear)
+        or not uses_fused_lora()
+        or mod.disable_adapters
+        or mod.merged
+        or not x.is_cuda
+        or x.dtype not in _LORA_FAST_DTYPES
+        or torch.is_autocast_enabled("cuda")
+    ):
+        return None
+    active = mod.active_adapters
+    if len(active) != 1:
+        return None
+    adapter = active[0]
+    if adapter not in mod.lora_A or adapter in mod.lora_variant:
+        return None
+    base = mod.base_layer
+    if not isinstance(base, nn.Linear) or type(base).forward is not nn.Linear.forward:
+        return None
+    la_mod, lb_mod = mod.lora_A[adapter], mod.lora_B[adapter]
+    if (
+        not isinstance(la_mod, nn.Linear)
+        or not isinstance(lb_mod, nn.Linear)
+        or la_mod.bias is not None
+        or lb_mod.bias is not None
+    ):
+        return None
+    bw, bb, la, lb = base.weight, base.bias, la_mod.weight, lb_mod.weight
+    if not (
+        _is_plain_tensor(bw)
+        and (bb is None or (_is_plain_tensor(bb) and bb.dtype == x.dtype and bb.device == x.device))
+        and _is_plain_tensor(la)
+        and _is_plain_tensor(lb)
+        and bw.device == x.device
+        and la.device == x.device
+        and lb.device == x.device
+        and bw.dtype == x.dtype
+        and la.dtype == x.dtype
+        and lb.dtype == x.dtype
+    ):
+        return None
+    drop_mod = mod.lora_dropout[adapter]
+    if isinstance(drop_mod, nn.Identity):
+        p = 0.0
+    elif isinstance(drop_mod, nn.Dropout) and not drop_mod.inplace:
+        p = float(drop_mod.p) if mod.training else 0.0
+    else:
+        return None
+    if not (0.0 <= p < 1.0):
+        return None
+    return bw, bb, la, lb, float(mod.scaling[adapter]), p
 
 
 def _is_silu_act(act_fn: object) -> bool:
@@ -207,7 +272,7 @@ def _attention_forward(
 
 
 def _mlp_forward(self: MuseGlimmerTextMLP, x: torch.Tensor) -> torch.Tensor:
-    if uses_muse_glimmer_kernels() and x.is_cuda:
+    if uses_muse_glimmer_kernels() and x.is_cuda and not torch.is_autocast_enabled("cuda"):
         ga = extract_fused_lora_args(self.gate_proj, x)
         ua = extract_fused_lora_args(self.up_proj, x)
         if ga is not None and ua is not None and ga[5] == ua[5]:
@@ -253,7 +318,14 @@ def _for_conditional_generation_forward(
     tc = self.config.text_config
     mult = getattr(tc, "output_multiplier", None)
     cap = getattr(tc, "final_logit_softcapping", None)
-    if not (uses_muse_glimmer_kernels() and use_rd and mult is not None and cap is not None and cap > 0):
+    if not (
+        uses_muse_glimmer_kernels()
+        and use_rd
+        and mult is not None
+        and cap is not None
+        and cap > 0
+        and not torch.is_autocast_enabled("cuda")
+    ):
         return UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD(
             self,
             input_ids=input_ids,
@@ -288,7 +360,8 @@ def _for_conditional_generation_forward(
     )
     hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
     logits = self.lm_head(hidden_states)
-    if logits.is_cuda and logits.dtype in (torch.bfloat16, torch.float16, torch.float32):
+    # Limit in-place softcap to bf16/fp16: Liger CE mutates fp32 logits in place, which would overwrite saved `y`.
+    if logits.is_cuda and logits.dtype in _LORA_FAST_DTYPES:
         logits = fused_muse_logit_softcap(logits, mult, cap, inplace=not logits.is_leaf)
     else:
         logits = torch.tanh((logits * mult) / cap) * cap
@@ -313,22 +386,26 @@ def _warm_muse_glimmer_model(model: nn.Module) -> None:
     if sample is None:
         return
     device, dtype = sample.device, sample.dtype
+    warm_dtypes = (torch.float32, torch.bfloat16) if dtype == torch.float32 else (dtype,)
     thetas = getattr(cfg, "layer_rope_theta", None) or [1.0]
     head_dim = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
-    warm_muse_glimmer_kernels(
-        device=device,
-        dtype=dtype,
-        hidden_size=cfg.hidden_size,
-        head_dim=head_dim,
-        num_q_heads=cfg.num_attention_heads,
-        num_kv_heads=cfg.num_key_value_heads,
-        has_rope=any(bool(t) for t in thetas),
-        has_nope=any(not bool(t) for t in thetas),
-    )
-    if getattr(cfg, "intermediate_size", 0) > 0:
-        g = torch.randn((2, cfg.intermediate_size), device=device, dtype=dtype, requires_grad=True)
-        u = torch.randn((2, cfg.intermediate_size), device=device, dtype=dtype, requires_grad=True)
-        GluCombine.silu()(g, u).sum().backward()
+    for dt in warm_dtypes:
+        warm_muse_glimmer_kernels(
+            device=device,
+            dtype=dt,
+            hidden_size=cfg.hidden_size,
+            head_dim=head_dim,
+            num_q_heads=cfg.num_attention_heads,
+            num_kv_heads=cfg.num_key_value_heads,
+            has_rope=any(bool(t) for t in thetas),
+            has_nope=any(not bool(t) for t in thetas),
+        )
+        if getattr(cfg, "intermediate_size", 0) > 0:
+            g = torch.randn((2, cfg.intermediate_size), device=device, dtype=dt, requires_grad=True)
+            u = torch.randn((2, cfg.intermediate_size), device=device, dtype=dt, requires_grad=True)
+            GluCombine.silu()(g, u).sum().backward()
+        if dt in _LORA_FAST_DTYPES:
+            warm_fused_lora_kernels(device=device, dtype=dt)
 
 
 def apply_muse_glimmer_patches() -> None:

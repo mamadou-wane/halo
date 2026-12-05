@@ -125,7 +125,7 @@ changes.
 | `halo/distributed/expert_parallel/families/nemotron_h.py`, `halo/models/families/nemotron_h.py` | `agent-docs/models/nemotron-h.md`, `human-docs/cookbooks/halo-nemotron-3.5-super-cookbook.md` |
 | `halo/distributed/expert_parallel/families/qwen3_next.py` | `agent-docs/models/qwen3-next.md` |
 | `halo/distributed/expert_parallel/families/muse_spark.py`, `halo/models/families/muse_spark.py` | `agent-docs/models/muse-spark.md` |
-| `halo/models/families/muse_glimmer.py`, `halo/kernels/muse_glimmer.py` | `agent-docs/models/muse-glimmer.md`, `agent-docs/reference/configuration-reference.md`, `human-docs/environment-variables.md` |
+| `halo/models/families/muse_glimmer.py`, `halo/kernels/muse_glimmer.py`, `halo/kernels/fused_lora.py` | `agent-docs/models/muse-glimmer.md`, `agent-docs/reference/configuration-reference.md`, `human-docs/environment-variables.md` |
 | `halo/distributed/expert_parallel/families/qwen4_exp.py`, `halo/models/families/qwen4_exp/` | `agent-docs/models/qwen4_exp.md` |
 | `halo/models/external_tables.py`, `halo/model_loading/external_tables.py`, `halo/checkpoint/external_tables.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/models/qwen4_exp.md` |
 | `halo/model_loading/parallel/loader.py`, `halo/model_loading/parallel/load_rules.py`, `halo/model_loading/parallel/whole_model.py`, `halo/model_loading/model_preparation.py`, `halo/model_loading/remote_code.py` | `agent-docs/models/README.md`, `agent-docs/models/adding-a-model.md`, the affected per-family page; `agent-docs/optimization/flash-attention.md` |
@@ -196,7 +196,6 @@ changes.
 | `halo/models/attention/gpt_oss_sinks.py` | `agent-docs/models/gpt-oss.md`, `agent-docs/reference/configuration-reference.md` |
 | `torch.compile` call sites | `agent-docs/optimization/torch-compile.md` |
 | `halo/model_loading/parallel/{peft_setup,freeze_patterns}.py` | `agent-docs/optimization/peft.md` |
-| `halo/kernels/fused_lora.py`, `halo/models/fused_lora.py` | `agent-docs/optimization/peft.md`, `agent-docs/reference/configuration-reference.md`, `human-docs/environment-variables.md` |
 
 ## Callbacks
 

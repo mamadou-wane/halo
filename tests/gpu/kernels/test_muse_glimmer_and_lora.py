@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""GPU verification for Muse Glimmer fused norms, QK-norm+RoPE, logit softcap, and modular fused Philox LoRA (single,
-multi-projection, and gated-activation): fp64/fp32 parity on real Muse Glimmer 30B shapes, bitwise repeatability, Philox
-mask consistency, tiny-model LoRA parity, zero post-warmup compiles, and B300 microbenchmarks."""
+"""GPU verification for Muse Glimmer fused norms, QK-norm+RoPE (incl. TP2 Hkv=1), logit softcap, and scoped fused
+Philox4x LoRA (multi-projection and gated-activation): fp64/fp32 parity on real 30B shapes, bitwise repeatability,
+Philox mask consistency, non-trivial tiny-model logits+per-param-grad parity (fp32 Muse & bf16 Muse+LoRA), RNG-isolated
+warm-ups, zero post-warmup compiles, zero spills across all cached binaries, and B300 microbenchmarks."""
 
 from __future__ import annotations
 
@@ -15,6 +16,10 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from peft import LoraConfig, get_peft_model
+from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+    MuseGlimmerTextCenteredRMSNorm,
+    MuseGlimmerTextDecoderLayer,
+)
 
 from halo.kernels import fused_lora, muse_glimmer
 from halo.kernels.fused_lora import (
@@ -23,7 +28,6 @@ from halo.kernels.fused_lora import (
     _p4x_thresh,
     _philox4x_u32,
     fused_gated_lora_linear,
-    fused_lora_linear,
     fused_lora_multi_linear,
 )
 from halo.kernels.muse_glimmer import (
@@ -33,11 +37,15 @@ from halo.kernels.muse_glimmer import (
     fused_muse_sandwich,
 )
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
-from halo.models.fused_lora import apply_fused_lora_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, extract_fused_lora_args
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+
+_ROW_LORA_REGEX = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)"
+    r"|mlp\.(gate_proj|up_proj|down_proj))"
+)
 
 _KERNELS = (
     muse_glimmer._centered_rmsnorm_fwd_kernel,
@@ -48,8 +56,6 @@ _KERNELS = (
     muse_glimmer._qk_norm_rope_bwd_kernel,
     muse_glimmer._muse_softcap_fwd_kernel,
     muse_glimmer._muse_softcap_bwd_kernel,
-    fused_lora._philox4x_dropout_fwd_kernel,
-    fused_lora._philox4x_masked_add_kernel,
     fused_lora._multi_philox4x_dropout_fwd_kernel,
     fused_lora._multi_philox4x_masked_add_kernel,
     fused_lora._gated_act_philox4x_fwd_kernel,
@@ -123,7 +129,6 @@ def _check_norms_sandwich_and_softcap() -> str:
             )
             y.backward(g1)
             assert fro_rel_err(y, r2_ref) <= tol
-        # Logit softcap (out-of-place & in-place non-leaf)
         for inplace in (False, True):
             lg = torch.randn(512, 4099, device=dev, dtype=dtype, requires_grad=True)
             g = torch.randn_like(lg)
@@ -139,71 +144,43 @@ def _check_norms_sandwich_and_softcap() -> str:
 def _check_qk_norm_rope() -> str:
     dev = torch.device("cuda")
     worst = 0.0
-    B, S, Hq, Hkv, D = 2, 1024, 32, 2, 128
-    for has_rope in (True, False):
-        for dtype, tol in ((torch.float32, 2e-5), (torch.bfloat16, 4e-3)):
-            torch.manual_seed(20)
-            q = torch.randn(B, S, Hq * D, device=dev, dtype=dtype, requires_grad=True)
-            k = torch.randn(B, S, Hkv * D, device=dev, dtype=dtype, requires_grad=True)
-            cos = torch.randn(B, S, D, device=dev, dtype=dtype) if has_rope else None
-            sin = torch.randn(B, S, D, device=dev, dtype=dtype) if has_rope else None
-            dq_g, dk_g = (
-                torch.randn(B, Hq, S, D, device=dev, dtype=dtype),
-                torch.randn(B, Hkv, S, D, device=dev, dtype=dtype),
-            )
-            qr, kr = q.detach().double().requires_grad_(True), k.detach().double().requires_grad_(True)
-            qv, kv = qr.view(B, S, Hq, D).transpose(1, 2), kr.view(B, S, Hkv, D).transpose(1, 2)
-            qv = qv * torch.rsqrt(qv.pow(2).mean(-1, keepdim=True) + 1e-5) * 3.87
-            kv = kv * torch.rsqrt(kv.pow(2).mean(-1, keepdim=True) + 1e-5)
-            if has_rope:
-                c, s = cos.double().unsqueeze(1), sin.double().unsqueeze(1)
-                qv = qv * c + torch.cat((-qv[..., D // 2 :], qv[..., : D // 2]), dim=-1) * s
-                kv = kv * c + torch.cat((-kv[..., D // 2 :], kv[..., : D // 2]), dim=-1) * s
-            (qv * dq_g.double()).sum().add((kv * dk_g.double()).sum()).backward()
-            qo, ko = fused_muse_qk_norm_rope(q, k, cos, sin, D, 1e-5, 3.87)
-            (qo * dq_g).sum().add((ko * dk_g).sum()).backward()
-            errs = [
-                fro_rel_err(qo, qv),
-                fro_rel_err(ko, kv),
-                fro_rel_err(q.grad, qr.grad),
-                fro_rel_err(k.grad, kr.grad),
-            ]
-            assert max(errs) <= tol, f"qk_norm_rope rope={has_rope} {dtype}: {errs}"
-            worst = max(worst, max(errs))
-    return f"max_rel_err={worst:.2e} (32q/2kv d=128 RoPE+NoPE OK)"
+    for Hq, Hkv in ((32, 2), (16, 1)):  # full 30B + TP2 Hkv=1
+        B, S, D = 2, 1024, 128
+        for has_rope in (True, False):
+            for dtype, tol in ((torch.float32, 2e-5), (torch.bfloat16, 4e-3)):
+                torch.manual_seed(20)
+                q = torch.randn(B, S, Hq * D, device=dev, dtype=dtype, requires_grad=True)
+                k = torch.randn(B, S, Hkv * D, device=dev, dtype=dtype, requires_grad=True)
+                cos = torch.randn(B, S, D, device=dev, dtype=dtype) if has_rope else None
+                sin = torch.randn(B, S, D, device=dev, dtype=dtype) if has_rope else None
+                dq_g = torch.randn(B, Hq, S, D, device=dev, dtype=dtype)
+                dk_g = torch.randn(B, Hkv, S, D, device=dev, dtype=dtype)
+                qr, kr = q.detach().double().requires_grad_(True), k.detach().double().requires_grad_(True)
+                qv, kv = qr.view(B, S, Hq, D).transpose(1, 2), kr.view(B, S, Hkv, D).transpose(1, 2)
+                qv = qv * torch.rsqrt(qv.pow(2).mean(-1, keepdim=True) + 1e-5) * 3.87
+                kv = kv * torch.rsqrt(kv.pow(2).mean(-1, keepdim=True) + 1e-5)
+                if has_rope:
+                    c, s = cos.double().unsqueeze(1), sin.double().unsqueeze(1)
+                    qv = qv * c + torch.cat((-qv[..., D // 2 :], qv[..., : D // 2]), dim=-1) * s
+                    kv = kv * c + torch.cat((-kv[..., D // 2 :], kv[..., : D // 2]), dim=-1) * s
+                (qv * dq_g.double()).sum().add((kv * dk_g.double()).sum()).backward()
+                qo, ko = fused_muse_qk_norm_rope(q, k, cos, sin, D, 1e-5, 3.87)
+                (qo * dq_g).sum().add((ko * dk_g).sum()).backward()
+                errs = [
+                    fro_rel_err(qo, qv),
+                    fro_rel_err(ko, kv),
+                    fro_rel_err(q.grad, qr.grad),
+                    fro_rel_err(k.grad, kr.grad),
+                ]
+                assert max(errs) <= tol, f"qk_norm_rope Hq={Hq} Hkv={Hkv} rope={has_rope} {dtype}: {errs}"
+                worst = max(worst, max(errs))
+    return f"max_rel_err={worst:.2e} (32q/2kv & TP2 16q/1kv d=128 RoPE+NoPE OK)"
 
 
 def _check_fused_lora() -> str:
     dev, dt = torch.device("cuda"), torch.bfloat16
     worst = 0.0
-    # 1. Single fused LoRA
-    for M, K, N, R in ((2048, 6656, 19968, 64), (13, 19, 17, 8)):
-        for p in (0.0, 0.05):
-            torch.manual_seed(30)
-            x = torch.randn(M, K, device=dev, dtype=dt, requires_grad=True)
-            bw = torch.randn(N, K, device=dev, dtype=dt).mul_(0.02)
-            la = torch.randn(R, K, device=dev, dtype=dt).mul_(0.02).detach().requires_grad_(True)
-            lb = torch.randn(N, R, device=dev, dtype=dt).mul_(0.02).detach().requires_grad_(True)
-            go = torch.randn(M, N, device=dev, dtype=dt)
-            torch.manual_seed(99)
-            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-            torch.manual_seed(99)
-            out = fused_lora_linear(x, bw, None, la, lb, 2.0, p)
-            out.backward(go)
-            xr, lar, lbr = (t.detach().float().requires_grad_(True) for t in (x, la, lb))
-            xd = xr * _ref_mask_gpu(M, K, p, seed, dev) if p > 0.0 else xr
-            ref = xr @ bw.float().t() + (xd @ lar.t() @ lbr.t()) * 2.0
-            ref.backward(go.float())
-            errs = [
-                fro_rel_err(out, ref),
-                fro_rel_err(x.grad, xr.grad),
-                fro_rel_err(la.grad, lar.grad),
-                fro_rel_err(lb.grad, lbr.grad),
-            ]
-            assert max(errs) <= 6e-3, f"fused_lora M={M} K={K} N={N} p={p}: {errs}"
-            worst = max(worst, max(errs))
-
-    # 2. Multi-projection shared-input LoRA (2-way MLP & 3-way QKV + extra gate)
+    # 1. Multi-projection shared-input LoRA (2-way MLP & 3-way QKV + extra gate)
     for Ns, has_extra in (((19968, 19968), False), ((4096, 256, 256), True)):
         M, K, R, p = 1024, 6656, 64, 0.05
         torch.manual_seed(31)
@@ -224,7 +201,8 @@ def _check_fused_lora() -> str:
             p,
             extra=(ew, None) if has_extra else None,
         )
-        sum((o * g).sum() for o, g in zip(outs, gos, strict=False)).backward()
+        outs[0].add_(0.0)  # downstream in-place op must work on detached views
+        sum((o * g).sum() for o, g in zip(outs, gos, strict=True)).backward()
         xr = x.detach().float().requires_grad_(True)
         lars = [t.detach().float().requires_grad_(True) for t in las]
         lbrs = [t.detach().float().requires_grad_(True) for t in lbs]
@@ -234,17 +212,17 @@ def _check_fused_lora() -> str:
         ]
         if has_extra:
             refs.append(xr @ ew.float().t())
-        sum((r * g.float()).sum() for r, g in zip(refs, gos, strict=False)).backward()
+        sum((r * g.float()).sum() for r, g in zip(refs, gos, strict=True)).backward()
         errs = (
             [fro_rel_err(x.grad, xr.grad)]
-            + [fro_rel_err(o, r) for o, r in zip(outs, refs, strict=False)]
-            + [fro_rel_err(a.grad, ar.grad) for a, ar in zip(las, lars, strict=False)]
-            + [fro_rel_err(b.grad, br.grad) for b, br in zip(lbs, lbrs, strict=False)]
+            + [fro_rel_err(o, r) for o, r in zip(outs, refs, strict=True)]
+            + [fro_rel_err(a.grad, ar.grad) for a, ar in zip(las, lars, strict=True)]
+            + [fro_rel_err(b.grad, br.grad) for b, br in zip(lbs, lbrs, strict=True)]
         )
         assert max(errs) <= 6e-3, f"multi_lora Ns={Ns}: {errs}"
         worst = max(worst, max(errs))
 
-    # 3. Fused GatedAct (SwiGLU 19968->6656 & SigMul 4096->6656) + LoRA
+    # 2. Fused GatedAct (SwiGLU 19968->6656 & SigMul 4096->6656) + LoRA
     for K, is_swi in ((19968, True), (4096, False)):
         M, N, R = 1024, 6656, 64
         for p in (0.0, 0.05):
@@ -259,6 +237,7 @@ def _check_fused_lora() -> str:
             seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
             torch.manual_seed(102)
             out = fused_gated_lora_linear(a, b, bw, None, la, lb, 2.0, p, is_swiglu=is_swi)
+            out.add_(0.0)
             out.backward(go)
             ar, br, lar, lbr = (t.detach().float().requires_grad_(True) for t in (a, b, la, lb))
             act = (F.silu(ar) if is_swi else torch.sigmoid(ar)) * br
@@ -274,72 +253,160 @@ def _check_fused_lora() -> str:
             ]
             assert max(errs) <= 6e-3, f"gated_lora swi={is_swi} p={p}: {errs}"
             worst = max(worst, max(errs))
-    return f"max_rel_err={worst:.2e} (single, 2/3-way multi, SwiGLU+SigMul gated LoRA OK)"
+    return f"max_rel_err={worst:.2e} (2/3-way multi & SwiGLU/SigMul gated LoRA + detached-view inplace OK)"
+
+
+def _build_tiny_muse_lora(dtype: torch.dtype, lora_dropout: float) -> torch.nn.Module:
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=dtype).train()
+    model = get_peft_model(
+        model, LoraConfig(r=8, lora_alpha=16, lora_dropout=lora_dropout, target_modules=_ROW_LORA_REGEX)
+    )
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                p.data = p.data.to(dtype)
+                if "lora_B" in name:
+                    p.copy_(torch.randn_like(p) * 0.3)
+        for mod in model.modules():
+            if isinstance(mod, MuseGlimmerTextCenteredRMSNorm):
+                mod.weight.copy_(torch.randn_like(mod.weight) * 0.3)
+    return model
 
 
 def _check_tiny_model_and_warmup() -> str:
     apply_muse_glimmer_patches()
-    apply_fused_lora_patches()
-    torch.manual_seed(0)
-    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.bfloat16).train()
-    base = get_peft_model(
-        base,
-        LoraConfig(
-            r=16,
-            lora_alpha=32,
-            lora_dropout=0.0,
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        ),
-    )
-    ref = copy.deepcopy(base)
-    finalize_loaded_model(base)
+    dev = torch.device("cuda")
+
+    # 1. Non-trivial fp32 Muse-kernels leg (logits + every trainable param grad within 2e-4)
+    # Warming an fp32 model must also warm bf16 (fp32_non_ep_params path) without perturbing RNG.
+    m32 = _build_tiny_muse_lora(torch.float32, 0.0)
+    r32 = copy.deepcopy(m32)
+    cpu_rng = torch.get_rng_state().clone()
+    cuda_rng = torch.cuda.get_rng_state().clone()
+    finalize_loaded_model(m32)
+    assert torch.equal(torch.get_rng_state(), cpu_rng), "fp32 warm-up perturbed CPU RNG"
+    assert torch.equal(torch.cuda.get_rng_state(), cuda_rng), "fp32 warm-up perturbed CUDA RNG"
     before = _compile_counts()
+    ids32 = torch.randint(0, 256, (2, 32), device=dev)
+    o32_f = m32(input_ids=ids32, labels=ids32)
+    o32_f.loss.backward()
+    with patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0", "HALO_FUSED_LORA": "0"}):
+        o32_e = r32(input_ids=ids32, labels=ids32)
+        o32_e.loss.backward()
+    max_fp32_logit = fro_rel_err(o32_f.logits, o32_e.logits)
+    max_fp32_grad = 0.0
+    for (n, pf), (_, pe) in zip(m32.named_parameters(), r32.named_parameters(), strict=True):
+        if pf.requires_grad:
+            err = fro_rel_err(pf.grad, pe.grad)
+            assert err <= 2e-4, f"fp32 grad mismatch on {n}: {err}"
+            max_fp32_grad = max(max_fp32_grad, err)
+    assert max_fp32_logit <= 2e-4, f"fp32 logits mismatch: {max_fp32_logit}"
+
+    # 2. Full bf16 Muse + fused LoRA leg: verify all 7 adapted projections enter fused LoRA + RNG-isolated warm-up
+    base = copy.deepcopy(m32).to(torch.bfloat16)
+    base.zero_grad(set_to_none=True)
+    ref = copy.deepcopy(base)
+    layers = [m for m in base.modules() if isinstance(m, MuseGlimmerTextDecoderLayer)]
+    assert layers
+    dummy = torch.empty((2, 4, layers[0].hidden_size), device=dev, dtype=torch.bfloat16)
+    for layer in layers:
+        for proj in (
+            layer.self_attn.q_proj,
+            layer.self_attn.k_proj,
+            layer.self_attn.v_proj,
+            layer.self_attn.o_proj,
+            layer.mlp.gate_proj,
+            layer.mlp.up_proj,
+            layer.mlp.down_proj,
+        ):
+            assert extract_fused_lora_args(proj, dummy) is not None
+        assert extract_fused_lora_args(layer.self_attn.gate_proj, dummy) is None
+
+    cpu_rng = torch.get_rng_state().clone()
+    cuda_rng = torch.cuda.get_rng_state().clone()
+    finalize_loaded_model(base)
+    assert torch.equal(torch.get_rng_state(), cpu_rng), "bf16 warm-up perturbed CPU RNG"
+    assert torch.equal(torch.cuda.get_rng_state(), cuda_rng), "bf16 warm-up perturbed CUDA RNG"
+
+    # 2a. Single decoder layer bf16 fused LoRA vs eager bf16 anchored to fp32 (all 7 adapted projections)
+    l32 = copy.deepcopy(next(m for m in r32.modules() if isinstance(m, MuseGlimmerTextDecoderLayer))).float()
+    lbf = copy.deepcopy(l32).to(torch.bfloat16)
+    lbf_e = copy.deepcopy(lbf)
+    h_in = torch.randn(2, 32, l32.hidden_size, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    h_in_e = h_in.detach().clone().requires_grad_(True)
+    h32 = h_in.detach().float().requires_grad_(True)
+    cos32 = torch.ones(2, 32, l32.self_attn.head_dim, device=dev, dtype=torch.float32)
+    sin32 = torch.zeros(2, 32, l32.self_attn.head_dim, device=dev, dtype=torch.float32)
+    cos_b, sin_b = cos32.to(torch.bfloat16), sin32.to(torch.bfloat16)
+    g_l = torch.randn_like(h_in)
+    with patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0", "HALO_FUSED_LORA": "0"}):
+        y32 = l32(h32, position_embeddings=(cos32, sin32))
+        y32.backward(g_l.float())
+        ybf_e = lbf_e(h_in_e, position_embeddings=(cos_b, sin_b))
+        ybf_e.backward(g_l)
+    ybf = lbf(h_in, position_embeddings=(cos_b, sin_b))
+    ybf.backward(g_l)
+    layer_out_err = fro_rel_err(ybf, y32)
+    assert layer_out_err <= 1.5e-2, f"1-layer bf16+LoRA out err: {layer_out_err}"
+    layer_grad_err = 0.0
+    for (n, pf), (_, pe), (_, p32) in zip(
+        lbf.named_parameters(), lbf_e.named_parameters(), l32.named_parameters(), strict=True
+    ):
+        if pf.requires_grad:
+            fe, ee = fro_rel_err(pf.grad, p32.grad), fro_rel_err(pe.grad, p32.grad)
+            assert fe <= max(1.5 * ee, 1.5e-2), f"1-layer bf16+LoRA grad on {n}: fused={fe:.4f} eager={ee:.4f}"
+            layer_grad_err = max(layer_grad_err, fe)
+
+    # 2b. Full 8-layer bf16 fused vs eager anchored to fp32 ground truth (plus multi-seq 32/64 zero-compile check)
+    max_bf16_logit = max_bf16_grad = 0.0
     for seq in (32, 64):
-        ids = torch.randint(0, 256, (2, seq), device="cuda")
+        ids = ids32 if seq == 32 else torch.randint(0, 256, (2, seq), device=dev)
         out_f = base(input_ids=ids, labels=ids)
         out_f.loss.backward()
         with patch.dict(os.environ, {"HALO_MUSE_GLIMMER_KERNELS": "0", "HALO_FUSED_LORA": "0"}):
             out_e = ref(input_ids=ids, labels=ids)
             out_e.loss.backward()
-        assert abs(out_f.loss.item() - out_e.loss.item()) / max(abs(out_e.loss.item()), 1e-6) < 5e-3
+        if seq == 32:
+            e_logit = fro_rel_err(out_e.logits, o32_e.logits)
+            f_logit = fro_rel_err(out_f.logits, o32_e.logits)
+            max_bf16_logit = f_logit
+            assert f_logit <= max(1.5 * e_logit, 2e-2), f"bf16 logits vs fp32: fused={f_logit:.4f} eager={e_logit:.4f}"
+            for (n, pf), (_, pe), (_, p32) in zip(
+                base.named_parameters(), ref.named_parameters(), r32.named_parameters(), strict=True
+            ):
+                if pf.requires_grad:
+                    fe = fro_rel_err(pf.grad, p32.grad)
+                    ee = fro_rel_err(pe.grad, p32.grad)
+                    assert fe <= max(2.0 * ee, 2e-2), f"bf16 grad vs fp32 on {n}: fused={fe:.4f} eager={ee:.4f}"
+                    max_bf16_grad = max(max_bf16_grad, fe)
+        assert abs(out_f.loss.item() - out_e.loss.item()) / max(abs(out_e.loss.item()), 1e-6) < 1e-2
         base.zero_grad(set_to_none=True)
         ref.zero_grad(set_to_none=True)
-    # Also verify dropout=0.05 triggers zero post-warmup compiles
-    base_d = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.bfloat16).train()
-    base_d = get_peft_model(
-        base_d,
-        LoraConfig(
-            r=16,
-            lora_alpha=32,
-            lora_dropout=0.05,
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        ),
-    )
-    ids = torch.randint(0, 256, (2, 48), device="cuda")
-    base_d(input_ids=ids, labels=ids).loss.backward()
-    # Cross-model modularity: fused PEFT LoRA fast path on an independent Qwen3 LoRA model
-    qwen = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"]).to(device="cuda", dtype=torch.bfloat16).train()
-    qwen = get_peft_model(
-        qwen,
-        LoraConfig(
-            r=8,
-            lora_alpha=16,
-            lora_dropout=0.0,
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        ),
-    )
-    qwen_ref = copy.deepcopy(qwen)
-    q_ids = torch.randint(0, 256, (2, 32), device="cuda")
-    q_out = qwen(input_ids=q_ids, labels=q_ids)
-    q_out.loss.backward()
-    with patch.dict(os.environ, {"HALO_FUSED_LORA": "0"}):
-        q_ref_out = qwen_ref(input_ids=q_ids, labels=q_ids)
-        q_ref_out.loss.backward()
-    assert abs(q_out.loss.item() - q_ref_out.loss.item()) / max(abs(q_ref_out.loss.item()), 1e-6) < 5e-3
+
+    # 3. Dropout=0.05 (bf16 adapters) + TP2 Hkv=1 (RoPE & NoPE) must trigger 0 post-warmup compiles
+    base_d = _build_tiny_muse_lora(torch.bfloat16, 0.05)
+    ids_d = torch.randint(0, 256, (2, 48), device=dev)
+    base_d(input_ids=ids_d, labels=ids_d).loss.backward()
+    hd = layers[0].self_attn.head_dim
+    hq_tp = max(1, layers[0].self_attn.config.num_attention_heads // 2)
+    q_tp = torch.randn(2, 16, hq_tp * hd, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k_tp = torch.randn(2, 16, 1 * hd, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    c_tp = torch.ones(2, 16, hd, device=dev, dtype=torch.bfloat16)
+    s_tp = torch.zeros(2, 16, hd, device=dev, dtype=torch.bfloat16)
+    for cos_arg, sin_arg in ((c_tp, s_tp), (None, None)):
+        qo, ko = fused_muse_qk_norm_rope(q_tp, k_tp, cos_arg, sin_arg, hd, 1e-5, 3.87)
+        (qo.sum() + ko.sum()).backward()
+
     after = _compile_counts()
     delta = {k: after[k] - before[k] for k in before if after[k] != before[k]}
     assert not delta, f"post-warmup compiles: {delta}"
-    return f"tiny Muse+Qwen3 LoRA parity OK (p=0 & p=0.05), 0 post-warmup compiles ({sum(after.values())} warmed binaries)"
+    return (
+        f"fp32 logit/grad={max_fp32_logit:.1e}/{max_fp32_grad:.1e}, "
+        f"1L bf16+LoRA out/grad={layer_out_err:.2e}/{layer_grad_err:.2e}, "
+        f"8L bf16 vs fp32={max_bf16_logit:.2e}/{max_bf16_grad:.2e}, "
+        f"RNG bitwise OK, 0 post-warmup compiles ({sum(after.values())} binaries)"
+    )
 
 
 def _bench_8k_microbench() -> str:
@@ -391,16 +458,21 @@ def _bench_8k_microbench() -> str:
         )(F.silu(mg) * mu)
     )
 
-    msg = f"8k fwd+bwd: sandwich {t_se:.2f}->{t_sf:.2f}ms ({t_se / t_sf:.2f}x), swiglu+down_lora {t_de:.2f}->{t_df:.2f}ms ({t_de / t_df:.2f}x)"
-    print(f"[bench] {msg}", flush=True)
     dev_idx = torch.cuda.current_device()
+    total_bins = 0
     for k in _KERNELS:
         for b in k.device_caches[dev_idx][0].values():
+            total_bins += 1
             print(
                 f"[kernel] {k.__name__:36s} regs={b.n_regs:3d} spills={b.n_spills:3d} smem={b.metadata.shared:6d}",
                 flush=True,
             )
-            break
+            assert b.n_spills == 0, f"spills={b.n_spills} in {k.__name__}"
+    msg = (
+        f"8k fwd+bwd: sandwich {t_se:.2f}->{t_sf:.2f}ms ({t_se / t_sf:.2f}x), "
+        f"swiglu+down_lora {t_de:.2f}->{t_df:.2f}ms ({t_de / t_df:.2f}x), 0 spills across all {total_bins} binaries"
+    )
+    print(f"[bench] {msg}", flush=True)
     return msg
 
 
@@ -409,9 +481,9 @@ def run(_ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "centered_rmsnorm_sandwich_and_softcap_parity", _check_norms_sandwich_and_softcap)
     record_check(checks, "qk_norm_rope_and_nope_fp64_parity", _check_qk_norm_rope)
-    record_check(checks, "fused_lora_single_multi_and_gated_parity", _check_fused_lora)
-    record_check(checks, "tiny_muse_glimmer_lora_and_zero_compiles", _check_tiny_model_and_warmup)
-    record_check(checks, "b300_8k_microbench", _bench_8k_microbench)
+    record_check(checks, "fused_lora_multi_and_gated_parity", _check_fused_lora)
+    record_check(checks, "tiny_muse_glimmer_lora_parity_rng_and_zero_compiles", _check_tiny_model_and_warmup)
+    record_check(checks, "b300_8k_microbench_and_zero_spills", _bench_8k_microbench)
     return {"checks": checks}
 
 

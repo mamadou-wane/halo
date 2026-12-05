@@ -170,56 +170,37 @@ def _sandwich_centered_fwd_kernel(
     tl.store(h_ptr + row * stride_h + cols, (res2 * rpre * wpre).to(a_raw.dtype), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_steps"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _sandwich_centered_bwd_kernel(
-    attn_ptr, res2_ptr, wp_ptr, wpre_ptr, rp_ptr, rpre_ptr, dr2_ptr, dh_ptr,
-    dres_ptr, dattn_ptr, pdwp_ptr, pdwpre_ptr, n_rows, n_steps, D,
-    stride_a, stride_r2, stride_dr2, stride_dh, stride_dr, stride_da,
-    HAS_DR2: tl.constexpr, HAS_DH: tl.constexpr, COMPUTE_DWP: tl.constexpr, COMPUTE_DWPRE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    attn_ptr, res2_ptr, wp_ptr, wpre_ptr, rp_ptr, rpre_ptr, dr2_ptr, dh_ptr, dres_ptr, dattn_ptr,
+    n_rows, D, stride_a, stride_r2, stride_dr2, stride_dh, stride_dr, stride_da,
+    HAS_DR2: tl.constexpr, HAS_DH: tl.constexpr, BLOCK_D: tl.constexpr,
 ):  # fmt: skip
-    pid = tl.program_id(0)
-    grid = tl.num_programs(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_D)
     mask = cols < D
     wp = 1.0 + tl.load(wp_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     wpre = 1.0 + tl.load(wpre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    if COMPUTE_DWP:
-        acc_dwp = tl.zeros([BLOCK_D], dtype=tl.float32)
-    if COMPUTE_DWPRE:
-        acc_dwpre = tl.zeros([BLOCK_D], dtype=tl.float32)
-    for step in range(0, n_steps):
-        r = pid + step * grid
-        if r < n_rows:
-            row = r.to(tl.int64)
-            dres2_tot = (
-                tl.load(dr2_ptr + row * stride_dr2 + cols, mask=mask, other=0.0).to(tl.float32)
-                if HAS_DR2
-                else tl.zeros([BLOCK_D], dtype=tl.float32)
-            )
-            if HAS_DH:
-                res2 = tl.load(res2_ptr + row * stride_r2 + cols, mask=mask, other=0.0).to(tl.float32)
-                dh = tl.load(dh_ptr + row * stride_dh + cols, mask=mask, other=0.0).to(tl.float32)
-                rpre = tl.load(rpre_ptr + row)
-                if COMPUTE_DWPRE:
-                    acc_dwpre += dh * (res2 * rpre)
-                s_pre = dh * wpre
-                c_pre = tl.sum(s_pre * res2, axis=0) / D
-                dres2_tot = dres2_tot + rpre * (s_pre - res2 * (rpre * rpre * c_pre))
-            a_raw = tl.load(attn_ptr + row * stride_a + cols, mask=mask, other=0.0)
-            tl.store(dres_ptr + row * stride_dr + cols, dres2_tot.to(a_raw.dtype), mask=mask)
-            a = a_raw.to(tl.float32)
-            rp = tl.load(rp_ptr + row)
-            if COMPUTE_DWP:
-                acc_dwp += dres2_tot * (a * rp)
-            s_p = dres2_tot * wp
-            c_p = tl.sum(s_p * a, axis=0) / D
-            da = rp * (s_p - a * (rp * rp * c_p))
-            tl.store(dattn_ptr + row * stride_da + cols, da.to(a_raw.dtype), mask=mask)
-    if COMPUTE_DWP:
-        tl.store(pdwp_ptr + pid.to(tl.int64) * D + cols, acc_dwp, mask=mask)
-    if COMPUTE_DWPRE:
-        tl.store(pdwpre_ptr + pid.to(tl.int64) * D + cols, acc_dwpre, mask=mask)
+    dres2_tot = (
+        tl.load(dr2_ptr + row * stride_dr2 + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_DR2
+        else tl.zeros([BLOCK_D], dtype=tl.float32)
+    )
+    if HAS_DH:
+        res2 = tl.load(res2_ptr + row * stride_r2 + cols, mask=mask, other=0.0).to(tl.float32)
+        dh = tl.load(dh_ptr + row * stride_dh + cols, mask=mask, other=0.0).to(tl.float32)
+        rpre = tl.load(rpre_ptr + row)
+        s_pre = dh * wpre
+        c_pre = tl.sum(s_pre * res2, axis=0) / D
+        dres2_tot = dres2_tot + rpre * (s_pre - res2 * (rpre * rpre * c_pre))
+    a_raw = tl.load(attn_ptr + row * stride_a + cols, mask=mask, other=0.0)
+    tl.store(dres_ptr + row * stride_dr + cols, dres2_tot.to(a_raw.dtype), mask=mask)
+    a = a_raw.to(tl.float32)
+    rp = tl.load(rp_ptr + row)
+    s_p = dres2_tot * wp
+    c_p = tl.sum(s_p * a, axis=0) / D
+    da = rp * (s_p - a * (rp * rp * c_p))
+    tl.store(dattn_ptr + row * stride_da + cols, da.to(a_raw.dtype), mask=mask)
 
 
 class _FusedCenteredSandwich(torch.autograd.Function):
@@ -268,21 +249,40 @@ class _FusedCenteredSandwich(torch.autograd.Function):
         dwp = dwpre = None
         block_d = triton.next_power_of_2(D)
         if n_rows > 0 and (has_dr2 or has_dh):
-            grid = _sm_grid(n_rows, a2d.device) if (c_dwp or c_dwpre) else n_rows
-            n_steps = triton.cdiv(n_rows, grid)
-            pdwp = torch.empty((grid, D), device=a2d.device, dtype=torch.float32) if c_dwp else a2d
-            pdwpre = torch.empty((grid, D), device=a2d.device, dtype=torch.float32) if c_dwpre else a2d
-            _sandwich_centered_bwd_kernel[(grid,)](
-                a2d, res2, w_post, w_pre, rp, rpre, dr2, dh, dres, dattn, pdwp, pdwpre,
-                n_rows, n_steps, D, a2d.stride(0), res2.stride(0), dr2.stride(0) if has_dr2 else 0,
-                dh.stride(0) if has_dh else 0, dres.stride(0), dattn.stride(0),
-                HAS_DR2=has_dr2, HAS_DH=has_dh, COMPUTE_DWP=c_dwp, COMPUTE_DWPRE=c_dwpre,
-                BLOCK_D=block_d, num_warps=_norm_warps(block_d, heavy=True),
-            )  # fmt: skip
-            if c_dwp:
-                dwp = pdwp.sum(dim=0).to(w_post.dtype)
-            if c_dwpre:
-                dwpre = pdwpre.sum(dim=0).to(w_pre.dtype)
+            if c_dwp or c_dwpre:
+                # Full-FT weight-grad path: reuse the 0-spill single-norm backward twice instead of holding two
+                # BLOCK_D=8192 fp32 accumulators simultaneously in registers.
+                grid = _sm_grid(n_rows, a2d.device)
+                n_steps = triton.cdiv(n_rows, grid)
+                nw = _norm_warps(block_d, heavy=True)
+                if has_dh:
+                    pdwpre = torch.empty((grid, D), device=a2d.device, dtype=torch.float32) if c_dwpre else a2d
+                    _centered_rmsnorm_bwd_kernel[(grid,)](
+                        res2, w_pre, rpre, dh, dres, pdwpre, n_rows, n_steps, D,
+                        res2.stride(0), dh.stride(0), dres.stride(0),
+                        COMPUTE_DW=c_dwpre, BLOCK_D=block_d, num_warps=nw,
+                    )  # fmt: skip
+                    if c_dwpre:
+                        dwpre = pdwpre.sum(dim=0).to(w_pre.dtype)
+                    if has_dr2:
+                        dres.add_(dr2)
+                else:
+                    dres.copy_(dr2)
+                pdwp = torch.empty((grid, D), device=a2d.device, dtype=torch.float32) if c_dwp else a2d
+                _centered_rmsnorm_bwd_kernel[(grid,)](
+                    a2d, w_post, rp, dres, dattn, pdwp, n_rows, n_steps, D,
+                    a2d.stride(0), dres.stride(0), dattn.stride(0),
+                    COMPUTE_DW=c_dwp, BLOCK_D=block_d, num_warps=nw,
+                )  # fmt: skip
+                if c_dwp:
+                    dwp = pdwp.sum(dim=0).to(w_post.dtype)
+            else:
+                _sandwich_centered_bwd_kernel[(n_rows,)](
+                    a2d, res2, w_post, w_pre, rp, rpre, dr2, dh, dres, dattn,
+                    n_rows, D, a2d.stride(0), res2.stride(0), dr2.stride(0) if has_dr2 else 0,
+                    dh.stride(0) if has_dh else 0, dres.stride(0), dattn.stride(0),
+                    HAS_DR2=has_dr2, HAS_DH=has_dh, BLOCK_D=block_d, num_warps=_norm_warps(block_d, heavy=True),
+                )  # fmt: skip
         else:
             dres.zero_()
             dattn.zero_()
@@ -300,7 +300,7 @@ class _FusedCenteredSandwich(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["B", "S", "sq_t", "sk_t", "cs_b", "cs_s", "eps", "qk_scale"])
+@triton.jit(do_not_specialize=["B", "S", "Hq", "Hkv", "q_blocks", "sq_t", "sk_t", "cs_b", "cs_s", "eps", "qk_scale"])
 def _qk_norm_rope_fwd_kernel(
     q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr, rq_ptr, rk_ptr,
     B, S, Hq, Hkv, q_blocks, sq_t, sk_t, cs_b, cs_s, eps, qk_scale,
@@ -345,7 +345,24 @@ def _qk_norm_rope_fwd_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["B", "S", "sq_t", "sk_t", "dqb", "dqh", "dqs", "dkb", "dkh", "dks", "cs_b", "cs_s", "qk_scale"]
+    do_not_specialize=[
+        "B",
+        "S",
+        "Hq",
+        "Hkv",
+        "q_blocks",
+        "sq_t",
+        "sk_t",
+        "dqb",
+        "dqh",
+        "dqs",
+        "dkb",
+        "dkh",
+        "dks",
+        "cs_b",
+        "cs_s",
+        "qk_scale",
+    ]
 )
 def _qk_norm_rope_bwd_kernel(
     q_ptr, k_ptr, cos_ptr, sin_ptr, rq_ptr, rk_ptr, dq_ptr, dk_ptr, dqi_ptr, dki_ptr,
@@ -556,6 +573,7 @@ def can_fuse_muse_norm(x: torch.Tensor, D: int) -> bool:
     return (
         uses_muse_glimmer_kernels()
         and x.is_cuda
+        and not torch.is_autocast_enabled("cuda")
         and 0 < D <= _MAX_NORM_HIDDEN
         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
     )
@@ -565,6 +583,7 @@ def can_fuse_muse_qk_norm_rope(q: torch.Tensor, head_dim: int) -> bool:
     return (
         uses_muse_glimmer_kernels()
         and q.is_cuda
+        and not torch.is_autocast_enabled("cuda")
         and head_dim >= 2
         and (head_dim & (head_dim - 1)) == 0
         and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
@@ -628,5 +647,6 @@ def warm_muse_glimmer_kernels(
                     q, k, cos if use_r else None, sin if use_r else None, head_dim, 1e-5, 3.87
                 )
                 (qo.sum() + ko.sum()).backward()
-    lg = torch.randn((2, 32), device=device, dtype=dtype, requires_grad=True)
-    fused_muse_logit_softcap(lg, 0.2, 20.0, inplace=False).sum().backward()
+    if dtype in (torch.bfloat16, torch.float16):
+        lg = torch.randn((2, 32), device=device, dtype=dtype, requires_grad=True)
+        fused_muse_logit_softcap(lg, 0.2, 20.0, inplace=False).sum().backward()

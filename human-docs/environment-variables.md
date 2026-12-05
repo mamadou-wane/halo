@@ -84,7 +84,7 @@ the default.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
-  - `HALO_FUSED_LORA=0`: the fused PEFT LoRA fast path.
+  - `HALO_FUSED_LORA=0`: Muse Glimmer's fused LoRA multi-projection and gated-activation kernels.
   - `HALO_MUSE_GLIMMER_KERNELS=0`: the fused Muse Glimmer norms, QK-norm/RoPE and SwiGLU kernels.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.

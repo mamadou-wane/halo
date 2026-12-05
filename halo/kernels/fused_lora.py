@@ -1,6 +1,6 @@
-"""Modular fused LoRA linear fast paths: 4-contiguous-block stateless Philox4x dropout (128-bit coalesced, zero bool-mask
-HBM traffic), in-place ``addmm_`` epilogues, shared-input multi-projection LoRA (2/3-way single-read dropout and fused
-``dx`` accumulation), and fused gated-activation (SwiGLU / sigmoid-gate) + LoRA dropout."""
+"""Fused LoRA linear kernels for Muse Glimmer: 4-contiguous-block 128-bit coalesced stateless Philox4x32-10 dropout
+(zero bool-mask HBM traffic), in-place ``addmm_`` epilogues, shared-input 2/3-way multi-projection LoRA (single read
+of ``x`` and fused ``dx`` accumulation), and fused gated-activation (SwiGLU / sigmoid-gate) + LoRA dropout."""
 
 from __future__ import annotations
 
@@ -31,36 +31,6 @@ def _p4x_thresh(p_thresh_f32):
 @triton.jit
 def _o(base, lane, c: tl.constexpr, BLOCK: tl.constexpr):
     return tl.max_contiguous(tl.multiple_of(base + c * BLOCK + lane, 8), BLOCK)
-
-
-@triton.jit
-def _drop_c(
-    x_ptr, out_ptr, r, base, lane, tail, t, inv_keep, c: tl.constexpr, BLOCK: tl.constexpr, FULL: tl.constexpr
-):
-    o = _o(base, lane, c, BLOCK)
-    if FULL:
-        x = tl.load(x_ptr + o)
-        tl.store(out_ptr + o, tl.where(r.to(tl.uint32) >= t, x.to(tl.float32) * inv_keep, 0.0).to(x.dtype))
-    else:
-        m = (c * BLOCK + lane) < tail
-        x = tl.load(x_ptr + o, mask=m, other=0.0)
-        tl.store(out_ptr + o, tl.where(r.to(tl.uint32) >= t, x.to(tl.float32) * inv_keep, 0.0).to(x.dtype), mask=m)
-
-
-@triton.jit
-def _madd_c(
-    dx_ptr, dl_ptr, r, base, lane, tail, t, inv_keep, c: tl.constexpr, BLOCK: tl.constexpr, FULL: tl.constexpr
-):
-    o = _o(base, lane, c, BLOCK)
-    if FULL:
-        dx, dl = tl.load(dx_ptr + o), tl.load(dl_ptr + o)
-        out = dx.to(tl.float32) + tl.where(r.to(tl.uint32) >= t, dl.to(tl.float32) * inv_keep, 0.0)
-        tl.store(dx_ptr + o, out.to(dx.dtype))
-    else:
-        m = (c * BLOCK + lane) < tail
-        dx, dl = tl.load(dx_ptr + o, mask=m, other=0.0), tl.load(dl_ptr + o, mask=m, other=0.0)
-        out = dx.to(tl.float32) + tl.where(r.to(tl.uint32) >= t, dl.to(tl.float32) * inv_keep, 0.0)
-        tl.store(dx_ptr + o, out.to(dx.dtype), mask=m)
 
 
 @triton.jit
@@ -150,44 +120,6 @@ def _gact_b_c(ap, bp, dxbp, dxlp, dap, dbp, r, base, lane, tail, t, ik, c: tl.co
     else:
         tl.store(dap + o, da, mask=m)
         tl.store(dbp + o, db, mask=m)
-
-
-@triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "seed"])
-def _philox4x_dropout_fwd_kernel(x_ptr, out_ptr, n_full, tail, p_thresh_f32, inv_keep, seed, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    lane = tl.arange(0, BLOCK)
-    base = pid * (4 * BLOCK)
-    r0, r1, r2, r3 = _philox4x_u32(seed, pid, lane, BLOCK)
-    t = _p4x_thresh(p_thresh_f32)
-    if pid < n_full:
-        _drop_c(x_ptr, out_ptr, r0, base, lane, tail, t, inv_keep, 0, BLOCK, True)
-        _drop_c(x_ptr, out_ptr, r1, base, lane, tail, t, inv_keep, 1, BLOCK, True)
-        _drop_c(x_ptr, out_ptr, r2, base, lane, tail, t, inv_keep, 2, BLOCK, True)
-        _drop_c(x_ptr, out_ptr, r3, base, lane, tail, t, inv_keep, 3, BLOCK, True)
-    else:
-        _drop_c(x_ptr, out_ptr, r0, base, lane, tail, t, inv_keep, 0, BLOCK, False)
-        _drop_c(x_ptr, out_ptr, r1, base, lane, tail, t, inv_keep, 1, BLOCK, False)
-        _drop_c(x_ptr, out_ptr, r2, base, lane, tail, t, inv_keep, 2, BLOCK, False)
-        _drop_c(x_ptr, out_ptr, r3, base, lane, tail, t, inv_keep, 3, BLOCK, False)
-
-
-@triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "seed"])
-def _philox4x_masked_add_kernel(dx_ptr, dxl_ptr, n_full, tail, p_thresh_f32, inv_keep, seed, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    lane = tl.arange(0, BLOCK)
-    base = pid * (4 * BLOCK)
-    r0, r1, r2, r3 = _philox4x_u32(seed, pid, lane, BLOCK)
-    t = _p4x_thresh(p_thresh_f32)
-    if pid < n_full:
-        _madd_c(dx_ptr, dxl_ptr, r0, base, lane, tail, t, inv_keep, 0, BLOCK, True)
-        _madd_c(dx_ptr, dxl_ptr, r1, base, lane, tail, t, inv_keep, 1, BLOCK, True)
-        _madd_c(dx_ptr, dxl_ptr, r2, base, lane, tail, t, inv_keep, 2, BLOCK, True)
-        _madd_c(dx_ptr, dxl_ptr, r3, base, lane, tail, t, inv_keep, 3, BLOCK, True)
-    else:
-        _madd_c(dx_ptr, dxl_ptr, r0, base, lane, tail, t, inv_keep, 0, BLOCK, False)
-        _madd_c(dx_ptr, dxl_ptr, r1, base, lane, tail, t, inv_keep, 1, BLOCK, False)
-        _madd_c(dx_ptr, dxl_ptr, r2, base, lane, tail, t, inv_keep, 2, BLOCK, False)
-        _madd_c(dx_ptr, dxl_ptr, r3, base, lane, tail, t, inv_keep, 3, BLOCK, False)
 
 
 @triton.jit(do_not_specialize=["n_full", "tail", "p_thresh_f32", "inv_keep", "s0", "s1", "s2"])
@@ -308,60 +240,6 @@ def _lora_bwd_parts(dout, x_drop, h, lb, scaling: float, need_la: bool, need_lb:
     return dh, dla, dlb
 
 
-class _FusedLoraLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, base_w, base_b, lora_a, lora_b, scaling: float, dropout_p: float) -> torch.Tensor:
-        shape = x.shape
-        x2d = _contig2d(x, shape[-1])
-        N, M = base_w.shape[0], x2d.shape[0]
-        if M == 0:
-            out = torch.empty((0, N), device=x.device, dtype=x.dtype)
-            x_drop, h, seed = x2d, torch.empty((0, lora_a.shape[0]), device=x.device, dtype=x.dtype), 0
-        else:
-            if dropout_p > 0.0:
-                seed, x_drop = _draw_seed(), torch.empty_like(x2d)
-                grid, nf, tail = _split4(x2d.numel())
-                _philox4x_dropout_fwd_kernel[grid](
-                    x2d, x_drop, nf, tail, *_p_args(dropout_p), seed, BLOCK=_BLOCK, num_warps=8
-                )
-            else:
-                seed, x_drop = 0, x2d
-            out, h = _mm_lora(x2d, x_drop, base_w, base_b, lora_a, lora_b, float(scaling))
-        ctx.save_for_backward(x2d if base_w.requires_grad else None, x_drop, base_w, lora_a, lora_b, h)
-        ctx.meta = (shape, float(scaling), float(dropout_p), seed, base_b is not None)
-        return out.view(*shape[:-1], N)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        x2d_orig, x_drop, base_w, lora_a, lora_b, h = ctx.saved_tensors
-        shape, scaling, dropout_p, seed, has_bias = ctx.meta
-        N, K = base_w.shape
-        M = x_drop.shape[0]
-        need_x, need_w, need_b, need_a, need_lb = ctx.needs_input_grad[:5]
-        dx = dw = db = da = dlb = None
-        if M == 0:
-            dx = torch.empty((0, K), device=x_drop.device, dtype=x_drop.dtype) if need_x else None
-            dw = torch.zeros_like(base_w) if need_w else None
-            db = torch.zeros((N,), device=x_drop.device, dtype=x_drop.dtype) if (has_bias and need_b) else None
-            da = torch.zeros_like(lora_a) if need_a else None
-            dlb = torch.zeros_like(lora_b) if need_lb else None
-        else:
-            dout = _contig2d(grad_out, N)
-            dh, da, dlb = _lora_bwd_parts(dout, x_drop, h, lora_b, scaling, need_a, need_lb, need_x)
-            if need_x:
-                dx = torch.mm(dout, base_w)
-                if dropout_p > 0.0:
-                    grid, nf, tail = _split4(dx.numel())
-                    _philox4x_masked_add_kernel[grid](
-                        dx, torch.mm(dh, lora_a), nf, tail, *_p_args(dropout_p), seed, BLOCK=_BLOCK, num_warps=8
-                    )
-                else:
-                    dx.addmm_(dh, lora_a, beta=1.0, alpha=1.0)
-            dw = torch.mm(dout.t(), x2d_orig) if need_w else None
-            db = dout.sum(dim=0) if (has_bias and need_b) else None
-        return (dx.view(shape) if dx is not None else None), dw, db, da, dlb, None, None
-
-
 class _FusedLoraMultiLinear(torch.autograd.Function):
     """Shared-input 2- or 3-way fused LoRA (+ optional trailing plain linear): single read of ``x`` for multi-seed
     Philox dropout and in-place ``addmm_`` + multi-seed masked-add for ``dx`` (zero autograd ``add`` kernels)."""
@@ -417,7 +295,7 @@ class _FusedLoraMultiLinear(torch.autograd.Function):
             tuple(b is not None for b in bbs),
             eb is not None,
         )
-        return tuple(o.view(*shape[:-1], o.shape[-1]) for o in outs)
+        return tuple(o.view(*shape[:-1], o.shape[-1]).detach() for o in outs)
 
     @staticmethod
     def backward(ctx, *grad_outs):
@@ -520,7 +398,7 @@ class _FusedGatedLoraLinear(torch.autograd.Function):
             out, h = _mm_lora(y, y_drop, base_w, base_b, lora_a, lora_b, float(scaling))
         ctx.save_for_backward(a2d, b2d, y if base_w.requires_grad else None, y_drop, base_w, lora_a, lora_b, h)
         ctx.meta = (shape, float(scaling), float(dropout_p), seed, base_b is not None, bool(is_swiglu))
-        return out.view(*shape[:-1], N)
+        return out.view(*shape[:-1], N).detach()
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -560,10 +438,6 @@ class _FusedGatedLoraLinear(torch.autograd.Function):
         )  # fmt: skip
 
 
-def fused_lora_linear(x, base_w, base_b, lora_a, lora_b, scaling: float, dropout_p: float) -> torch.Tensor:
-    return _FusedLoraLinear.apply(x, base_w, base_b, lora_a, lora_b, float(scaling), float(dropout_p))
-
-
 def fused_lora_multi_linear(
     x: torch.Tensor,
     projs: tuple[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float], ...],
@@ -599,7 +473,6 @@ def warm_fused_lora_kernels(*, device: torch.device, dtype: torch.dtype) -> None
     bw = torch.randn((16, 16), device=device, dtype=dtype)
     la = torch.randn((8, 16), device=device, dtype=dtype, requires_grad=True)
     lb = torch.zeros((16, 8), device=device, dtype=dtype, requires_grad=True)
-    fused_lora_linear(x, bw, None, la, lb, 2.0, 0.05).sum().backward()
     for n_way in (2, 3):
         outs = fused_lora_multi_linear(x, tuple((bw, None, la, lb, 2.0) for _ in range(n_way)), 0.05)
         sum(o.sum() for o in outs).backward()
