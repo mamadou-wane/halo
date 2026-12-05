@@ -192,7 +192,7 @@ class _WideHeadAttention(torch.autograd.Function):
         r, k = config.forward_rows, config.forward_keys
         kw = {"GROUP": heads // key.shape[1], "D": dim, "BLOCK_M": r, "BLOCK_N": k}
         with _device_ctx(query.device):
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
             descs = (_desc(query, r), _desc(key, k), _desc(value, k), _desc(out, r))
             _forward_kernel[(batch * heads, triton.cdiv(seq, r))](
@@ -222,7 +222,7 @@ class _WideHeadAttention(torch.autograd.Function):
         with _device_ctx(query.device):
             # Triton encodes host TMA descriptors through the driver API, which needs a current CUDA context on the
             # autograd thread before the first runtime call.
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
             if needs_v:
                 d_value = _key_gradient(value, split)

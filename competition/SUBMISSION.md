@@ -19,13 +19,13 @@ At base (`db5cca3f`), Gemma 4 26B-A4B's `head_dim=512` global layers ran PyTorch
 
 ### Differences from base
 
-- **Blackwell TMA attention (`wide_head_attention.py`, `sliding_window_attention.py`):** computes online fp32 softmax with deterministic backward, altering fp32 reduction order relative to Cutlass SM80 SDPA while keeping accuracy at or closer to fp64.
+- **Blackwell TMA attention (`wide_head_attention.py`, `sliding_window_attention.py`):** computes online fp32 softmax, altering fp32 reduction order relative to Cutlass SM80 SDPA while keeping accuracy at or closer to fp64. Sliding-window backward is bitwise deterministic; wide-head backward accumulates with fp32 atomics (non-deterministic run to run), so Halo keeps it off under `use_deterministic_algorithms`. Host TMA descriptor creation binds the CUDA stream context defensively.
 - **Fused QK-norm + proportional RoPE (`gemma4_rope.py`) and MoE router (`gemma4_router.py`):** fuses norm, rotary application, and router scaling/top-k without bf16 FMA contraction differences (`NO_FMA_ASM`) and removes backward atomics.
-- **Liger FLCE (`gemma4` registration):** registers `gemma4` with `2048`-token chunked fused linear cross-entropy to avoid materializing full `[B, S, V]` logits.
+- **Liger FLCE (`gemma4` registration):** registers `gemma4` with fused linear cross-entropy in chunks of at most 2,048 tokens to avoid materializing full `[B, S, V]` logits; this changes CE rounding relative to base.
 
 ## Result
 
-Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) after the upstream kit update. Prior diagnostic on `8b75dd63` passed all checks except step-2 `loss_band` at `1024x16` (`step1_loss` and `loss_mean` passed; covered by the Dec 5 FAQ exception).
+Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) across all required row points including `16384x1`. Prior diagnostic on `8b75dd63` passed all checks except step-2 `loss_band` at `1024x16` (`step1_loss` and `loss_mean` passed; step 2 on this row moves with any bf16 rounding change and is covered by the Dec 5 FAQ exception).
 
 ## How to reproduce
 
@@ -37,11 +37,11 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --
 
 ## What it builds on
 
-- `linkedin/Liger-Kernel` (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel): `apply_liger_kernel_to_gemma4` chunked fused linear cross-entropy.
+- `linkedin/Liger-Kernel` (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel): `apply_liger_kernel_to_gemma4` chunked fused linear cross-entropy (chunks of at most 2,048 tokens).
 
 ## Limits
 
-Wide-head (`head_dim=512`) and sliding-window TMA attention target Blackwell (`SM100`/`SM103`) bf16 causal training and fall back to PyTorch SDPA on Hopper (`SM90`), CPU, or unsupported shapes. Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA; at `1024x16`, bf16 MoE top-k routing sensitivity can trip step-2 `loss_band` alone.
+Wide-head (`head_dim=512`) and sliding-window TMA attention target Blackwell (`SM100`/`SM103`) bf16 causal training and fall back to base's sdpa path on Hopper (`SM90`), CPU, or unsupported shapes. Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA; at `1024x16`, step 2 on this row moves with any bf16 rounding change and can trip step-2 `loss_band` alone.
 
 ## Acknowledgment
 

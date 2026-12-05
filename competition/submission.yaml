@@ -150,7 +150,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on:
-  - "linkedin/Liger-Kernel (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel; apply_liger_kernel_to_gemma4 chunked fused linear cross-entropy, 2048-token chunks)"
+  - "linkedin/Liger-Kernel (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel; apply_liger_kernel_to_gemma4 fused linear cross-entropy in chunks of at most 2,048 tokens)"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -160,8 +160,8 @@ artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Antigravity", model: "gemini-3"}
   - {name: "Claude Code", model: "Claude Opus"}
-notes: "Draft manifest awaiting the official 2x B300 compare.py sweep on gemma4-26b-a4b-sft-ep2 (waiting for the upstream 1-repeat / step-2 kit update through Dec 9). Prior diagnostic on 8b75dd63 (1024x16 and 4096x1, 3 repeats) passed every check except step-2 loss_band at 1024x16 (step1_loss and loss_mean passed; covered by the Dec 5 FAQ exception)."
-limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back cleanly to PyTorch SDPA on Hopper (SM90) or unsupported shapes; fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp16/fp32. At 1024x16 on Gemma 4 26B-A4B, bf16 MoE top-k routing sensitivity can trip step-2 loss_band alone while step-1 loss and loss_mean pass (covered by the Dec 5 FAQ exception)."
+notes: "Draft manifest awaiting the official 2x B300 compare.py sweep on gemma4-26b-a4b-sft-ep2 across all required row points including 16384x1 after the upstream kit update. Prior diagnostic on 8b75dd63 (1024x16 and 4096x1, 3 repeats) passed every check except step-2 loss_band at 1024x16 (step1_loss and loss_mean passed; step 2 on this row moves with any bf16 rounding change and is covered by the Dec 5 FAQ exception)."
+limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back cleanly to base's sdpa path on Hopper (SM90) or unsupported shapes; wide-head backward uses fp32 atomics and stays off under use_deterministic_algorithms (sliding-window backward is bitwise deterministic). Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp16/fp32. Chunked Liger FLCE (at most 2,048 tokens per chunk) changes CE rounding relative to base. At 1024x16 on Gemma 4 26B-A4B, step 2 on this row moves with any bf16 rounding change and can trip step-2 loss_band alone while step-1 loss and loss_mean pass (covered by the Dec 5 FAQ exception)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

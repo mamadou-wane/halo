@@ -263,7 +263,7 @@ class _SlidingWindowAttention(torch.autograd.Function):
         r, k, st = config.forward_rows, config.forward_keys, config.forward_stages
         kw = _kw(heads // key.shape[1], dim, r, k, st, config.warps)
         with _device_ctx(query.device):
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
             descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(out, r))
             _sliding_forward_kernel[(triton.cdiv(seq, r), batch * heads)](
@@ -286,7 +286,7 @@ class _SlidingWindowAttention(torch.autograd.Function):
         group, qk_scale = heads // kv_heads, scale * _LOG2E
         d_query = d_key = d_value = None
         with _device_ctx(query.device):
-            if query.is_cuda:
+            if query.device.type == "cuda":
                 torch.cuda.current_stream(query.device).query()
             if needs_v:
                 d_value = torch.empty_like(value)
