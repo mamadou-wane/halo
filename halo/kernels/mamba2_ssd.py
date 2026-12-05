@@ -8,8 +8,23 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.models.attention.tensor_memo import TensorMemo
 
 _MAX_NORM_GROUP = 4096
+
+
+def _canonicalize_seq_idx(seq_idx: torch.Tensor) -> torch.Tensor:
+    B, S = seq_idx.shape
+    if S > 1:
+        changes = (seq_idx[:, 1:] != seq_idx[:, :-1]).to(torch.int32)
+        return torch.cat(
+            [torch.zeros((B, 1), device=seq_idx.device, dtype=torch.int32), changes.cumsum(dim=1, dtype=torch.int32)],
+            dim=1,
+        )
+    return torch.zeros((B, S), device=seq_idx.device, dtype=torch.int32)
+
+
+_canonical_seq_idx = TensorMemo(_canonicalize_seq_idx)
 
 
 def uses_nemotron_mamba_kernels() -> bool:
@@ -104,11 +119,12 @@ def _chunk_cumsum_fwd_kernel(
 
 @triton.jit(do_not_specialize=["S", "n_chunks", "sdt_b", "sdt_s", "dt_min", "dt_max"])
 def _chunk_cumsum_bwd_kernel(
-    dt_ptr, a_ptr, bias_ptr, dt_out_ptr, ddt_out_ptr, dda_intra_ptr, u_st_ptr, dda_off_ptr, dda_part_ptr,
-    ddt_raw_ptr, da_part_ptr, dbias_part_ptr,
+    dt_ptr, a_ptr, bias_ptr, dt_out_ptr, ddt_out_ptr, dda_intra_ptr, off_row_ptr, off_col_ptr,
+    u_st_ptr, dda_off_ptr, dda_part_ptr, dd_part_ptr, ddt_raw_ptr, param_part_ptr,
     S, n_chunks, sdt_b, sdt_s, dt_min, dt_max,
-    HAS_BIAS: tl.constexpr, DT_SOFTPLUS: tl.constexpr,
+    HAS_BIAS: tl.constexpr, HAS_D: tl.constexpr, DT_SOFTPLUS: tl.constexpr,
     H: tl.constexpr, Q: tl.constexpr, BQ: tl.constexpr,
+    N_Q: tl.constexpr, BM_DCB: tl.constexpr, N_N: tl.constexpr, N_PN: tl.constexpr, BPN_PART: tl.constexpr,
 ):  # fmt: skip
     bc = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
@@ -120,24 +136,55 @@ def _chunk_cumsum_bwd_kernel(
     valid = in_q & (t < S)
     base = (b * H + h) * (n_chunks * Q) + c * Q
     # Subtraction-free d(dA[l]) assembly in pure fp32:
-    #   intra: sum_{k < l <= m} dL[m, k]
+    #   intra: diag + strict lower-tri off_row/off_col block sums (folded here; off_row/off_col need no zeros memset)
     #   u_st:  sum_{k < l} u_st[k]           (exclusive forward cumsum; never touches u_st[Q-1])
-    #   off:   sum_{m >= l} dda_off[m]       (inclusive reverse cumsum)
-    #   part:  state-passing d(da_cs[Q-1])   (broadcast to all l)
+    #   off:   sum_{m >= l} dda_off[m]       (inclusive reverse cumsum, N_N tiles reduced in registers)
+    #   part:  state-passing d(da_cs[Q-1])   (N_PN partials reduced in registers and broadcast to all l)
     dda_i = tl.load(dda_intra_ptr + base + offs, mask=in_q, other=0.0)
+    if N_Q > 1:
+        bhc_nq_base = ((b * H + h) * n_chunks + c) * (N_Q * Q)
+        blk_id = offs // BM_DCB
+        col_sum = tl.zeros((BQ,), dtype=tl.float32)
+        row_sum = tl.zeros((BQ,), dtype=tl.float32)
+        cross_blk = tl.zeros((N_Q,), dtype=tl.float32)
+        for r in tl.static_range(N_Q):
+            col_sum = col_sum + tl.load(off_col_ptr + bhc_nq_base + r * Q + offs, mask=in_q & (r > blk_id), other=0.0)
+            row_r = tl.load(off_row_ptr + bhc_nq_base + r * Q + offs, mask=in_q & (r < blk_id), other=0.0)
+            row_sum = row_sum + row_r
+            if N_Q > 2:
+                blk_tots = tl.sum(tl.reshape(row_r, (N_Q, BM_DCB)), axis=1)
+                suf = tl.cumsum(blk_tots, axis=0, reverse=True) - blk_tots
+                cross_blk = cross_blk + tl.where(tl.arange(0, N_Q) > r, suf, 0.0)
+        col_2d = tl.reshape(col_sum, (N_Q, BM_DCB))
+        row_2d = tl.reshape(row_sum, (N_Q, BM_DCB))
+        dda_i = (
+            dda_i
+            + tl.reshape(tl.cumsum(col_2d, axis=1) - col_2d, (BQ,))
+            + tl.reshape(tl.cumsum(row_2d, axis=1, reverse=True), (BQ,))
+        )
+        if N_Q > 2:
+            dda_i = dda_i + tl.reshape(tl.broadcast_to(cross_blk[:, None], (N_Q, BM_DCB)), (BQ,))
     u_prev = tl.load(u_st_ptr + base + offs - 1, mask=in_q & (offs > 0), other=0.0)
     dda_u = tl.cumsum(u_prev, axis=0)
-    off_m = tl.load(dda_off_ptr + base + offs, mask=in_q, other=0.0)
+    bhc_nn_base = ((b * H + h) * n_chunks + c) * (N_N * Q)
+    off_m = tl.zeros((BQ,), dtype=tl.float32)
+    for rn in tl.static_range(N_N):
+        off_m = off_m + tl.load(dda_off_ptr + bhc_nn_base + rn * Q + offs, mask=in_q, other=0.0)
     dda_o = tl.cumsum(off_m, axis=0, reverse=True)
-    dda_p = tl.load(dda_part_ptr + (b * H + h) * n_chunks + c)
+    bhc_pn_base = ((b * H + h) * n_chunks + c) * N_PN
+    if N_PN == 1:
+        dda_p = tl.load(dda_part_ptr + bhc_pn_base)
+    else:
+        pn_offs = tl.arange(0, BPN_PART)
+        dda_p = tl.sum(tl.load(dda_part_ptr + bhc_pn_base + pn_offs, mask=pn_offs < N_PN, other=0.0), axis=0)
     dda = tl.where(valid, dda_i + dda_u + dda_o + dda_p, 0.0)
 
     dt_clamped = tl.load(dt_out_ptr + base + offs, mask=valid, other=0.0)
     ddt_o = tl.load(ddt_out_ptr + base + offs, mask=valid, other=0.0)
     a_val = tl.load(a_ptr + h).to(tl.float32)
     ddt_tot = ddt_o + a_val * dda
-    da_chunk = tl.sum(dt_clamped * dda, axis=0)
-    tl.store(da_part_ptr + bc * H + h, da_chunk)
+    stride_p = tl.num_programs(0).to(tl.int64) * H
+    tl.store(param_part_ptr + bc * H + h, tl.sum(dt_clamped * dda, axis=0))
 
     dt_raw = tl.load(dt_ptr + b * sdt_b + t * sdt_s + h, mask=valid, other=0.0)
     if HAS_BIAS:
@@ -154,8 +201,9 @@ def _chunk_cumsum_bwd_kernel(
     if DT_SOFTPLUS:
         g = g * tl.sigmoid(dt_pre)
     tl.store(ddt_raw_ptr + (b * S + t) * H + h, g.to(dt_raw.dtype), mask=valid)
-    if HAS_BIAS:
-        tl.store(dbias_part_ptr + bc * H + h, tl.sum(g, axis=0))
+    tl.store(param_part_ptr + stride_p + bc * H + h, tl.sum(g, axis=0) if HAS_BIAS else 0.0)
+    dd_chunk = tl.sum(tl.load(dd_part_ptr + base + offs, mask=valid, other=0.0), axis=0) if HAS_D else 0.0
+    tl.store(param_part_ptr + 2 * stride_p + bc * H + h, dd_chunk)
 
 
 @triton.jit(do_not_specialize=["S", "n_chunks", "sx_b", "sx_s", "sx_h", "sb_b", "sb_s", "sb_g", "sseq_b"])
@@ -889,17 +937,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         bias_c = dt_bias.contiguous() if dt_bias is not None else a_c
         init_c = initial_states.contiguous() if initial_states is not None else a_c
         has_seq = seq_idx is not None
-        if has_seq:
-            if S > 1:
-                changes = (seq_idx[:, 1:] != seq_idx[:, :-1]).to(torch.int32)
-                seq_c = torch.cat(
-                    [torch.zeros((B, 1), device=dev, dtype=torch.int32), changes.cumsum(dim=1, dtype=torch.int32)],
-                    dim=1,
-                )
-            else:
-                seq_c = torch.zeros((B, S), device=dev, dtype=torch.int32)
-        else:
-            seq_c = a_c
+        seq_c = _canonical_seq_idx(seq_idx) if has_seq else a_c
         sseq_b = seq_c.stride(0) if has_seq else 0
 
         dt_out = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32)
@@ -954,7 +992,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
-            num_warps=4 if inter_prec != 0 else 8, num_stages=2,
+            # Keep 8 warps: SM90 TF32 WGMMA with (4 warps, 2 stages) has an intermittent pipeliner race on out.
+            num_warps=8, num_stages=2,
         )  # fmt: skip
 
         ctx.save_for_backward(
@@ -1049,7 +1088,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk,
-            num_warps=4 if inter_prec != 0 else 8, num_stages=2 if inter_prec != 0 else 3,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=1 if inter_prec != 0 else 3,
         )  # fmt: skip
 
         # 2. Reverse state passing -> dchunk_states, dinitial_states, ddA_cs[Q-1]
@@ -1071,8 +1110,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         n_q_dcb = triton.cdiv(Q, bm_dcb)
         n_tri_dcb = n_q_dcb * (n_q_dcb + 1) // 2
         dda_intra = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32)
-        off_row = torch.zeros((B, H, n_chunks, n_q_dcb, Q), device=dev, dtype=torch.float32) if n_q_dcb > 1 else a_c
-        off_col = torch.zeros((B, H, n_chunks, n_q_dcb, Q), device=dev, dtype=torch.float32) if n_q_dcb > 1 else a_c
+        # Strict lower-triangle masked in _chunk_cumsum_bwd_kernel so off_row/off_col need no zeros memset.
+        off_row = torch.empty((B, H, n_chunks, n_q_dcb, Q), device=dev, dtype=torch.float32) if n_q_dcb > 1 else a_c
+        off_col = torch.empty((B, H, n_chunks, n_q_dcb, Q), device=dev, dtype=torch.float32) if n_q_dcb > 1 else a_c
         _bwd_dcb_kernel[(B * n_chunks, G, n_tri_dcb)](
             dout, x_c, cb, dt_out, da_hi, da_lo, seq_arg, dcb, dda_intra, off_row, off_col,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2), sseq_b,
@@ -1080,17 +1120,6 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             H=H, G=G, R=R, P=P, Q=Q, BM=bm_dcb, BN=bm_dcb, BP=bp, N_Q=n_q_dcb,
             num_warps=4 if inter_prec != 0 else 8, num_stages=2,
         )  # fmt: skip
-        if n_q_dcb > 1:
-            col_blk = off_col.sum(dim=3).view(B, H, n_chunks, n_q_dcb, bm_dcb)
-            exc_col = torch.cat([torch.zeros_like(col_blk[..., :1]), col_blk[..., :-1].cumsum(dim=-1)], dim=-1)
-            row_blk = off_row.sum(dim=3).view(B, H, n_chunks, n_q_dcb, bm_dcb)
-            rev_row = row_blk.flip(-1).cumsum(dim=-1).flip(-1)
-            dda_intra.add_(exc_col.reshape(B, H, n_chunks, Q)).add_(rev_row.reshape(B, H, n_chunks, Q))
-            if n_q_dcb > 2:
-                totals = off_row.view(B, H, n_chunks, n_q_dcb, n_q_dcb, bm_dcb).sum(dim=-1)
-                dda_v = dda_intra.view(B, H, n_chunks, n_q_dcb, bm_dcb)
-                for q_idx in range(1, n_q_dcb - 1):
-                    dda_v[..., q_idx, :].add_(totals[..., :q_idx, q_idx + 1 :].sum(dim=(-2, -1)).unsqueeze(-1))
 
         bn_dc = min(32, bn)
         n_n_dc = triton.cdiv(N, bn_dc)
@@ -1130,26 +1159,24 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
             num_warps=4 if inter_prec != 0 else 8, num_stages=1 if inter_prec != 0 else 2,
         )  # fmt: skip
-        # 5. Subtraction-free d(dA) assembly + softplus/clamp chain rule -> ddt_raw, dA, ddt_bias
-        dda_off_sum = dda_off.sum(dim=3)
-        dda_part_sum = dda_part.sum(dim=-1)
+        # 5. Subtraction-free d(dA) assembly (folded intra/off/part/D reductions) + softplus/clamp chain rule
         ddt_raw = torch.empty((B, S, H), device=dev, dtype=dt_dt)
-        da_part = torch.empty((B * n_chunks, H), device=dev, dtype=torch.float32)
-        dbias_part = torch.empty((B * n_chunks, H), device=dev, dtype=torch.float32) if dt_bias is not None else a_c
+        param_part = torch.empty((3, B * n_chunks, H), device=dev, dtype=torch.float32)
         bias_arg = dt_bias.contiguous() if dt_bias is not None else a_c
         bq = max(16, triton.next_power_of_2(Q))
+        bpn_part = max(1, triton.next_power_of_2(n_pn))
         _chunk_cumsum_bwd_kernel[(B * n_chunks, H)](
-            dt_c, a_c, bias_arg, dt_out, ddt_out, dda_intra, u_st, dda_off_sum, dda_part_sum,
-            ddt_raw, da_part, dbias_part,
+            dt_c, a_c, bias_arg, dt_out, ddt_out, dda_intra, off_row, off_col,
+            u_st, dda_off, dda_part, dd_part, ddt_raw, param_part,
             S, n_chunks, dt_c.stride(0), dt_c.stride(1), float(dt_min), float(dt_max),
-            HAS_BIAS=dt_bias is not None, DT_SOFTPLUS=dt_softplus, H=H, Q=Q, BQ=bq, num_warps=4,
+            HAS_BIAS=dt_bias is not None, HAS_D=D is not None, DT_SOFTPLUS=dt_softplus,
+            H=H, Q=Q, BQ=bq, N_Q=n_q_dcb, BM_DCB=bm_dcb, N_N=n_n_dc, N_PN=n_pn, BPN_PART=bpn_part, num_warps=4,
         )  # fmt: skip
 
-        dA = da_part.sum(dim=0).to(a_c.dtype) if ctx.needs_input_grad[2] else None
-        dD = dd_part.sum(dim=(0, 2, 3)).to(D.dtype) if (D is not None and ctx.needs_input_grad[5]) else None
-        ddt_bias = (
-            dbias_part.sum(dim=0).to(dt_bias.dtype) if (dt_bias is not None and ctx.needs_input_grad[6]) else None
-        )
+        param_sums = param_part.sum(dim=1)
+        dA = param_sums[0].to(a_c.dtype) if ctx.needs_input_grad[2] else None
+        ddt_bias = param_sums[1].to(dt_bias.dtype) if (dt_bias is not None and ctx.needs_input_grad[6]) else None
+        dD = param_sums[2].to(D.dtype) if (D is not None and ctx.needs_input_grad[5]) else None
         dinit_out = dinit.to(init_dt) if (has_init and ctx.needs_input_grad[7]) else None
         return (
             dx_f32.to(x_dt) if ctx.needs_input_grad[0] else None,

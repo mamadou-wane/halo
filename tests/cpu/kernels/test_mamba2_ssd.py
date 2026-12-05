@@ -200,13 +200,13 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
     base = {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
     specs = (
         (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
-        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
+        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "HAS_D": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128, "N_Q": 4, "BM_DCB": 32, "N_N": 4, "N_PN": 32, "BPN_PART": 32}, 4, 3),
         (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 2),
         (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}, 4, 3),
         (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}, 4, 3),
         (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}, 4, 3),
         (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 4, 2),
-        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 2),
+        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 1),
         (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}, 4, 2),
         (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}, 4, 3),
         (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}, 4, 2),
