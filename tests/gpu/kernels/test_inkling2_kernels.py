@@ -6,8 +6,11 @@ dtypes, and load-time warm-up coverage through ``finalize_loaded_model`` on both
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import itertools
 import math
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -30,7 +33,9 @@ from halo.kernels.inkling2_lm_head import (
 from halo.kernels.inkling2_norms import fused_head_l2_clip, fused_sigmoid_mul, fused_unweighted_rmsnorm
 from halo.kernels.inkling2_residuals import fused_attention_residual, fused_dual_rmsnorm_cat, fused_message_mix
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.models.attention import inkling2_relative_flex
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _message_attention_residual_forward,
@@ -782,6 +787,220 @@ def check_fused_softcap_ce_single_rounding() -> None:
     assert diff_frac < 0.005, f"too many bf16 dX elements differ from aligned base: {diff_frac:.3%}"
 
 
+def check_short_seq_and_batched_conv_smokes() -> None:
+    """Robustness smokes: (a) seq 1, 2, 3, 7, 15 through full Inkling2LoopForCausalLM fwd+bwd with 0 mid-run compiles,
+    and (b) unpacked batch > 1 ((2, 7) and (3, 17)) on fused_short_conv and fused_dynamic_short_conv vs fp64."""
+    gen = torch.Generator(device=DEV).manual_seed(909)
+    tol = TOLS[torch.bfloat16]
+    inv_s = 1.0 / math.sqrt(5)
+    for batch, seq_len in ((2, 7), (3, 17)):
+        x = torch.randn(batch, seq_len, 128, device=DEV, dtype=torch.bfloat16, generator=gen)
+        w = torch.randn(128, 4, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.5
+        sw = torch.randn(4, 128, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.5
+        dw = torch.randn(batch, seq_len, 2, 4, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.5
+        dy = torch.randn(batch, seq_len, 128, device=DEV, dtype=torch.bfloat16, generator=gen)
+        mask = torch.ones(batch, seq_len, device=DEV, dtype=torch.int64)
+        mask[0, :2] = 0
+        for m in (None, mask):
+            rm = m.double() if m is not None else None
+            tag = f"B={batch} S={seq_len} mask={m is not None}"
+            _check_fp64(
+                lambda fx, fw, m=m: fused_short_conv(fx, fw, m, None, inv_s),
+                lambda rx, rw, rm=rm: _ref_short_conv(rx, rw, rm, None, inv_s),
+                (x, w),
+                dy,
+                tol,
+                f"sconv {tag}",
+            )
+            _check_fp64(
+                lambda fx, fsw, fdw, m=m: fused_dynamic_short_conv(fx, fsw, fdw, m, None, inv_s),
+                lambda rx, rsw, rdw, rm=rm: _ref_short_conv(rx, rsw, rm, None, inv_s, dw=rdw),
+                (x, sw, dw),
+                dy,
+                tol,
+                f"dconv {tag}",
+            )
+
+    torch.manual_seed(77)
+    ref32 = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(DEV, dtype=torch.float32).train()
+    excite_messages(ref32)
+    # Pin every token to experts 6 and 7 via a spaced router bias so 1-ULP bf16 rounding cannot flip discrete top-k
+    # expert assignments between the fused and eager models.
+    with torch.no_grad():
+        for mod in ref32.modules():
+            bias = getattr(mod, "e_score_correction_bias", None)
+            if isinstance(bias, torch.Tensor):
+                bias.copy_(torch.linspace(-2.0, 2.0, bias.numel(), device=bias.device, dtype=bias.dtype))
+    ref32.config._attn_implementation = "eager"
+    ref32.lm_head.weight.requires_grad_(False)
+    ref_bf16 = copy.deepcopy(ref32).to(dtype=torch.bfloat16)
+    model = copy.deepcopy(ref32).to(dtype=torch.bfloat16)
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    set_config_field_run_scoped(model.config, LIGER_APPLIED_CONFIG_ATTR, {"cross_entropy": True})
+    finalize_loaded_model(model)
+    warm = _compiled_binaries(_ALL_KERNELS)
+
+    # (a) Short seqs (1, 2, 3, 7, 15) + right-padded B=2 S=15 with partial -100 labels: loss & grads vs fp32 eager ref.
+    cases = [
+        (f"seq={s}", torch.randint(3, model.config.vocab_size, (1, s), device=DEV), None, None)
+        for s in (1, 2, 3, 7, 15)
+    ]
+    ids_b2 = torch.randint(3, model.config.vocab_size, (2, 15), device=DEV)
+    mask_b2 = torch.ones((2, 15), device=DEV, dtype=torch.long)
+    mask_b2[0, 11:] = 0
+    mask_b2[1, 8:] = 0
+    labels_b2 = ids_b2.masked_fill(mask_b2 == 0, -100)
+    labels_b2[0, :3] = -100
+    cases.append(("b2_rpad_partial_ignore", ids_b2, mask_b2, labels_b2))
+
+    fused_hooks = (
+        ("relative_sink_attention", inkling2_relative_flex, "relative_sink_attention"),
+        ("fused_attention_residual", inkling2_family, "fused_attention_residual"),
+        ("fused_dual_rmsnorm_cat", inkling2_family, "fused_dual_rmsnorm_cat"),
+        ("fused_message_mix", inkling2_family, "fused_message_mix"),
+        ("fused_short_conv", inkling2_family, "fused_short_conv"),
+        ("fused_dynamic_short_conv", inkling2_family, "fused_dynamic_short_conv"),
+        ("fused_head_l2_clip", inkling2_family, "fused_head_l2_clip"),
+        ("fused_unweighted_rmsnorm", inkling2_family, "fused_unweighted_rmsnorm"),
+        ("fused_sigmoid_mul", inkling2_family, "fused_sigmoid_mul"),
+        ("fused_softcap_cross_entropy", inkling2_family, "fused_softcap_cross_entropy"),
+    )
+
+    def _run_counting_fused(fn):
+        with contextlib.ExitStack() as stack:
+            mocks = {
+                key: stack.enter_context(patch.object(mod, attr, wraps=getattr(mod, attr)))
+                for key, mod, attr in fused_hooks
+            }
+            res = fn()
+        return res, {key: mock.call_count for key, mock in mocks.items()}
+
+    def _grad_vec(mod: nn.Module) -> torch.Tensor:
+        return torch.cat(
+            [
+                (p.grad.detach().float() if p.grad is not None else torch.zeros_like(p, dtype=torch.float32)).reshape(
+                    -1
+                )
+                for p in mod.parameters()
+                if p.requires_grad
+            ]
+        )
+
+    def _check_per_param_grads(tag: str) -> tuple[str, float, float]:
+        max_rg_norm = max(
+            (
+                p.grad.detach().float().norm().item()
+                for p in ref32.parameters()
+                if p.requires_grad and p.grad is not None
+            ),
+            default=0.0,
+        )
+        worst_name, worst_fg, worst_eg = "", 0.0, 0.0
+        for (name, pf), (_, pe), (_, pr) in zip(
+            model.named_parameters(), ref_bf16.named_parameters(), ref32.named_parameters(), strict=True
+        ):
+            if not pf.requires_grad:
+                continue
+            rg = pr.grad.detach().float() if pr.grad is not None else torch.zeros_like(pr, dtype=torch.float32)
+            fg_t = pf.grad.detach().float() if pf.grad is not None else torch.zeros_like(pf, dtype=torch.float32)
+            eg_t = pe.grad.detach().float() if pe.grad is not None else torch.zeros_like(pe, dtype=torch.float32)
+            rg_norm = rg.norm().item()
+            if rg_norm == 0.0:
+                assert fg_t.abs().max().item() <= max(2.0 * eg_t.abs().max().item(), 1e-6), (
+                    f"{tag} param {name}: non-zero grad against zero ref"
+                )
+                continue
+            if rg_norm >= 5e-2 * max_rg_norm:
+                fp = fro_rel_err(fg_t, rg)
+                ep = fro_rel_err(eg_t, rg)
+                assert fp <= max(2.0 * ep, 3e-2), f"{tag} param {name}: fused={fp:.4e} eager={ep:.4e}"
+                if fp > worst_fg:
+                    worst_name, worst_fg, worst_eg = name, fp, ep
+            else:
+                f_abs = (fg_t - rg).norm().item()
+                e_abs = (eg_t - rg).norm().item()
+                assert f_abs <= max(2.0 * e_abs, 3e-2 * rg_norm, 3e-3 * max_rg_norm), (
+                    f"{tag} small-grad param {name} (norm={rg_norm:.2e}/{max_rg_norm:.2e}): "
+                    f"fused_abs={f_abs:.4e} eager_abs={e_abs:.4e}"
+                )
+        return worst_name, worst_fg, worst_eg
+
+    for tag, ids, attn_mask, labels in cases:
+        lbl = ids if labels is None else labels
+        has_supervised = int((lbl[:, 1:] != -100).sum().item()) > 0
+        kw = {"use_cache": False} if attn_mask is None else {"attention_mask": attn_mask, "use_cache": False}
+        for mod in (ref32, ref_bf16, model):
+            mod.zero_grad(set_to_none=True)
+        out, fused_counts = _run_counting_fused(lambda lbl=lbl, kw=kw: model(input_ids=ids, labels=lbl, **kw))
+        missing_calls = [k for k, v in fused_counts.items() if v == 0]
+        assert not missing_calls, f"{tag}: fused entry points did not run: {missing_calls}"
+        assert out.logits is None and out.loss is not None and torch.isfinite(out.loss), (
+            f"{tag}: unexpected fused CE output {out.loss}"
+        )
+        out.loss.backward()
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None), f"{tag}: bad grads"
+        if not has_supervised:
+            assert out.loss.item() == 0.0 and torch.equal(_grad_vec(model), torch.zeros_like(_grad_vec(model))), (
+                f"{tag}: expected zero loss and grads when zero shifted targets are supervised"
+            )
+        else:
+            with patch.object(inkling2_family, "_is_fused_cuda", lambda *_args: False):
+                r32_out, r32_counts = _run_counting_fused(
+                    lambda lbl=lbl, kw=kw: ref32(input_ids=ids, labels=lbl, **kw)
+                )
+                assert not any(r32_counts.values()), f"{tag}: ref32 hit fused path: {r32_counts}"
+                r32_out.loss.backward()
+                rbf_out, rbf_counts = _run_counting_fused(
+                    lambda lbl=lbl, kw=kw: ref_bf16(input_ids=ids, labels=lbl, **kw)
+                )
+                assert not any(rbf_counts.values()), f"{tag}: ref_bf16 hit fused path: {rbf_counts}"
+                rbf_out.loss.backward()
+            r32_loss = r32_out.loss.item()
+            fl = abs(out.loss.item() - r32_loss) / abs(r32_loss)
+            el = abs(rbf_out.loss.item() - r32_loss) / abs(r32_loss)
+            fg = fro_rel_err(_grad_vec(model), _grad_vec(ref32))
+            eg = fro_rel_err(_grad_vec(ref_bf16), _grad_vec(ref32))
+            w_name, w_fg, w_eg = _check_per_param_grads(tag)
+            print(
+                f"inkling_smoke {tag}: fl={fl:.4e} el={el:.4e} fg={fg:.4e} eg={eg:.4e} "
+                f"max_param_fg={w_fg:.4e} (eg={w_eg:.4e}, {w_name})",
+                flush=True,
+            )
+            assert fl <= max(2.0 * el, 1e-3), f"{tag}: loss fused={fl:.4e} eager={el:.4e}"
+            assert fg <= max(2.0 * eg, 3e-2), f"{tag}: grad fused={fg:.4e} eager={eg:.4e}"
+        if ids.shape == (1, 1):
+            for mod in (ref32, ref_bf16, model):
+                mod.zero_grad(set_to_none=True)
+            with patch.object(inkling2_family, "_is_fused_cuda", lambda *_args: False):
+                r32_1, r32_1_counts = _run_counting_fused(lambda: ref32(input_ids=ids, use_cache=False))
+                assert not any(r32_1_counts.values()), f"seq=1_logits: ref32 hit fused path: {r32_1_counts}"
+                r32_1.logits.float().square().mean().backward()
+                rbf_1, rbf_1_counts = _run_counting_fused(lambda: ref_bf16(input_ids=ids, use_cache=False))
+                assert not any(rbf_1_counts.values()), f"seq=1_logits: ref_bf16 hit fused path: {rbf_1_counts}"
+                rbf_1.logits.float().square().mean().backward()
+            out1, out1_counts = _run_counting_fused(lambda: model(input_ids=ids, use_cache=False))
+            assert out1_counts["fused_softcap_cross_entropy"] == 0, f"seq=1_logits ran CE: {out1_counts}"
+            missing_1 = [k for k, v in out1_counts.items() if k != "fused_softcap_cross_entropy" and v == 0]
+            assert not missing_1, f"seq=1_logits: fused entry points did not run: {missing_1}"
+            assert torch.isfinite(out1.logits).all()
+            out1.logits.float().square().mean().backward()
+            fl1 = fro_rel_err(out1.logits, r32_1.logits)
+            el1 = fro_rel_err(rbf_1.logits, r32_1.logits)
+            fg1 = fro_rel_err(_grad_vec(model), _grad_vec(ref32))
+            eg1 = fro_rel_err(_grad_vec(ref_bf16), _grad_vec(ref32))
+            w1_name, w1_fg, w1_eg = _check_per_param_grads("seq=1_logits")
+            print(
+                f"inkling_smoke seq=1_logits: fl={fl1:.4e} el={el1:.4e} fg={fg1:.4e} eg={eg1:.4e} "
+                f"max_param_fg={w1_fg:.4e} (eg={w1_eg:.4e}, {w1_name})",
+                flush=True,
+            )
+            assert fl1 <= max(2.0 * el1, 1e-3), f"seq=1 logits: fused={fl1:.4e} eager={el1:.4e}"
+            assert fg1 <= max(2.0 * eg1, 3e-2), f"seq=1 grads: fused={fg1:.4e} eager={eg1:.4e}"
+    assert _compiled_binaries(_ALL_KERNELS) == warm, (
+        f"short-seq smoke compiled {_compiled_binaries(_ALL_KERNELS) - warm} binaries mid-run"
+    )
+
+
 def check_missing_warmup_is_caught() -> None:
     """Negative control: without ``finalize_loaded_model``, a training step compiles every Inkling-2-Mini kernel."""
     torch.manual_seed(0)
@@ -822,6 +1041,7 @@ def run(ctx) -> dict:
         record_check(
             checks, f"finalizing_warms_{name}", lambda: check_finalizing_warms_all_inkling2_kernels(family, **options)
         )
+    record_check(checks, "short_seq_and_batched_conv_smokes", check_short_seq_and_batched_conv_smokes)
     record_check(checks, "missing_warmup_is_caught", check_missing_warmup_is_caught)
     return {"checks": checks}
 
