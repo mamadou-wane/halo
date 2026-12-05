@@ -215,8 +215,12 @@ def _document_chunk_scan(
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
         if uses_nemotron_mamba_kernels() and hidden_states.is_cuda:
-            reason = mamba2_chunk_scan_fallback_reason(
-                hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, seq_idx
+            reason = (
+                "fp32 scan uses eager grouped path"
+                if hidden_states.dtype == torch.float32
+                else mamba2_chunk_scan_fallback_reason(
+                    hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, seq_idx
+                )
             )
             if reason is None:
                 effective_seq_idx = seq_idx
@@ -280,13 +284,18 @@ def _warm_nemotron_h_model(model: nn.Module) -> None:
         if not module.D.is_cuda:
             continue
         in_param = next(module.in_proj.parameters(), module.D)
-        act_dtypes = (torch.float32, torch.bfloat16) if in_param.dtype == torch.float32 else (in_param.dtype,)
-        for act_dtype in act_dtypes:
+        if in_param.dtype == torch.float32:
+            # fp32_non_ep_params trains under bf16 autocast (fused scan + norm); pure fp32 only fuses norm.
+            warm_targets = ((torch.bfloat16, True), (torch.float32, False))
+        else:
+            warm_targets = ((in_param.dtype, True),)
+        for act_dtype, include_scan in warm_targets:
             if act_dtype not in (torch.bfloat16, torch.float16, torch.float32):
                 continue
             key = (
                 module.D.device,
                 act_dtype,
+                include_scan,
                 module.D.dtype,
                 module.dt_bias.dtype,
                 module.norm.weight.dtype,
@@ -312,6 +321,7 @@ def _warm_nemotron_h_model(model: nn.Module) -> None:
                 d_dtype=module.D.dtype,
                 bias_dtype=module.dt_bias.dtype,
                 norm_weight_dtype=module.norm.weight.dtype,
+                include_scan=include_scan,
             )
 
 
