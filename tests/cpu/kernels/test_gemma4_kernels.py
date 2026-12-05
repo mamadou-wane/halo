@@ -7,13 +7,26 @@ kernel definition time) and compares forward and backward against both fp64 refe
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
+import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from halo.kernels.gemma4_rope import _norm_rope_fwd_kernel
 from halo.kernels.gemma4_router import _router_norm_scale_fwd_kernel
+from halo.kernels.sliding_window_attention import (
+    _SlidingWindowAttention,
+    sliding_window_attention,
+    supports_sliding_window_attention,
+)
+from halo.kernels.wide_head_attention import (
+    _WideHeadAttention,
+    supports_wide_head_attention,
+    wide_head_attention,
+)
 from tests.common.repo import probe_findings
 
 _MARKER = "GEMMA4_KERNEL_FINDINGS:"
@@ -408,6 +421,29 @@ def test_gemma4_bf16_ptx_has_no_fused_bf16_fma_contraction():
             )
             bad = [line.strip() for line in comp.asm["ptx"].splitlines() if "fma.rn.bf16" in line]
             assert not bad, f"{name} on sm_{arch} emitted unexpected fma.rn.bf16 contraction: {bad[:4]}"
+
+
+def test_gemma4_attention_entry_guards_reject_empty_dims_and_bind_backward_ctx():
+    for b, h, kv, s, d in ((0, 16, 2, 8, 512), (1, 16, 0, 8, 512), (1, 16, 2, 0, 512)):
+        q = torch.empty((b, h, s, d), dtype=torch.bfloat16)
+        k = torch.empty((b, kv, s, d), dtype=torch.bfloat16)
+        v = torch.empty((b, kv, s, d), dtype=torch.bfloat16)
+        assert not supports_wide_head_attention(q, k, v)
+        with pytest.raises(ValueError):
+            wide_head_attention(q, k, v, 1.0)
+
+    for b, h, kv, s, d in ((0, 16, 8, 8, 256), (1, 16, 0, 8, 256), (1, 16, 8, 0, 256)):
+        q = torch.empty((b, h, s, d), dtype=torch.bfloat16)
+        k = torch.empty((b, kv, s, d), dtype=torch.bfloat16)
+        v = torch.empty((b, kv, s, d), dtype=torch.bfloat16)
+        assert not supports_sliding_window_attention(q, k, v, 1024)
+        with pytest.raises(ValueError):
+            sliding_window_attention(q, k, v, 1024, 1.0)
+
+    for fn in (_WideHeadAttention.backward, _SlidingWindowAttention.backward):
+        src = inspect.getsource(fn)
+        assert "with _device_ctx(" in src
+        assert "current_stream(" in src and ".query()" in src
 
 
 if __name__ == "__main__":

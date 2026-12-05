@@ -190,9 +190,11 @@ class _WideHeadAttention(torch.autograd.Function):
         out = torch.empty_like(query)
         lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=query.device)
         r, k = config.forward_rows, config.forward_keys
-        descs = (_desc(query, r), _desc(key, k), _desc(value, k), _desc(out, r))
         kw = {"GROUP": heads // key.shape[1], "D": dim, "BLOCK_M": r, "BLOCK_N": k}
         with _device_ctx(query.device):
+            if query.is_cuda:
+                torch.cuda.current_stream(query.device).query()
+            descs = (_desc(query, r), _desc(key, k), _desc(value, k), _desc(out, r))
             _forward_kernel[(batch * heads, triton.cdiv(seq, r))](
                 *descs, lse, scale * _LOG2E, seq, NUM_STAGES=config.forward_stages, num_warps=config.warps, **kw
             )
@@ -217,25 +219,30 @@ class _WideHeadAttention(torch.autograd.Function):
         launch = {"GROUP": group, "HSPLIT": split, "D": dim, "BLOCK_N": kb, "num_warps": config.warps}
 
         d_value = d_query = d_key = None
-        if needs_v:
-            d_value = _key_gradient(value, split)
-            descs = (_desc(query, config.dv_rows), _desc(key, kb), _desc(grad, config.dv_rows), _desc(d_value, kb))
-            _dv_kernel[grid](
-                *descs, lse, scale * _LOG2E, seq, BLOCK_M=config.dv_rows, NUM_STAGES=config.dv_stages, **launch
-            )
-        if needs_q or needs_k:
-            delta = torch.empty_like(lse)
-            _delta_kernel[(batch * heads, triton.cdiv(seq, _DELTA_ROWS))](
-                out, grad, delta, seq, D=dim, BLOCK_M=_DELTA_ROWS
-            )
-            d_key = _key_gradient(key, split)
-            d_query = torch.zeros(query.shape, dtype=torch.float32, device=query.device)
-            r = config.dkdq_rows
-            descs = (_desc(query, r), _desc(key, kb), _desc(value, kb), _desc(grad, r), _desc(d_key, kb))
-            _dkdq_kernel[grid](
-                *descs, d_query, lse, delta, scale * _LOG2E, scale, seq,
-                BLOCK_M=r, NUM_STAGES=config.dkdq_stages, **launch,
-            )  # fmt: skip
+        with _device_ctx(query.device):
+            # Triton encodes host TMA descriptors through the driver API, which needs a current CUDA context on the
+            # autograd thread before the first runtime call.
+            if query.is_cuda:
+                torch.cuda.current_stream(query.device).query()
+            if needs_v:
+                d_value = _key_gradient(value, split)
+                descs = (_desc(query, config.dv_rows), _desc(key, kb), _desc(grad, config.dv_rows), _desc(d_value, kb))
+                _dv_kernel[grid](
+                    *descs, lse, scale * _LOG2E, seq, BLOCK_M=config.dv_rows, NUM_STAGES=config.dv_stages, **launch
+                )
+            if needs_q or needs_k:
+                delta = torch.empty_like(lse)
+                _delta_kernel[(batch * heads, triton.cdiv(seq, _DELTA_ROWS))](
+                    out, grad, delta, seq, D=dim, BLOCK_M=_DELTA_ROWS
+                )
+                d_key = _key_gradient(key, split)
+                d_query = torch.zeros(query.shape, dtype=torch.float32, device=query.device)
+                r = config.dkdq_rows
+                descs = (_desc(query, r), _desc(key, kb), _desc(value, kb), _desc(grad, r), _desc(d_key, kb))
+                _dkdq_kernel[grid](
+                    *descs, d_query, lse, delta, scale * _LOG2E, scale, seq,
+                    BLOCK_M=r, NUM_STAGES=config.dkdq_stages, **launch,
+                )  # fmt: skip
         return (
             d_query.to(query.dtype) if needs_q else None,
             d_key.to(key.dtype) if needs_k else None,
@@ -254,6 +261,10 @@ def supports_wide_head_attention(query: torch.Tensor, key: torch.Tensor, value: 
     return (
         query.dtype == key.dtype == value.dtype == DTYPE
         and dim == HEAD_DIM
+        and batch > 0
+        and heads > 0
+        and kv_heads > 0
+        and seq > 0
         and key.shape == value.shape == (batch, kv_heads, seq, dim)
         and heads % kv_heads == 0
         and torch.cuda.get_device_capability(query.device)[0] == _SM_MAJOR
@@ -266,10 +277,18 @@ def wide_head_attention(
     """Causal attention over ``[B, Hq, S, D]`` / ``[B, Hkv, S, D]`` inputs; returns ``[B, Hq, S, D]``."""
     batch, heads, seq, dim = query.shape
     kv_heads = key.shape[1]
-    if dim != HEAD_DIM or key.shape != value.shape or key.shape != (batch, kv_heads, seq, dim):
+    if (
+        batch <= 0
+        or heads <= 0
+        or kv_heads <= 0
+        or seq <= 0
+        or dim != HEAD_DIM
+        or key.shape != value.shape
+        or key.shape != (batch, kv_heads, seq, dim)
+    ):
         raise ValueError(
-            f"wide_head_attention takes [B, H, S, D] query, key and value of one length and head width {HEAD_DIM}, "
-            f"got query {tuple(query.shape)}, key {tuple(key.shape)}, value {tuple(value.shape)}"
+            f"wide_head_attention takes non-empty [B, H, S, D] query, key and value of one length and head width "
+            f"{HEAD_DIM}, got query {tuple(query.shape)}, key {tuple(key.shape)}, value {tuple(value.shape)}"
         )
     if heads % kv_heads:
         raise ValueError(f"wide_head_attention: {heads} query heads do not group over {kv_heads} KV heads")

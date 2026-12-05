@@ -261,9 +261,11 @@ class _SlidingWindowAttention(torch.autograd.Function):
         out = torch.empty((batch, seq, heads, dim), dtype=query.dtype, device=query.device)
         lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=query.device)
         r, k, st = config.forward_rows, config.forward_keys, config.forward_stages
-        descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(out, r))
         kw = _kw(heads // key.shape[1], dim, r, k, st, config.warps)
         with _device_ctx(query.device):
+            if query.is_cuda:
+                torch.cuda.current_stream(query.device).query()
+            descs = (_bhsd(query, r), _bhsd(key, k), _bhsd(value, k), _bshd(out, r))
             _sliding_forward_kernel[(triton.cdiv(seq, r), batch * heads)](
                 *descs, lse, scale * _LOG2E, seq, window, heads, **kw
             )
@@ -284,6 +286,8 @@ class _SlidingWindowAttention(torch.autograd.Function):
         group, qk_scale = heads // kv_heads, scale * _LOG2E
         d_query = d_key = d_value = None
         with _device_ctx(query.device):
+            if query.is_cuda:
+                torch.cuda.current_stream(query.device).query()
             if needs_v:
                 d_value = torch.empty_like(value)
                 r, k, st = config.dv_rows, config.dv_keys, config.dv_stages
@@ -324,6 +328,9 @@ def supports_sliding_window_attention(
     return (
         query.dtype == key.dtype == value.dtype == DTYPE
         and dim in SUPPORTED_HEAD_DIMS
+        and batch > 0
+        and heads > 0
+        and kv_heads > 0
         and seq > 0
         and key.shape == value.shape == (batch, kv_heads, seq, dim)
         and heads % kv_heads == 0
@@ -345,9 +352,17 @@ def sliding_window_attention(
         raise ValueError(f"sliding_window_attention requires window >= 1, got {window}")
     b, heads, s, dim = query.shape
     kvh = key.shape[1]
-    if s <= 0 or dim not in SUPPORTED_HEAD_DIMS or key.shape != value.shape or key.shape != (b, kvh, s, dim):
+    if (
+        b <= 0
+        or heads <= 0
+        or kvh <= 0
+        or s <= 0
+        or dim not in SUPPORTED_HEAD_DIMS
+        or key.shape != value.shape
+        or key.shape != (b, kvh, s, dim)
+    ):
         raise ValueError(
-            f"sliding_window_attention takes [B, H, S, D] query, key and value of one length and head width in "
+            f"sliding_window_attention takes non-empty [B, H, S, D] query, key and value of one length and head width in "
             f"{SUPPORTED_HEAD_DIMS}, got query {tuple(query.shape)}, key {tuple(key.shape)}, value {tuple(value.shape)}"
         )
     if heads % kvh:
