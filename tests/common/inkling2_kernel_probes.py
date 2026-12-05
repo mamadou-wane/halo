@@ -9,6 +9,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton.runtime.interpreter as _triton_interp
 from accelerate.utils.operations import convert_to_fp32
 from transformers.loss.loss_utils import ForCausalLMLoss
 
@@ -466,157 +467,68 @@ def fused_ce_guard_findings() -> list[str]:
     return findings
 
 
-def residual_softmax_bwd_prep_findings(q_count: int) -> list[str]:
-    """Fused softmax+wr and 14-in-1 backward prep kernels match fp64 references across Inkling 2 block counts."""
+def residual_one_kernel_findings(q_count: int) -> list[str]:
+    """One-kernel attention-residual forward and backward match fp64 across Inkling 2 block counts and reject Q>4/K>16."""
+    orig_set_attr = _triton_interp._LangPatchScope.set_attr
+
+    def _as_index(s):
+        return int(s.handle.data.item())
+
+    def _safe_set_attr(self, obj, name, value):
+        return orig_set_attr(self, obj, name, _as_index if name == "__index__" else value)
+
+    _triton_interp._LangPatchScope.set_attr = _safe_set_attr
     findings: list[str] = []
-    n_tokens, hidden = 23, 64
+    n_tokens, hidden = 5, 48
+    bd = inkling2_residuals._col_block(hidden)
     alpha = 1.0 / math.sqrt(hidden)
-    for k_prev in (0, 1, 4, 8, 15):
-        gen = torch.Generator().manual_seed(17 + q_count * 31 + k_prev)
-        k_total = k_prev + 1
-
-        logits = torch.randn(n_tokens, k_total, q_count, dtype=torch.float32, generator=gen) * 1.5
-        inv_rms = torch.rand(n_tokens, k_total, dtype=torch.float32, generator=gen) * 0.8 + 0.2
-        gw = torch.randn(n_tokens, k_total, q_count, dtype=torch.float32, generator=gen)
-
-        z64, r64, gw64 = logits.double(), inv_rms.double(), gw.double()
-        w_ref = torch.softmax(z64, dim=-2)
-        wr_ref = w_ref * r64.unsqueeze(-1)
-        mu_ref = (w_ref * gw64).sum(dim=-2, keepdim=True)
-        gz_ref = w_ref * (gw64 - mu_ref)
-        cr2_ref = (((w_ref * gw64 + gz_ref * z64).sum(dim=-1) / hidden) * (r64 * r64)).float()
-        rw_ref = (r64.unsqueeze(-1) * w_ref).float()
-        ragz_ref = ((r64 * alpha).unsqueeze(-1) * gz_ref).float()
-
-        w_out = torch.empty_like(logits)
-        wr_out = torch.empty_like(logits)
-        inkling2_residuals._attn_res_fwd_softmax_wr_kernel[(2,)](
-            logits, inv_rms, w_out, wr_out, n_tokens, k_prev, Q=q_count, BK=16, ROWS=16, num_warps=4
-        )
-        if _rel_err(w_out, w_ref) >= 1e-6:
-            findings.append(f"Q={q_count} K={k_total}: w_out rel {_rel_err(w_out, w_ref):.3e}")
-        if _rel_err(wr_out, wr_ref) >= 1e-6:
-            findings.append(f"Q={q_count} K={k_total}: wr_out rel {_rel_err(wr_out, wr_ref):.3e}")
-
-        cr2_out = torch.empty(n_tokens, k_total, dtype=torch.float32)
-        rw_out = torch.empty_like(gw)
-        ragz_out = torch.empty_like(gw)
-        inkling2_residuals._attn_res_bwd_prep_kernel[(2,)](
-            logits,
-            w_out,
-            inv_rms,
-            gw,
-            cr2_out,
-            rw_out,
-            ragz_out,
-            n_tokens,
-            k_prev,
-            1.0 / hidden,
-            alpha,
-            Q=q_count,
-            BK=16,
-            ROWS=16,
-            num_warps=4,
-        )
-        if _rel_err(cr2_out, cr2_ref) >= 1e-5:
-            findings.append(f"Q={q_count} K={k_total}: cr2_out rel {_rel_err(cr2_out, cr2_ref):.3e}")
-        if _rel_err(rw_out, rw_ref) >= 1e-6:
-            findings.append(f"Q={q_count} K={k_total}: rw_out rel {_rel_err(rw_out, rw_ref):.3e}")
-        if _rel_err(ragz_out, ragz_ref) >= 1e-5:
-            findings.append(f"Q={q_count} K={k_total}: ragz_out rel {_rel_err(ragz_out, ragz_ref):.3e}")
-    return findings
-
-
-def residual_prep_seam_findings(k_prev: int) -> list[str]:
-    """``_FusedAttentionResidual`` routes ``K <= 16`` through the fused Triton softmax/bwd-prep kernels and ``K > 16``
-    through the PyTorch fallback, matching fp64 forward and backward across both seams."""
-    findings: list[str] = []
-    gen = torch.Generator().manual_seed(41 + k_prev)
-    B, T, H, Q = 1, 7, 32, 3
-    k_total = k_prev + 1
-    blk = torch.randn(B, T, k_prev, H, dtype=torch.bfloat16, generator=gen)
-    part = torch.randn(B, T, H, dtype=torch.float32, generator=gen)
-    q = torch.randn(Q, H, dtype=torch.bfloat16, generator=gen)
-    dout = torch.randn(Q, B, T, H, dtype=torch.float32, generator=gen)
-
-    def fake_fwd_stats(_dev, _grid, _key, args, _kw=None):
-        b_t, p_t, q_t, inv_rms, logits, _n, _kp, hid, eps, alpha, _q, _bd = args
-        stacked = torch.cat([b_t.float(), p_t.float().unsqueeze(-2)], dim=-2)
-        r = torch.rsqrt(stacked.pow(2).mean(-1) + eps)
-        inv_rms.copy_(r)
-        logits.copy_((stacked @ q_t.float().T) * (r.unsqueeze(-1) * alpha))
-
-    def fake_fwd_combine(_dev, _grid, _key, args, _kw=None):
-        b_t, p_t, wr, out, _n, _kp, _hid, _q, q_first, _bd = args
-        stacked = torch.cat([b_t.float(), p_t.float().unsqueeze(-2)], dim=-2)
-        y = wr.transpose(-1, -2) @ stacked
-        out.copy_(y.movedim(-2, 0) if q_first else y)
-
-    def fake_bwd_gw(_dev, _grid, _key, args, _kw=None):
-        b_t, p_t, inv_rms, dy, gw, _n, _kp, _hid, _q, q_first, _bd = args
-        stacked = torch.cat([b_t.float(), p_t.float().unsqueeze(-2)], dim=-2)
-        dy_nq = dy.movedim(0, -2) if q_first else dy
-        gw.copy_((stacked @ dy_nq.transpose(-1, -2)) * inv_rms.unsqueeze(-1))
-
-    def fake_bwd_grad(_dev, _grid, _key, args, _kw=None):
-        b_t, p_t, q_t, dy, rw, ragz, cr2, dblk, dpart, _n, kp, _hid, _q, q_first, _bd = args
-        stacked = torch.cat([b_t.float(), p_t.float().unsqueeze(-2)], dim=-2)
-        dy_nq = dy.movedim(0, -2) if q_first else dy
-        gs = rw @ dy_nq + ragz @ q_t.float() - cr2.unsqueeze(-1) * stacked
-        if kp > 0:
-            dblk.copy_(gs[:, :kp].to(dblk.dtype))
-        dpart.copy_(gs[:, -1].to(dpart.dtype))
-
-    prep_calls = {"fwd": 0, "bwd": 0}
-    orig_fwd_stats = inkling2_residuals._launch_attn_res_fwd_stats
-    orig_fwd_combine = inkling2_residuals._launch_attn_res_fwd_combine
-    orig_bwd_gw = inkling2_residuals._launch_attn_res_bwd_gw
-    orig_bwd_grad = inkling2_residuals._launch_attn_res_bwd_grad
-    orig_fwd_prep = inkling2_residuals._launch_attn_res_fwd_softmax_wr
-    orig_bwd_prep = inkling2_residuals._launch_attn_res_bwd_prep
-
-    def spy_fwd_prep(*args, **kwargs):
-        prep_calls["fwd"] += 1
-        return orig_fwd_prep(*args, **kwargs)
-
-    def spy_bwd_prep(*args, **kwargs):
-        prep_calls["bwd"] += 1
-        return orig_bwd_prep(*args, **kwargs)
-
-    inkling2_residuals._launch_attn_res_fwd_stats = fake_fwd_stats
-    inkling2_residuals._launch_attn_res_fwd_combine = fake_fwd_combine
-    inkling2_residuals._launch_attn_res_bwd_gw = fake_bwd_gw
-    inkling2_residuals._launch_attn_res_bwd_grad = fake_bwd_grad
-    inkling2_residuals._launch_attn_res_fwd_softmax_wr = spy_fwd_prep
-    inkling2_residuals._launch_attn_res_bwd_prep = spy_bwd_prep
     try:
-        rb, rp, rq = blk.double().requires_grad_(), part.double().requires_grad_(), q.double().requires_grad_()
-        stacked = torch.cat([rb, rp.unsqueeze(-2)], dim=-2)
-        normed = stacked * torch.rsqrt(stacked.pow(2).mean(-1, keepdim=True) + 1e-6)
-        w = (normed @ rq.T * (H**-0.5)).softmax(dim=-2)
-        rout = (w.transpose(-1, -2) @ normed).movedim(-2, 0)
-        rout.backward(dout.double())
+        for k_prev in (0, 1, 4, 15):
+            gen = torch.Generator().manual_seed(17 + q_count * 31 + k_prev)
+            k_total, use_qf = k_prev + 1, q_count > 1
+            blk = torch.randn(n_tokens, k_prev, hidden, dtype=torch.float32, generator=gen)
+            part = torch.randn(n_tokens, hidden, dtype=torch.float32, generator=gen)
+            q = torch.randn(q_count, hidden, dtype=torch.float32, generator=gen)
+            out_shape = (q_count, n_tokens, hidden) if use_qf else (n_tokens, q_count, hidden)
+            dout = torch.randn(out_shape, dtype=torch.float32, generator=gen)
 
-        fb, fp, fq = blk.clone().requires_grad_(), part.clone().requires_grad_(), q.clone().requires_grad_()
-        fout = fused_attention_residual(fb, fp, fq, 1e-6, query_first=True)
-        fout.backward(dout)
+            rb, rp, rq = blk.double().requires_grad_(), part.double().requires_grad_(), q.double().requires_grad_()
+            stacked = torch.cat([rb, rp.unsqueeze(-2)], dim=-2)
+            normed = stacked * torch.rsqrt(stacked.pow(2).mean(-1, keepdim=True) + 1e-6)
+            w = (normed @ rq.T * alpha).softmax(dim=-2)
+            ro = w.transpose(-1, -2) @ normed
+            ro = ro.movedim(-2, 0) if use_qf else ro
+            ro.backward(dout.double())
 
-        expected_calls = 1 if k_total <= inkling2_residuals._PREP_MAX_K else 0
-        if prep_calls != {"fwd": expected_calls, "bwd": expected_calls}:
-            findings.append(f"K={k_total}: prep_calls={prep_calls} expected={expected_calls}")
-        if _rel_err(fout, rout) >= 1e-4:
-            findings.append(f"K={k_total}: fout rel {_rel_err(fout, rout):.3e}")
-        if k_prev > 0 and _rel_err(fb.grad, rb.grad) >= 2e-2:
-            findings.append(f"K={k_total}: dblk rel {_rel_err(fb.grad, rb.grad):.3e}")
-        if _rel_err(fp.grad, rp.grad) >= 1e-4:
-            findings.append(f"K={k_total}: dpart rel {_rel_err(fp.grad, rp.grad):.3e}")
-        if _rel_err(fq.grad, rq.grad) >= 2e-2:
-            findings.append(f"K={k_total}: dq rel {_rel_err(fq.grad, rq.grad):.3e}")
+            out = torch.empty(out_shape)
+            ir = torch.empty(n_tokens, k_total)
+            lg = torch.empty(n_tokens, k_total, q_count)
+            wt = torch.empty_like(lg)
+            inkling2_residuals._attn_res_fwd_kernel[(n_tokens,)](
+                blk, part, q, ir, lg, wt, out, n_tokens, k_prev, hidden, 1e-6, alpha,
+                Q=q_count, QUERY_FIRST=use_qf, BD=bd, BK=inkling2_residuals._MAX_K,
+            )  # fmt: skip
+            ragz = torch.empty_like(lg)
+            db, dp = torch.empty_like(blk), torch.empty_like(part)
+            inkling2_residuals._attn_res_bwd_kernel[(n_tokens,)](
+                blk, part, q, ir, lg, wt, dout, ragz, db, dp, n_tokens, k_prev, hidden, 1.0 / hidden, alpha, 1,
+                Q=q_count, QUERY_FIRST=use_qf, BD=bd, BK=inkling2_residuals._MAX_K,
+            )  # fmt: skip
+            dq = torch.zeros(q_count, hidden)
+            if k_prev > 0:
+                dq.addmm_(ragz[:, :-1, :].reshape(-1, q_count).T, blk.reshape(-1, hidden))
+            dq.addmm_(ragz[:, -1, :].T, part)
+            for name, got, ref in (("out", out, ro), ("dp", dp, rp.grad), ("dq", dq, rq.grad)):
+                if _rel_err(got, ref) >= 1e-5:
+                    findings.append(f"Q={q_count} K={k_total}: {name} rel {_rel_err(got, ref):.3e}")
+            if k_prev > 0 and _rel_err(db, rb.grad) >= 1e-5:
+                findings.append(f"Q={q_count} K={k_total}: db rel {_rel_err(db, rb.grad):.3e}")
+        for bad_q, bad_k, label in ((5, 1, "Q>4"), (1, inkling2_residuals._MAX_K, "K>16")):
+            try:
+                fused_attention_residual(torch.zeros(1, 2, bad_k, 16), torch.zeros(1, 2, 16), torch.zeros(bad_q, 16))
+                findings.append(f"{label}: expected ValueError")
+            except ValueError:
+                pass
     finally:
-        inkling2_residuals._launch_attn_res_fwd_stats = orig_fwd_stats
-        inkling2_residuals._launch_attn_res_fwd_combine = orig_fwd_combine
-        inkling2_residuals._launch_attn_res_bwd_gw = orig_bwd_gw
-        inkling2_residuals._launch_attn_res_bwd_grad = orig_bwd_grad
-        inkling2_residuals._launch_attn_res_fwd_softmax_wr = orig_fwd_prep
-        inkling2_residuals._launch_attn_res_bwd_prep = orig_bwd_prep
+        _triton_interp._LangPatchScope.set_attr = orig_set_attr
     return findings

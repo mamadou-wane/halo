@@ -30,18 +30,9 @@ print({marker!r} + "|".join({fn}({args})))
 
 
 @pytest.mark.parametrize("q_count", [1, 3, 4], ids=["Q1", "Q3", "Q4"])
-def test_fused_residual_softmax_and_bwd_prep_kernels(q_count):
-    """Fused softmax+wr and 14-in-1 backward prep kernels match fp64 references across Inkling 2 block counts."""
-    probe = _PROBE.format(fn="residual_softmax_bwd_prep_findings", marker=_MARKER, args=f"{q_count!r}")
-    findings = probe_findings(probe, _MARKER)
-    assert not findings, "\n".join(findings)
-
-
-@pytest.mark.parametrize("k_prev", [0, 3, 15, 16], ids=["K1", "K4", "K16_fused", "K17_fallback"])
-def test_fused_attention_residual_prep_seam_end_to_end(k_prev):
-    """``_FusedAttentionResidual`` routes ``K <= 16`` through the fused Triton softmax/bwd-prep kernels and ``K > 16``
-    through the PyTorch fallback, matching fp64 forward and backward across both seams."""
-    probe = _PROBE.format(fn="residual_prep_seam_findings", marker=_MARKER, args=f"{k_prev!r}")
+def test_one_kernel_attention_residual_forward_and_backward(q_count):
+    """One-kernel attention-residual forward and backward match fp64 across Inkling 2 block counts."""
+    probe = _PROBE.format(fn="residual_one_kernel_findings", marker=_MARKER, args=f"{q_count!r}")
     findings = probe_findings(probe, _MARKER)
     assert not findings, "\n".join(findings)
 
