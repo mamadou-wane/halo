@@ -18,21 +18,10 @@ def register_kernel_warmup(warmup: KernelWarmup) -> None:
         _warmups.append(warmup)
 
 
-def _cuda_devices_for(model: nn.Module) -> list[int]:
-    if not torch.cuda.is_available():
-        return []
-    devices: set[int] = set()
-    for tensor in (*model.parameters(), *model.buffers()):
-        if tensor.device.type == "cuda":
-            devices.add(tensor.device.index if tensor.device.index is not None else torch.cuda.current_device())
-    if torch.cuda.is_initialized():
-        devices.add(torch.cuda.current_device())
-    return sorted(devices)
-
-
 def warm_registered_kernels(model: nn.Module) -> None:
-    """Runs every registered warm-up with autograd on, inference mode off, and RNG state isolated so dummy warm-up
+    """Runs every registered warm-up with autograd on, inference mode off, and forked CPU/CUDA RNG so dummy warm-up
     draws never shift later parameter or adapter initialization."""
-    with torch.random.fork_rng(devices=_cuda_devices_for(model)), torch.inference_mode(False), torch.enable_grad():
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() and torch.cuda.is_initialized() else []
+    with torch.random.fork_rng(devices=devices), torch.inference_mode(False), torch.enable_grad():
         for warmup in _warmups:
             warmup(model)

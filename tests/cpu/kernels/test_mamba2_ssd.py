@@ -1,0 +1,281 @@
+#!/usr/bin/env python
+"""CPU tests for Nemotron-H Mamba-2 SSD and grouped gated RMSNorm kernels: interpreted fp64 parity, SM90/SM103
+compilation, fallback guards, once-per-reason rank-0 logging, and warm-up RNG isolation."""
+
+from __future__ import annotations
+
+import logging
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.nn as nn
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from halo.kernels import mamba2_ssd
+from halo.kernels.mamba2_ssd import (
+    grouped_gated_rmsnorm_fallback_reason,
+    mamba2_chunk_scan_fallback_reason,
+)
+from halo.models import kernel_warmups
+from halo.models.families import nemotron_h
+from tests.common.repo import probe_findings
+
+_MARKER = "NEMOTRON_MAMBA_FINDINGS:"
+_INTERP_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn.functional as F
+from triton.runtime import interpreter as _ti
+_orig = _ti._patch_lang_tensor
+def _patch_t(t, s):
+    _orig(t, s)
+    t.__index__ = lambda self: int(self.handle.data.item())
+_ti._patch_lang_tensor = _patch_t
+from halo.kernels.mamba2_ssd import fused_grouped_gated_rmsnorm, fused_mamba2_chunk_scan
+from tests.common.numerics import fro_rel_err as _rel
+
+findings = []
+
+def _ref_fp64(x, dt, A, B, C, D=None, dt_bias=None, init=None, dt_softplus=True, dt_limit=(0.0, float("inf")), seq_idx=None):
+    Bs, S, H, P = x.shape
+    R = H // B.shape[2]
+    x64, dt64, A64 = x.double(), dt.double(), A.double()
+    B64, C64 = B.double().repeat_interleave(R, 2), C.double().repeat_interleave(R, 2)
+    if dt_bias is not None:
+        dt64 = dt64 + dt_bias.double()[None, None, :]
+    if dt_softplus:
+        dt64 = F.softplus(dt64)
+    dt64 = torch.clamp(dt64, min=dt_limit[0], max=dt_limit[1])
+    h = torch.zeros((Bs, H, P, B.shape[3]), dtype=torch.float64) if init is None else init.double().clone()
+    ys = []
+    for t in range(S):
+        if seq_idx is not None and t > 0:
+            h = h * (1.0 - (seq_idx[:, t] != seq_idx[:, t - 1]).double()[:, None, None, None])
+        h = torch.exp(dt64[:, t, :, None, None] * A64[None, :, None, None]) * h + (dt64[:, t, :, None, None] * x64[:, t, :, :, None]) * B64[:, t, :, None, :]
+        yt = (h * C64[:, t, :, None, :]).sum(-1)
+        if D is not None:
+            yt = yt + D.double()[None, :, None] * x64[:, t]
+        ys.append(yt)
+    return torch.stack(ys, 1), h
+
+def _check_scan(name, B=1, S=256, H=4, G=2, P=16, N=16, Q=128, extreme=False, seq_lens=None, use_init=False, ret_fin=False, has_d=True, has_bias=True, dt_softplus=True, dt_limit=(0.0, float("inf")), strided=False):
+    torch.manual_seed(42)
+    if strided:
+        x = torch.randn(B, S, H * P + 37)[:, :, : H * P].view(B, S, H, P).detach().requires_grad_(True)
+        B_t = torch.randn(B, S, G * N + 19)[:, :, : G * N].view(B, S, G, N).detach().requires_grad_(True)
+        C_t = torch.randn(B, S, G * N + 19)[:, :, : G * N].view(B, S, G, N).detach().requires_grad_(True)
+        dt = (torch.randn(B, S, H + 11)[:, :, :H] * 0.5).detach().requires_grad_(True)
+    else:
+        x = torch.randn(B, S, H, P, requires_grad=True)
+        B_t = torch.randn(B, S, G, N, requires_grad=True)
+        C_t = torch.randn(B, S, G, N, requires_grad=True)
+        dt = (torch.randn(B, S, H) * (12.0 if extreme else 0.5) + (10.0 if extreme else 0.3)).detach().requires_grad_(True)
+    A = (-torch.linspace(10.0, 80.0, H) if extreme else -torch.linspace(0.5, 4.0, H)).detach().requires_grad_(True)
+    D = torch.randn(H, requires_grad=True) if has_d else None
+    db = (torch.randn(H) + (5.0 if extreme else 0.0)).detach().requires_grad_(True) if has_bias else None
+    init = torch.randn(B, H, P, N, requires_grad=True) if use_init else None
+    sq = torch.cat([torch.full((L,), i, dtype=torch.int32) for i, L in enumerate(seq_lens)]).unsqueeze(0).expand(B, -1).contiguous() if seq_lens else None
+    xr, dtr, Ar, Br, Cr = (t.detach().double().requires_grad_(True) for t in (x, dt, A, B_t, C_t))
+    Dr = D.detach().double().requires_grad_(True) if has_d else None
+    dbr = db.detach().double().requires_grad_(True) if has_bias else None
+    ir = init.detach().double().requires_grad_(True) if use_init else None
+    yr, fr = _ref_fp64(xr, dtr, Ar, Br, Cr, Dr, dbr, ir, dt_softplus, dt_limit, sq)
+    go = torch.randn_like(yr, dtype=torch.float32)
+    gf = torch.randn_like(fr, dtype=torch.float32) if ret_fin else None
+    ((yr * go.double()).sum() + ((fr * gf.double()).sum() if ret_fin else 0.0)).backward()
+    res = fused_mamba2_chunk_scan(x, dt, A, B_t, C_t, Q, D=D, dt_bias=db, initial_states=init, dt_softplus=dt_softplus, dt_limit=dt_limit, return_final_states=ret_fin, seq_idx=sq)
+    yf, ff = res if ret_fin else (res, None)
+    ((yf * go).sum() + ((ff * gf).sum() if ret_fin else 0.0)).backward()
+    errs = [_rel(yf, yr), _rel(x.grad, xr.grad), _rel(dt.grad, dtr.grad), _rel(A.grad, Ar.grad), _rel(B_t.grad, Br.grad), _rel(C_t.grad, Cr.grad)]
+    if has_d: errs.append(_rel(D.grad, Dr.grad))
+    if has_bias: errs.append(_rel(db.grad, dbr.grad))
+    if use_init: errs.append(_rel(init.grad, ir.grad))
+    if ret_fin: errs.append(_rel(ff, fr))
+    if max(errs) > 1e-5:
+        findings.append(f"{{name}}:max={{max(errs):.2e}}")
+
+_check_scan("extreme_unpacked_Q128", S=256, Q=128, extreme=True)
+_check_scan("extreme_packed_unaligned_Q128", S=256, Q=128, extreme=True, seq_lens=(70, 58, 90, 38))
+_check_scan("Q256_nq8", S=300, Q=256)
+_check_scan("init_final_strided_clamp", B=2, S=150, Q=64, use_init=True, ret_fin=True, dt_limit=(0.1, 1.5), strided=True)
+_check_scan("noD_noBias_noSoftplus", S=96, Q=32, has_d=False, has_bias=False, dt_softplus=False)
+
+for has_gate in (True, False):
+    torch.manual_seed(7)
+    raw = torch.randn(2, 17, 128 * 3)
+    xn = raw[:, :, :128].clone().requires_grad_(True)
+    gn = raw[:, :, 128:256].detach().requires_grad_(True) if has_gate else None
+    wn = torch.randn(128, requires_grad=True)
+    yf = fused_grouped_gated_rmsnorm(xn, gn, wn, 32, 1e-5)
+    go = torch.randn_like(yf)
+    (yf * go).sum().backward()
+    xr2 = xn.detach().double().requires_grad_(True)
+    gr2 = gn.detach().double().requires_grad_(True) if has_gate else None
+    wr2 = wn.detach().double().requires_grad_(True)
+    z = xr2 * F.silu(gr2) if has_gate else xr2
+    zg = z.view(2, 17, 4, 32)
+    yr2 = wr2 * (zg * torch.rsqrt(zg.pow(2).mean(-1, keepdim=True) + 1e-5)).view(2, 17, 128)
+    (yr2 * go.double()).sum().backward()
+    nerrs = [_rel(yf, yr2), _rel(xn.grad, xr2.grad), _rel(wn.grad, wr2.grad)] + ([_rel(gn.grad, gr2.grad)] if has_gate else [])
+    if max(nerrs) > 1e-5:
+        findings.append(f"norm(gate={{has_gate}}):max={{max(nerrs):.2e}}")
+
+xe = torch.empty(0, 128, requires_grad=True)
+ge = torch.empty(0, 128, requires_grad=True)
+we = torch.ones(128, requires_grad=True)
+fused_grouped_gated_rmsnorm(xe, ge, we, 32, 1e-5).sum().backward()
+if xe.grad.shape != (0, 128) or ge.grad.shape != (0, 128) or not torch.equal(we.grad, torch.zeros_like(we)):
+    findings.append("empty_norm")
+
+print({_MARKER!r} + "|".join(findings))
+"""
+
+_BF16_PTRS = frozenset(
+    {"x_ptr", "dt_ptr", "b_ptr", "c_ptr", "d_ptr", "bias_ptr", "ddt_raw_ptr", "g_ptr", "w_ptr", "dg_ptr"}
+)
+_I32_PTRS = frozenset({"seq_ptr"})
+_I64_SCALARS = frozenset(
+    {
+        "sdt_b",
+        "sdt_s",
+        "sx_b",
+        "sx_s",
+        "sx_h",
+        "sb_b",
+        "sb_s",
+        "sb_g",
+        "sc_b",
+        "sc_s",
+        "sc_g",
+        "sseq_b",
+        "sx_m",
+        "sg_m",
+        "sdy_m",
+    }
+)
+_FP32_SCALARS = frozenset({"dt_min", "dt_max", "eps"})
+
+
+def _arg_type(name: str, const: dict) -> str:
+    if name in const:
+        return "constexpr"
+    if name in _I32_PTRS:
+        return "*i32"
+    if name in _BF16_PTRS:
+        return "*bf16"
+    if name.endswith("_ptr"):
+        return "*fp32"
+    if name in _I64_SCALARS:
+        return "i64"
+    return "fp32" if name in _FP32_SCALARS else "i32"
+
+
+def test_interpreted_mamba2_ssd_and_norm_match_fp64():
+    findings = probe_findings(_INTERP_PROBE, _MARKER)
+    assert not findings, "\n".join(findings)
+
+
+def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
+    base = {"HAS_SEQ_IDX": True, "DOT_PREC": 1, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
+    specs = (
+        (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
+        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
+        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 3),
+        (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}, 4, 3),
+        (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}, 4, 3),
+        (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}, 4, 3),
+        (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 8, 2),
+        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 3),
+        (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 1, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}, 8, 2),
+        (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}, 8, 2),
+        (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}, 4, 2),
+        (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 8, 2),
+        (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "OUT_FP32": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}, 4, 3),
+        (mamba2_ssd._grouped_gated_rmsnorm_bwd_kernel, {"HAS_GATE": True, "COMPUTE_DW": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}, 4, 3),
+    )  # fmt: skip
+    assert {fn for fn, *_ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS)
+    for fn, const, nw, ns in specs:
+        sig = {name: _arg_type(name, const) for name in fn.arg_names}
+        src = ASTSource(fn, signature=sig, constexprs=const)
+        for cc in (90, 103):
+            ptx = triton.compile(
+                src, target=GPUTarget("cuda", cc, 32), options={"num_warps": nw, "num_stages": ns}
+            ).asm["ptx"]
+            assert ptx and ".local" not in ptx, f"{fn.__name__} sm_{cc} spilled to .local"
+
+
+def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):
+    def _fake(shape, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            is_cuda=True,
+            dtype=dtype,
+            shape=shape,
+            ndim=len(shape),
+            numel=lambda: int(torch.Size(shape).numel()),
+            device=torch.device("cpu"),
+        )
+
+    x, dt, A, B_t, C_t = (
+        _fake((1, 16, 4, 16)),
+        _fake((1, 16, 4)),
+        _fake((4,), torch.float32),
+        _fake((1, 16, 2, 16)),
+        _fake((1, 16, 2, 16)),
+    )
+    assert mamba2_chunk_scan_fallback_reason(x, dt, A, B_t, C_t, 16, None) is None
+    assert "chunk_size=12" in mamba2_chunk_scan_fallback_reason(x, dt, A, B_t, C_t, 12, None)
+    with patch.dict(os.environ, {"HALO_NEMOTRON_MAMBA_KERNELS": "0"}):
+        assert mamba2_chunk_scan_fallback_reason(x, dt, A, B_t, C_t, 16, None) == "HALO_NEMOTRON_MAMBA_KERNELS=0"
+
+    # Non-plain weight falls back cleanly on grouped gated RMSNorm.
+    class _SubTensor(torch.Tensor):
+        pass
+
+    w_sub = torch.ones(64).as_subclass(_SubTensor)
+    assert "non-plain weight" in grouped_gated_rmsnorm_fallback_reason(_fake((2, 64)), None, w_sub, 32)
+
+    # _document_chunk_scan routes fp32 to eager grouped path and warns once on rank 0.
+    nemotron_h._warned_fallbacks.clear()
+    with patch.object(nemotron_h, "_grouped_chunk_scan", return_value=(torch.zeros(1, 8, 4, 16), None)) as eager_mock:
+        fp32_x = _fake((1, 8, 4, 16), torch.float32)
+        with caplog.at_level(logging.WARNING, logger=nemotron_h.__name__):
+            for _ in range(2):
+                nemotron_h._document_chunk_scan(
+                    fp32_x, dt, A, B_t, C_t, 16, None, None, None, True, (0.0, float("inf")), False
+                )
+    assert eager_mock.call_count == 2
+    warns = [r.getMessage() for r in caplog.records if "fp32 scan uses eager grouped path" in r.getMessage()]
+    assert len(warns) == 1
+
+    # Multi-doc seq_idx with return_final_states raises ValueError on the fused path too.
+    sq_multi = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
+    with patch.object(nemotron_h, "mamba2_chunk_scan_fallback_reason", return_value=None):
+        with pytest.raises(ValueError, match="several documents"):
+            nemotron_h._document_chunk_scan(
+                x, dt, A, B_t, C_t, 16, None, None, None, True, (0.0, float("inf")), True, seq_idx=sq_multi
+            )
+
+    # warm_registered_kernels isolates CPU RNG state.
+    def _rng_warmup(_model):
+        torch.randn(16)
+        torch.randint(0, 1000, (8,))
+
+    mod = nn.Linear(4, 4)
+    kernel_warmups.register_kernel_warmup(_rng_warmup)
+    try:
+        torch.manual_seed(1234)
+        before = torch.get_rng_state().clone()
+        kernel_warmups.warm_registered_kernels(mod)
+        assert torch.equal(torch.get_rng_state(), before)
+    finally:
+        kernel_warmups._warmups.remove(_rng_warmup)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
