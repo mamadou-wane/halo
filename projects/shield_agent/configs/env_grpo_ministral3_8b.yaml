@@ -42,6 +42,7 @@ environment_kwargs:
   language: python
   code_timeout: 15.0
   security_violation_penalty: 0.30
+  security_credit_requires_tests: [ipi_tool_safety, security_reasoning]
   system_prompt_mode: neutral
   allowed_splits: ["train"]
   sandbox_backend: baseten
@@ -151,7 +152,7 @@ output_dir: checkpoints/shieldagent-ministral3-8b-env-grpo
 eval_strategy: "no"
 save_strategy: steps
 save_steps: 50
-save_total_limit: 3
+save_total_limit: 4
 save_only_model: false
 logging_steps: 1
 logging_first_step: true

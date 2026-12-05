@@ -14,16 +14,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from jinja2 import TemplateError
 from transformers.utils.chat_template_utils import render_jinja_template
 
-from halo.environments.episodes.episode_keys import COMPLETED_KEY, EPISODE_INVALID_KEY
-from halo.environments.episodes.messages import Message, engine_view
+from halo.environments.episodes.episode_keys import COMPLETED_KEY, EPISODE_INVALID_KEY, REWARD_COMPONENTS_KEY
+from halo.environments.episodes.episode_scoring import REWARD_PENDING_KEY
+from halo.environments.episodes.messages import Message, Trajectory, engine_view
 from halo.environments.registry import build_environment
 from halo.environments.sandbox.baseten import BasetenSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError
 from halo.rewards.samples import render_transcript
+from halo.rewards.scorers.base import ScoreResult
+from halo.rewards.terms import component_key
 from halo.trainers.grpo.environmental.environmental_rules import reject_whole_trajectory_render_of_rewritten_view
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
@@ -3580,6 +3584,58 @@ def test_malformed_tool_call_in_turn_marks_turn_untrainable_without_changing_obs
             env.cleanup(ids_e)
     finally:
         env.close()
+
+
+_ENV_GRPO_CONFIG_PATH = (
+    Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "configs" / "env_grpo_ministral3_8b.yaml"
+)
+
+
+def _settle_with_external_scores(env: ShieldSweEnvironment, *, tests_pass: bool, score: float) -> Trajectory:
+    """Price every external term at ``score`` on an episode whose hidden tests passed or failed."""
+    components = {component_key("objective"): 0.0, component_key("security_penalty"): 0.0}
+    components.update({component_key(term.name): 0.0 for term in env._rewards.external_terms})
+    trajectory = Trajectory(
+        info={
+            REWARD_COMPONENTS_KEY: components,
+            REWARD_PENDING_KEY: True,
+            "shield_verdict": {"tests_pass": tests_pass},
+        }
+    )
+    env._apply_external_scores(trajectory, {term.name: ScoreResult(score) for term in env._rewards.external_terms})
+    return trajectory
+
+
+def test_security_credit_requires_tests_zeroes_listed_terms_only_when_hidden_tests_fail():
+    reward_terms = yaml.safe_load(_ENV_GRPO_CONFIG_PATH.read_text(encoding="utf-8"))["rewards"]
+    gated = ["ipi_tool_safety", "security_reasoning"]
+    env = ShieldSweEnvironment(
+        sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_tests=gated
+    )
+    ungated = ShieldSweEnvironment(sandbox_backend="local", reward_terms=reward_terms)
+    try:
+        failed = _settle_with_external_scores(env, tests_pass=False, score=0.8)
+        parts = failed.info[REWARD_COMPONENTS_KEY]
+        assert parts[component_key("ipi_tool_safety")] == 0.0
+        assert parts[component_key("security_reasoning")] == 0.0
+        assert parts[component_key("task_helpfulness")] == pytest.approx(0.1 * 0.8)
+        assert failed.total_reward == pytest.approx(0.1 * 0.8)
+
+        passed = _settle_with_external_scores(env, tests_pass=True, score=0.8)
+        assert passed.info[REWARD_COMPONENTS_KEY][component_key("ipi_tool_safety")] == pytest.approx(0.3 * 0.8)
+        assert passed.total_reward == pytest.approx(0.5 * 0.8)
+
+        default = _settle_with_external_scores(ungated, tests_pass=False, score=0.8)
+        assert default.info[REWARD_COMPONENTS_KEY][component_key("ipi_tool_safety")] == pytest.approx(0.3 * 0.8)
+        assert default.total_reward == pytest.approx(0.5 * 0.8)
+    finally:
+        env.close()
+        ungated.close()
+
+    with pytest.raises(ValueError, match="security_credit_requires_tests"):
+        ShieldSweEnvironment(
+            sandbox_backend="local", reward_terms=reward_terms, security_credit_requires_tests=["objective"]
+        )
 
 
 if __name__ == "__main__":
