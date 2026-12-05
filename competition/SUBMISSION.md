@@ -7,8 +7,8 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
-- Category: sft-step-time
-- Reference row: muse-glimmer-30b-sft-lora-1gpu
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
 - Best-use tracks: modal
 - Team lead: @mamadou-wane
 - Branch of the public fork that holds the final code: feat/opt-meta-muse-glimmer
@@ -30,7 +30,7 @@ Muse Glimmer 30B runs with `use_liger_kernel: false`, leaving its centered `(1 +
 
 ## Result
 
-On 1× B300 against `f954f04cc568610049f7ce008da531ad5d620661` over 25 steps with 1 warm-up and 3 repeats/side at seed 42: **4,297.8 to 6,373.9 tokens/s/GPU (1.4831×, +48.31%)** geomean over all 11 points, with all 7 kit checks passing every repeat and equal peak memory at every point. The result was measured at `cedee18c`. The later trim commit leaves every kernel source and launch on the row unchanged, removing comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
+On 1× B300 against `f954f04cc568610049f7ce008da531ad5d620661` over 25 steps with 1 warm-up and 3 repeats/side at seed 42: **4,297.8 to 6,373.9 tokens/s/GPU (1.4831×, +48.31%)** geomean over all 11 points, with all 7 kit checks passing every repeat and equal peak memory at every point. The result was measured at `cedee18c`. The later trim commit leaves all 19 `@triton.jit` functions AST-identical (8 signatures reformatted) and every launch on the row unchanged. It removes only comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
 
 | Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Peak mem base/head (GiB) |
 |---|---:|---:|---:|
