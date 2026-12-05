@@ -234,7 +234,7 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
             )
             assert o_err <= 1e-3, f"H={H} sq={sq is not None} out={o_err:.2e}"
             for n, err in g_errs.items():
-                tol = 1.5e-3 if n == "A" else (3e-3 if n in ("x", "B", "C") else 5e-3)
+                tol = 1.5e-3 if n == "A" else (2.5e-3 if n in ("x", "B", "C") else 5e-3)
                 assert err <= tol, f"H={H} sq={sq is not None} {n}={err:.2e} all={g_errs}"
             # Bitwise determinism
             tf2 = [t.detach().clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, db0)]

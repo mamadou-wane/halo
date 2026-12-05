@@ -920,7 +920,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
-            H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk, num_warps=4 if inter_prec in (1, 2) else 8,
+            H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=2 if inter_prec != 0 else 3,
         )  # fmt: skip
 
         states_in = torch.empty_like(chunk_states)
@@ -953,7 +954,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
-            num_warps=8, num_stages=2,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=1 if inter_prec != 0 else 2,
         )  # fmt: skip
 
         ctx.save_for_backward(
@@ -1047,7 +1048,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             dout, c_c, da_hi, seq_arg, dsloc,
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
-            H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk, num_warps=4 if inter_prec in (1, 2) else 8,
+            H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=2 if inter_prec != 0 else 3,
         )  # fmt: skip
 
         # 2. Reverse state passing -> dchunk_states, dinitial_states, ddA_cs[Q-1]
@@ -1075,7 +1077,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             dout, x_c, cb, dt_out, da_hi, da_lo, seq_arg, dcb, dda_intra, off_row, off_col,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
-            H=H, G=G, R=R, P=P, Q=Q, BM=bm_dcb, BN=bm_dcb, BP=bp, N_Q=n_q_dcb, num_warps=8, num_stages=2,
+            H=H, G=G, R=R, P=P, Q=Q, BM=bm_dcb, BN=bm_dcb, BP=bp, N_Q=n_q_dcb,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=3 if inter_prec != 0 else 2,
         )  # fmt: skip
         if n_q_dcb > 1:
             col_blk = off_col.sum(dim=3).view(B, H, n_chunks, n_q_dcb, bm_dcb)
@@ -1089,7 +1092,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
                 for q_idx in range(1, n_q_dcb - 1):
                     dda_v[..., q_idx, :].add_(totals[..., :q_idx, q_idx + 1 :].sum(dim=(-2, -1)).unsqueeze(-1))
 
-        bn_dc = min(32, bn)
+        bn_dc = bn if inter_prec != 0 else min(32, bn)
         n_n_dc = triton.cdiv(N, bn_dc)
         dc_f32 = torch.empty((B, S, G, N), device=dev, dtype=torch.float32)
         dda_off = torch.empty((B, H, n_chunks, n_n_dc, Q), device=dev, dtype=torch.float32)
@@ -1098,7 +1101,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, b_c.stride(0), b_c.stride(1), b_c.stride(2),
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
-            H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BN=bn_dc, BK=bk, BP=bp, N_N=n_n_dc, num_warps=8, num_stages=2,
+            H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BN=bn_dc, BK=bk, BP=bp, N_N=n_n_dc,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=3 if inter_prec != 0 else 2,
         )  # fmt: skip
         n_n = triton.cdiv(N, bn)
 
@@ -1123,7 +1127,8 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
-            H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn, num_warps=8, num_stages=2,
+            H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=1 if inter_prec != 0 else 2,
         )  # fmt: skip
         # 5. Subtraction-free d(dA) assembly + softplus/clamp chain rule -> ddt_raw, dA, ddt_bias
         dda_off_sum = dda_off.sum(dim=3)
