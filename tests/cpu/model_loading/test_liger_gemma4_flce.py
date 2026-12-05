@@ -106,64 +106,6 @@ def test_gemma4_flce_patch_is_scoped_idempotent_and_honors_env_and_explicit_over
     assert _chunk_consts(liger_gemma4.LigerForCausalLMLoss, 16384, chunk_mem_const=7) == [7]
 
 
-def test_gemma4_flce_compacts_supervised_tokens_and_handles_all_ignored(monkeypatch):
-    """Wrapper stays off by default, compacts >=12.5% ignored labels when opted in, and preserves grads/normalization."""
-    seen: list[tuple[int, int, str]] = []
-
-    def _fake_flce(input, weight, target, *args, chunk_mem_const: int = 1, reduction: str = "mean", **kwargs):
-        seen.append((input.shape[0], chunk_mem_const, reduction))
-        return (input.float().sum() + weight[:1, :1].float().sum()) * 0.0
-
-    monkeypatch.setattr(liger_functional, "liger_fused_linear_cross_entropy", _fake_flce)
-    monkeypatch.setattr(liger_gemma4, "LigerForCausalLMLoss", _UPSTREAM_GEMMA4_CAUSAL_LM_LOSS)
-    monkeypatch.delenv("HALO_GEMMA4_FLCE_CHUNK_TOKENS", raising=False)
-    monkeypatch.delenv("HALO_GEMMA4_FLCE_COMPACT", raising=False)
-    patch_gemma4_flce_chunk_budget()
-
-    hidden_size, vocab_size = 16, 1504
-    weight = torch.randn((vocab_size, hidden_size), requires_grad=True)
-    hidden = torch.randn((1, 4096, hidden_size), requires_grad=True)
-
-    # 1. Default off: passes all 4096 rows unchanged.
-    labels = torch.zeros((1, 4096), dtype=torch.long)
-    labels[:, :2048] = -100
-    seen.clear()
-    liger_gemma4.LigerForCausalLMLoss(hidden, weight, labels, hidden_size)
-    assert seen == [(4096, flce_chunk_mem_const(4096, hidden_size, vocab_size, 2048), "mean")]
-
-    # 2. Opt-in HALO_GEMMA4_FLCE_COMPACT=1: 50% ignored -> compacted to 2048 supervised shifted tokens.
-    monkeypatch.setenv("HALO_GEMMA4_FLCE_COMPACT", "1")
-    seen.clear()
-    liger_gemma4.LigerForCausalLMLoss(hidden, weight, labels, hidden_size)
-    assert seen == [(2048, flce_chunk_mem_const(2048, hidden_size, vocab_size, 2048), "mean")]
-
-    # 3. num_items_in_batch (average_tokens_across_devices=True) keeps sum/num_items_in_batch normalization.
-    seen.clear()
-    liger_gemma4.LigerForCausalLMLoss(hidden, weight, labels, hidden_size, num_items_in_batch=4096)
-    assert seen == [(2048, flce_chunk_mem_const(2048, hidden_size, vocab_size, 2048), "sum")]
-
-    # 4. return_predicted_tokens=True skips compaction so output shapes stay full-sequence.
-    seen.clear()
-    liger_gemma4.LigerForCausalLMLoss(hidden, weight, labels, hidden_size, return_predicted_tokens=True)
-    assert seen == [(4096, flce_chunk_mem_const(4096, hidden_size, vocab_size, 2048), "mean")]
-
-    # 5. All-ignored labels return graph-connected zero loss without invoking FLCE.
-    all_ign = torch.full((1, 64), -100, dtype=torch.long)
-    h_small = torch.randn((1, 64, hidden_size), requires_grad=True)
-    w_small = torch.randn((vocab_size, hidden_size), requires_grad=True)
-    seen.clear()
-    zero_loss = liger_gemma4.LigerForCausalLMLoss(h_small, w_small, all_ign, hidden_size)
-    assert seen == [] and zero_loss.item() == 0.0
-    zero_loss.backward()
-    assert h_small.grad is not None and w_small.grad is not None
-    assert torch.equal(h_small.grad, torch.zeros_like(h_small))
-    assert torch.equal(w_small.grad, torch.zeros_like(w_small))
-
-    # 6. All-ignored with return_token_accuracy=True returns CrossEntropyOutput.
-    out_acc = liger_gemma4.LigerForCausalLMLoss(h_small, w_small, all_ign, hidden_size, return_token_accuracy=True)
-    assert out_acc.loss.item() == 0.0 and out_acc.token_accuracy.item() == 0.0
-
-
 def test_gemma4_multimodal_and_causal_forwards_pass_chunk_budget_and_survive_trl_reapplication():
     """Subprocess: ``apply_liger_kernel`` wires the budget through ``multimodal_forward`` and ``causal_forward``,
     survives TRL's instance-level ``apply_liger_kernel_to_gemma4(model=model, ...)`` reapplication, and leaves

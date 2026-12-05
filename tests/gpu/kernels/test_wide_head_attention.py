@@ -30,13 +30,7 @@ FP64_REL_TOL, SDPA_ERROR_RATIO, MODEL_ERROR_RATIO, MODEL_ERROR_FLOOR = 2e-2, 2.0
 LAUNCH_LENGTHS = (1, 37, 333, 2048, 2049, 4100)
 LAUNCH_VARIANTS = ((2, SCALE), (1, HEAD_DIM**-0.5), (1, 1))
 TIMED_LENGTHS = (2048, 8192, 16384)
-KERNELS = (
-    kernels._forward_gqa_kernel,
-    kernels._delta_kernel,
-    kernels._dv_kernel,
-    kernels._dkdq_kernel,
-    kernels._reduce_hs_kernel,
-)
+KERNELS = (kernels._forward_kernel, kernels._delta_kernel, kernels._dv_kernel, kernels._dkdq_kernel)
 
 _probe = [torch.zeros(1, h, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) for h in (HEADS, KV_HEADS, KV_HEADS)]
 if not supports_wide_head_attention(*_probe):

@@ -53,7 +53,7 @@ def test_every_length_launches_the_binaries_the_warm_up_compiled():
 def test_the_launch_key_check_fails_its_negative_control():
     """A forward kernel specialized on the sequence length compiles apart for each class of it."""
     findings = _probe("launch_key_findings", setup="reference.rebuild_forward_kernel_specialized()\n")
-    assert findings and all(finding.startswith("_forward_gqa_kernel: ['S']") for finding in findings), findings
+    assert findings and all(finding.startswith("_forward_kernel: ['S']") for finding in findings), findings
 
 
 def _inputs(heads=16, kv_heads=2, seq=8, head_dim=512, dtype=torch.bfloat16, kv_seq=None):
