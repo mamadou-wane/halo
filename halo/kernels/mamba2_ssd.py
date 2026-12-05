@@ -202,12 +202,12 @@ def _chunk_state_fwd_kernel(
             same = km
         diff = (da_last_hi - da_k_hi) + (da_last_lo - da_k_lo)
         sc = tl.where(same, tl.exp(tl.where(same, diff, -1e9)) * dt_k, 0.0)
-        # x_T: [BP, BK], B: [BK, BN]
-        x_ptrs = x_ptr + b * sx_b + t[None, :] * sx_s + h * sx_h + p_off[:, None]
-        x_t = tl.load(x_ptrs, mask=p_m[:, None] & same[None, :], other=0.0).to(tl.float32) * sc[None, :]
+        # x_k: [BK, BP] coalesced load -> transpose to [BP, BK]; B: [BK, BN]
+        x_ptrs = x_ptr + b * sx_b + t[:, None] * sx_s + h * sx_h + p_off[None, :]
+        x_k = tl.load(x_ptrs, mask=same[:, None] & p_m[None, :], other=0.0).to(tl.float32) * sc[:, None]
         b_ptrs = b_ptr + b * sb_b + t[:, None] * sb_s + g * sb_g + n_off[None, :]
         b_t = tl.load(b_ptrs, mask=same[:, None] & n_m[None, :], other=0.0).to(tl.float32)
-        acc = _dot(x_t, b_t, acc, DOT_PREC)
+        acc = _dot(tl.trans(x_k), b_t, acc, DOT_PREC)
 
     st_base = (bc * H + h) * (P * N)
     tl.store(
@@ -320,10 +320,10 @@ def _bmm_cb_fwd_kernel(
         c_t = tl.load(
             c_ptr + b * sc_b + tm[:, None] * sc_s + g * sc_g + k[None, :], mask=mm[:, None] & km[None, :], other=0.0
         ).to(tl.float32)
-        b_t = tl.load(
-            b_ptr + b * sb_b + tn[None, :] * sb_s + g * sb_g + k[:, None], mask=km[:, None] & nm[None, :], other=0.0
+        b_n = tl.load(
+            b_ptr + b * sb_b + tn[:, None] * sb_s + g * sb_g + k[None, :], mask=nm[:, None] & km[None, :], other=0.0
         ).to(tl.float32)
-        acc = _dot(c_t, b_t, acc, DOT_PREC)
+        acc = _dot(c_t, tl.trans(b_n), acc, DOT_PREC)
     cb_base = (bc * G + g) * (Q * Q)
     tl.store(
         cb_ptr + cb_base + m_off[:, None].to(tl.int64) * Q + n_off[None, :],
@@ -371,12 +371,12 @@ def _chunk_scan_fwd_kernel(
         c_t = tl.load(
             c_ptr + b * sc_b + tm[:, None] * sc_s + g * sc_g + n[None, :], mask=mm[:, None] & nm[None, :], other=0.0
         ).to(tl.float32)
-        s_t = tl.load(
-            st_in_ptr + st_base + p_off[None, :].to(tl.int64) * N + n[:, None],
-            mask=nm[:, None] & pm[None, :],
+        s_p = tl.load(
+            st_in_ptr + st_base + p_off[:, None].to(tl.int64) * N + n[None, :],
+            mask=pm[:, None] & nm[None, :],
             other=0.0,
         )
-        acc = _dot(c_t, s_t, acc, DOT_PREC)
+        acc = _dot(c_t, tl.trans(s_p), acc, DOT_PREC)
     if HAS_SEQ_IDX:  # noqa: SIM108
         off_ok = mm & (c > 0) & (d_m == d_prev)
     else:
@@ -461,20 +461,20 @@ def _chunk_scan_bwd_dstates_kernel(
         else:
             ok = km
         sc = tl.where(ok, tl.exp(tl.where(ok, da_k, -1e9)), 0.0)
-        do_t = (
+        do_k = (
             tl.load(
-                dout_ptr + (b * S + tk[None, :]) * (H * P) + h * P + p_off[:, None],
-                mask=pm[:, None] & ok[None, :],
+                dout_ptr + (b * S + tk[:, None]) * (H * P) + h * P + p_off[None, :],
+                mask=ok[:, None] & pm[None, :],
                 other=0.0,
             ).to(tl.float32)
-            * sc[None, :]
+            * sc[:, None]
         )
         c_t = tl.load(
             c_ptr + b * sc_b + tk[:, None] * sc_s + g * sc_g + n_off[None, :],
             mask=ok[:, None] & nm[None, :],
             other=0.0,
         ).to(tl.float32)
-        acc = _dot(do_t, c_t, acc, DOT_PREC)
+        acc = _dot(tl.trans(do_k), c_t, acc, DOT_PREC)
 
     st_base = (bc * H + h) * (P * N)
     tl.store(
@@ -536,12 +536,12 @@ def _bwd_dcb_kernel(
                 mask=mm[:, None] & pm[None, :],
                 other=0.0,
             ).to(tl.float32)
-            x_t = tl.load(
-                x_ptr + b * sx_b + tn[None, :] * sx_s + h * sx_h + p[:, None],
-                mask=pm[:, None] & nm[None, :],
+            x_n = tl.load(
+                x_ptr + b * sx_b + tn[:, None] * sx_s + h * sx_h + p[None, :],
+                mask=nm[:, None] & pm[None, :],
                 other=0.0,
             ).to(tl.float32)
-            dm = _dot(do_t, x_t, dm, DOT_PREC)
+            dm = _dot(do_t, tl.trans(x_n), dm, DOT_PREC)
         diff = (da_m_hi[:, None] - da_n_hi[None, :]) + (da_m_lo[:, None] - da_n_lo[None, :])
         scale = tl.where(causal, tl.exp(tl.where(causal, diff, -1e9)) * dt_n[None, :], 0.0)
         dcb_h = dm * scale
@@ -679,9 +679,9 @@ def _bwd_db_kernel(
         k = k0 + tl.arange(0, BK)
         tk = c * Q + k
         km = (k < Q) & (tk < S)
-        dcb_km = tl.load(
-            dcb_ptr + cb_base + k[None, :].to(tl.int64) * Q + m_off[:, None],
-            mask=mm[:, None] & km[None, :] & (k[None, :] >= m_off[:, None]),
+        dcb_t = tl.load(
+            dcb_ptr + cb_base + k[:, None].to(tl.int64) * Q + m_off[None, :],
+            mask=km[:, None] & mm[None, :] & (k[:, None] >= m_off[None, :]),
             other=0.0,
         )
         c_k = tl.load(
@@ -689,7 +689,7 @@ def _bwd_db_kernel(
             mask=km[:, None] & nm[None, :],
             other=0.0,
         ).to(tl.float32)
-        db_acc = _dot(dcb_km, c_k, db_acc, DOT_PREC)
+        db_acc = _dot(tl.trans(dcb_t), c_k, db_acc, DOT_PREC)
 
     if HAS_SEQ_IDX:
         d_m = tl.load(seq_ptr + b * sseq_b + tm, mask=mm, other=-2)
@@ -784,10 +784,12 @@ def _bwd_dx_ddt_dda_dd_kernel(
             k = k0 + tl.arange(0, BK)
             tk = c * Q + k
             km = (k < Q) & (tk < S)
-            cb_km = tl.load(
-                cb_ptr + cb_base + k[None, :].to(tl.int64) * Q + m_off[:, None],
-                mask=mm[:, None] & km[None, :],
-                other=0.0,
+            cb_km = tl.trans(
+                tl.load(
+                    cb_ptr + cb_base + k[:, None].to(tl.int64) * Q + m_off[None, :],
+                    mask=km[:, None] & mm[None, :],
+                    other=0.0,
+                )
             )
             da_k_hi = tl.load(da_hi_ptr + da_base + k, mask=km, other=0.0)
             da_k_lo = tl.load(da_lo_ptr + da_base + k, mask=km, other=0.0)
@@ -814,12 +816,12 @@ def _bwd_dx_ddt_dda_dd_kernel(
                 mask=st_ok[:, None] & nm[None, :],
                 other=0.0,
             ).to(tl.float32)
-            dcs_t = tl.load(
-                dcs_ptr + st_base + p_off[None, :].to(tl.int64) * N + n[:, None],
-                mask=nm[:, None] & pm[None, :],
+            dcs_p = tl.load(
+                dcs_ptr + st_base + p_off[:, None].to(tl.int64) * N + n[None, :],
+                mask=pm[:, None] & nm[None, :],
                 other=0.0,
             )
-            dx_st = _dot(b_t, dcs_t, dx_st, DOT_PREC)
+            dx_st = _dot(b_t, tl.trans(dcs_p), dx_st, DOT_PREC)
         dx_st = dx_st * sc_st[:, None]
 
         x_m = tl.load(
