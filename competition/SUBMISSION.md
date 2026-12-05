@@ -22,14 +22,14 @@ Stock Halo runs Nemotron-H's Mamba-2 chunk scan on eager fp32 PyTorch einsums wi
 
 ### Differences from base
 
-- **Hybrid TensorCore dot precision in `halo/kernels/mamba2_ssd.py`:** base `_grouped_chunk_scan` runs all contractions in fp32. On CUDA bf16/fp16 inputs, raw `C @ B^T` runs in exact input dtype with fp32 accumulation while the 11 fp32-intermediate/gradient contractions run in TF32 via `input_precision="tf32"` with fp32 accumulation, preserving fp32 dynamic range so fp16 states cannot overflow. On 4,096-token release-shape bf16 inputs at `H=64` and `H=128` unpacked and packed, fused-vs-base relative L2 distance is `4.2e-4–5.5e-4` on `out`, `2.5e-4–7.5e-4` on `dA`, `1.1e-3–2.02e-3` on `dx`/`dB`/`dC`, and `<= 3.92e-3` on `ddt`/`dD`/`dbias`. Direct fp32 calls use IEEE fp32.
+- **Hybrid TensorCore dot precision in `halo/kernels/mamba2_ssd.py`:** base `_grouped_chunk_scan` runs all contractions in fp32. On CUDA bf16/fp16 inputs, raw `C @ B^T` runs in exact input dtype with fp32 accumulation while the 11 fp32-intermediate/gradient contractions run in TF32 via `input_precision="tf32"` with fp32 accumulation, preserving fp32 dynamic range so fp16 states cannot overflow. On 4,096-token release-shape bf16 inputs at `H=64` and `H=128` unpacked and packed (B300+H200), fused-vs-base relative L2 distance is `3.74e-4` to `5.52e-4` on `out`, `2.46e-4` to `7.48e-4` on `dA`, `1.11e-3` to `2.02e-3` on `dx`/`dB`/`dC`, and `<= 3.93e-3` on `ddt`/`dD`/`dbias`. Direct fp32 calls use IEEE fp32.
 - **Single-rounding `dt`-chain and fp32 `dt_bias`/`D` accumulation:** `_chunk_cumsum_bwd_kernel` rounds `ddt` once at output and accumulates `dt_bias` in fp32, while `_bwd_dx_ddt_dda_dd_kernel` sums `dD` in fp32 across documents where base's packed path adds per-batch bf16 `dD`.
 - **Double-float decay differences and analytic norm backward:** chunk `cumsum(dt * A)` accumulates in 1D fp64 and splits into `(da_hi, da_lo)` fp32 pairs to prevent fp32 cancellation; `_chunk_cumsum_{fwd,bwd}` use stable fp32 softplus matching `dt_bias.to(dt.dtype)` rounding; `_grouped_gated_rmsnorm_{fwd,bwd}` use `tl.rsqrt` and deterministic CTA-strided fp32 `dw` reductions.
 - **RNG-isolated warm-ups in `halo/models/kernel_warmups.py`:** wraps `warm_registered_kernels` in `torch.random.fork_rng` on CUDA so load-time compilation preserves training RNG state.
 
 ## Result
 
-Pending official 8× H200 `compare.py` sweep against `f954f04cc568610049f7ce008da531ad5d620661`. On 1× H200, a 14-layer real-weights 25-step LoRA SFT gate at `seq=4096` passed all 3 `compare.py` loss bars: `step1` `0.022%`, max band `0.471%`, mean `0.0123%`, at `1.379×`.
+Pending official 8× H200 `compare.py` sweep against `f954f04cc568610049f7ce008da531ad5d620661`. On 1× H200 (not a kit result: custom 14-layer script, one run per side), a 14-layer real-weights 25-step LoRA SFT gate at `seq=4096` passed all three `compare.py` loss bars: `step1` `0.022%`, max band `0.921%`, mean `0.122%`, at `1.442×` (`173.75 ms` to `120.50 ms`).
 
 ## How to reproduce
 
