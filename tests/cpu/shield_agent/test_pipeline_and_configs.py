@@ -483,6 +483,7 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     assert env_values["dataset"] == ["mamadouwane/shieldagent-ipi-v1@train"]
     assert "test_size" not in env_values
     assert rollout_cfg.rollout_backend == "vllm"
+    assert rollout_cfg.early_stop_entropy_band == [0.05, 0.9]
 
     # Verify Halo's real load_datasets (patching underlying HF load_dataset) keeps train & placeholder test free of eval tasks.
     train_seed, eval_seed = build_seed_tasks()

@@ -131,6 +131,8 @@ num_iterations: 1
 epsilon: 0.2
 scale_rewards: batch
 drop_degenerate_groups: true
+# Stop when policy entropy leaves the healthy band for early_stop_patience (3) steps; the stop step is not saved.
+early_stop_entropy_band: [0.05, 0.9]
 use_chunked_grpo_logprobs: true
 
 # --- Training ---
