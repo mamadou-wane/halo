@@ -233,8 +233,16 @@ def test_interpreted_muse_and_lora_kernels_match_fp64():
 
 
 def test_all_muse_and_lora_kernels_compile_for_sm90_and_sm103():
-    p4_sig = {"n_elems": "i32", "p_thresh_f32": "fp32", "inv_keep": "fp32", "seed": "i32"}
-    mp4_sig = {"n_elems": "i32", "p_thresh_f32": "fp32", "inv_keep": "fp32", "s0": "i32", "s1": "i32", "s2": "i32"}
+    p4_sig = {"n_full": "i32", "tail": "i32", "p_thresh_f32": "fp32", "inv_keep": "fp32", "seed": "i32"}
+    mp4_sig = {
+        "n_full": "i32",
+        "tail": "i32",
+        "p_thresh_f32": "fp32",
+        "inv_keep": "fp32",
+        "s0": "i32",
+        "s1": "i32",
+        "s2": "i32",
+    }
     specs = (
         (
             muse_glimmer._centered_rmsnorm_fwd_kernel,
@@ -277,7 +285,14 @@ def test_all_muse_and_lora_kernels_compile_for_sm90_and_sm103():
         ),
         (
             muse_glimmer._muse_softcap_fwd_kernel,
-            {"x_ptr": "*bf16", "y_ptr": "*bf16", "n_elems": "i32", "two_scale_in": "fp32", "cap": "fp32"},
+            {
+                "x_ptr": "*bf16",
+                "y_ptr": "*bf16",
+                "n_full": "i32",
+                "tail": "i32",
+                "two_scale_in": "fp32",
+                "cap": "fp32",
+            },
             {"BLOCK": 2048},
             {"num_warps": 8},
         ),
@@ -287,7 +302,8 @@ def test_all_muse_and_lora_kernels_compile_for_sm90_and_sm103():
                 "y_ptr": "*bf16",
                 "dy_ptr": "*bf16",
                 "dx_ptr": "*bf16",
-                "n_elems": "i32",
+                "n_full": "i32",
+                "tail": "i32",
                 "inv_cap": "fp32",
                 "mult": "fp32",
             },
@@ -308,25 +324,25 @@ def test_all_muse_and_lora_kernels_compile_for_sm90_and_sm103():
         ),
         (
             fused_lora._multi_philox4x_dropout_fwd_kernel,
-            dict.fromkeys(("x_ptr", "y0_ptr", "y1_ptr", "y2_ptr"), "*bf16") | mp4_sig,
+            dict.fromkeys(("x_ptr", "y0", "y1", "y2"), "*bf16") | mp4_sig,
             {"N_OUT": 3, "BLOCK": 1024},
             {"num_warps": 8},
         ),
         (
             fused_lora._multi_philox4x_masked_add_kernel,
-            dict.fromkeys(("dx_ptr", "l0_ptr", "l1_ptr", "l2_ptr"), "*bf16") | mp4_sig,
+            dict.fromkeys(("dx_ptr", "l0", "l1", "l2"), "*bf16") | mp4_sig,
             {"N_IN": 3, "BLOCK": 1024},
             {"num_warps": 8},
         ),
         (
             fused_lora._gated_act_philox4x_fwd_kernel,
-            dict.fromkeys(("a_ptr", "b_ptr", "y_ptr", "yd_ptr"), "*bf16") | p4_sig,
+            dict.fromkeys(("ap", "bp", "yp", "ydp"), "*bf16") | p4_sig,
             {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024},
             {"num_warps": 8},
         ),
         (
             fused_lora._gated_act_philox4x_bwd_kernel,
-            dict.fromkeys(("a_ptr", "b_ptr", "dxb_ptr", "dxl_ptr", "da_ptr", "db_ptr"), "*bf16") | p4_sig,
+            dict.fromkeys(("ap", "bp", "dxbp", "dxlp", "dap", "dbp"), "*bf16") | p4_sig,
             {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024},
             {"num_warps": 8},
         ),

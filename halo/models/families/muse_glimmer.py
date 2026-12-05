@@ -249,7 +249,7 @@ def _for_conditional_generation_forward(
     if cache is None and "past_key_values" in kwargs:
         cache = kwargs.pop("past_key_values")
     return_dict = kwargs.get("return_dict")
-    use_rd = getattr(self.config, "use_return_dict", True) if return_dict is None else return_dict
+    use_rd = getattr(self.config, "return_dict", True) if return_dict is None else return_dict
     tc = self.config.text_config
     mult = getattr(tc, "output_multiplier", None)
     cap = getattr(tc, "final_logit_softcapping", None)

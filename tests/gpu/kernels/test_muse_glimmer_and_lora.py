@@ -317,10 +317,29 @@ def _check_tiny_model_and_warmup() -> str:
     )
     ids = torch.randint(0, 256, (2, 48), device="cuda")
     base_d(input_ids=ids, labels=ids).loss.backward()
+    # Cross-model modularity: fused PEFT LoRA fast path on an independent Qwen3 LoRA model
+    qwen = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"]).to(device="cuda", dtype=torch.bfloat16).train()
+    qwen = get_peft_model(
+        qwen,
+        LoraConfig(
+            r=8,
+            lora_alpha=16,
+            lora_dropout=0.0,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ),
+    )
+    qwen_ref = copy.deepcopy(qwen)
+    q_ids = torch.randint(0, 256, (2, 32), device="cuda")
+    q_out = qwen(input_ids=q_ids, labels=q_ids)
+    q_out.loss.backward()
+    with patch.dict(os.environ, {"HALO_FUSED_LORA": "0"}):
+        q_ref_out = qwen_ref(input_ids=q_ids, labels=q_ids)
+        q_ref_out.loss.backward()
+    assert abs(q_out.loss.item() - q_ref_out.loss.item()) / max(abs(q_ref_out.loss.item()), 1e-6) < 5e-3
     after = _compile_counts()
     delta = {k: after[k] - before[k] for k in before if after[k] != before[k]}
     assert not delta, f"post-warmup compiles: {delta}"
-    return f"tiny Muse+LoRA parity OK (p=0 & p=0.05), 0 post-warmup compiles ({sum(after.values())} warmed binaries)"
+    return f"tiny Muse+Qwen3 LoRA parity OK (p=0 & p=0.05), 0 post-warmup compiles ({sum(after.values())} warmed binaries)"
 
 
 def _bench_8k_microbench() -> str:

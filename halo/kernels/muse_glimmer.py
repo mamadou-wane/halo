@@ -476,32 +476,34 @@ class _FusedQKNormRope(torch.autograd.Function):
 _SOFTCAP_BLOCK = 2048
 
 
-@triton.jit(do_not_specialize=["n_elems", "two_scale_in", "cap"])
-def _muse_softcap_fwd_kernel(x_ptr, y_ptr, n_elems, two_scale_in, cap, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["n_full", "tail", "two_scale_in", "cap"])
+def _muse_softcap_fwd_kernel(x_ptr, y_ptr, n_full, tail, two_scale_in, cap, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
-    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + tl.arange(0, BLOCK), 8), BLOCK)
-    if (pid + 1) * BLOCK <= n_elems:
+    lane = tl.arange(0, BLOCK)
+    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + lane, 8), BLOCK)
+    if pid < n_full:
         x = tl.load(x_ptr + offs)
         t = 2.0 * tl.sigmoid(x.to(tl.float32) * two_scale_in) - 1.0
         tl.store(y_ptr + offs, (t * cap).to(x.dtype))
     else:
-        m = offs < n_elems
+        m = lane < tail
         x = tl.load(x_ptr + offs, mask=m, other=0.0)
         t = 2.0 * tl.sigmoid(x.to(tl.float32) * two_scale_in) - 1.0
         tl.store(y_ptr + offs, (t * cap).to(x.dtype), mask=m)
 
 
-@triton.jit(do_not_specialize=["n_elems", "inv_cap", "mult"])
-def _muse_softcap_bwd_kernel(y_ptr, dy_ptr, dx_ptr, n_elems, inv_cap, mult, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["n_full", "tail", "inv_cap", "mult"])
+def _muse_softcap_bwd_kernel(y_ptr, dy_ptr, dx_ptr, n_full, tail, inv_cap, mult, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
-    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + tl.arange(0, BLOCK), 8), BLOCK)
-    if (pid + 1) * BLOCK <= n_elems:
+    lane = tl.arange(0, BLOCK)
+    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + lane, 8), BLOCK)
+    if pid < n_full:
         y = tl.load(y_ptr + offs).to(tl.float32)
         dy = tl.load(dy_ptr + offs)
         t = y * inv_cap
         tl.store(dx_ptr + offs, (dy.to(tl.float32) * mult * (1.0 - t * t)).to(dy.dtype))
     else:
-        m = offs < n_elems
+        m = lane < tail
         y = tl.load(y_ptr + offs, mask=m, other=0.0).to(tl.float32)
         dy = tl.load(dy_ptr + offs, mask=m, other=0.0)
         t = y * inv_cap
@@ -515,16 +517,12 @@ class _FusedMuseLogitSoftcap(torch.autograd.Function):
         y = x_c if (inplace and x_c is x) else torch.empty_like(x_c)
         n_elems = x_c.numel()
         if n_elems > 0:
+            n_full = n_elems // _SOFTCAP_BLOCK
             grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
             _muse_softcap_fwd_kernel[grid](
-                x_c,
-                y,
-                n_elems,
-                float(2.0 * output_multiplier / softcap),
-                float(softcap),
-                BLOCK=_SOFTCAP_BLOCK,
-                num_warps=8,
-            )
+                x_c, y, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
+                float(2.0 * output_multiplier / softcap), float(softcap), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
+            )  # fmt: skip
         if y is x:
             ctx.mark_dirty(x)
         ctx.save_for_backward(y)
@@ -539,10 +537,12 @@ class _FusedMuseLogitSoftcap(torch.autograd.Function):
         dx = torch.empty_like(dy)
         n_elems = dy.numel()
         if n_elems > 0:
+            n_full = n_elems // _SOFTCAP_BLOCK
             grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
             _muse_softcap_bwd_kernel[grid](
-                y, dy, dx, n_elems, float(1.0 / cap), float(mult), BLOCK=_SOFTCAP_BLOCK, num_warps=8
-            )
+                y, dy, dx, n_full, n_elems - n_full * _SOFTCAP_BLOCK,
+                float(1.0 / cap), float(mult), BLOCK=_SOFTCAP_BLOCK, num_warps=8,
+            )  # fmt: skip
         return dx, None, None, None
 
 

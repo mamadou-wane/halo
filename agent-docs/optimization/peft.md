@@ -352,6 +352,14 @@ the grouped expert adapters fold into the grouped-GEMM compute; attn + experts i
 On `qwen3-30b-a3b` (128 experts) at `ep2`, experts-only r=64 is 9.39% trainable at 9,894 tok/s/GPU and
 46.7 GiB. At batch 1 tok/s/GPU varies ±10% run-to-run.
 
+### Fused LoRA linear fast path
+
+`apply_fused_lora_patches` (`halo/models/fused_lora.py`, controlled by `HALO_FUSED_LORA`, default on) routes eligible
+single-adapter bf16/fp16 CUDA `peft.tuners.lora.layer.Linear` modules through `halo/kernels/fused_lora.py`. It uses a
+stateless 4-wide Philox4x dropout kernel (no boolean dropout mask written or saved in HBM), folds the adapter output
+into the base GEMM via in-place `addmm_`, and fuses backward masked-add into `dx` without materializing separate dropout
+grad buffers; non-vanilla adapters, autocast, quantized bases, and CPU inputs fall back transparently to upstream PEFT.
+
 ## Reference model handling
 
 Non-CP offline GRPO and Async GRPO with Environments disable the adapter (`disable_adapter()`) to compute reference log-probs
