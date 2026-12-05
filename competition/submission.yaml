@@ -34,7 +34,7 @@ partner_tracks: []
 title: "SM100/103 TMA head_dim-512 global & sliding attention, fused proportional RoPE, atomic-free router, and chunked Liger FLCE for Gemma 4"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Gemma 4 26B-A4B's Cutlass SM80 head_dim=512 global SDPA and sliding-window attention on Blackwell (SM100/103) with transposed-TMEM warp-specialized TMA Triton kernels, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables chunked Liger FusedLinearCrossEntropy."
+description: "Replaces Gemma 4 26B-A4B's sdpa_flex_sliding attention path on Blackwell (SM100/103) — where base runs sliding layers on FlexAttention past the 1,024-token window and dense-masked mem-efficient SDPA at it, and head_dim=512 global layers on fp32-softmax matmul attention while saved scores fit 2 GiB per layer and SM80 Cutlass mem-efficient SDPA past 2 GiB — with transposed-TMEM warp-specialized TMA Triton kernels, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables chunked Liger FusedLinearCrossEntropy."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -158,10 +158,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents:
-  - {name: "Antigravity", model: "gemini-3"}
-  - {name: "Claude Code", model: "Claude Opus"}
-notes: "Draft manifest awaiting the official 2x B300 compare.py sweep on gemma4-26b-a4b-sft-ep2 across all required row points including 16384x1 after the upstream kit update. Prior diagnostic on 8b75dd63 (1024x16 and 4096x1, 3 repeats) passed every check except step-2 loss_band at 1024x16 (step1_loss and loss_mean passed; step 2 on this row moves with any bf16 rounding change and is covered by the Dec 5 FAQ exception)."
-limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back cleanly to base's sdpa path on Hopper (SM90) or unsupported shapes; wide-head backward uses fp32 atomics and stays off under use_deterministic_algorithms (sliding-window backward is bitwise deterministic). Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp16/fp32. Chunked Liger FLCE (at most 2,048 tokens per chunk) changes CE rounding relative to base. At 1024x16 on Gemma 4 26B-A4B, step 2 on this row moves with any bf16 rounding change and can trip step-2 loss_band alone while step-1 loss and loss_mean pass (covered by the Dec 5 FAQ exception)."
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Claude Code", model: "Claude Sonnet 5.5"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+  - {name: "Antigravity", model: "Gemini 4 Carbon"}
+notes: "Draft manifest awaiting the official 2x B300 compare.py sweep on gemma4-26b-a4b-sft-ep2 across all required row points including 16384x1 after the upstream kit update. Prior diagnostic on 8b75dd63 (1024x16 and 4096x1, 3 repeats) passed every check except step-2 loss_band at 1024x16 (step1_loss and loss_mean passed). Step 2 is the first loss an update shaped, and base's AdamWBF16 lands this row's 1e-5 update only through stochastic rounding since one step moves most bf16 weights by less than half a bf16 step (White Circle, 'How we made Gemma 4 training 1.7x faster'); unmodified base plus 1.3e-3 attention-output noise trips step-2 loss_band in 4 of 4 seeds at 1024x16 (covered by the Dec 5 FAQ exception)."
+limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back to base's sdpa_flex_sliding dispatch (matmul attention, FlexAttention, or memory-efficient SDPA) on Hopper (SM90), on masked or packed global rows, on sliding rows that are not one unpadded causal window, under use_deterministic_algorithms (wide-head only), or with HALO_WIDE_HEAD_ATTN=0 / HALO_SLIDING_WINDOW_ATTN=0; wide-head backward uses fp32 atomics (sliding-window backward is bitwise deterministic). Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp16/fp32. Chunked Liger FLCE (at most 2,048 tokens per chunk) changes CE rounding relative to base. At 1024x16 on Gemma 4 26B-A4B, stochastic rounding in base's AdamWBF16 causes any bf16 rounding change to move step-2 loss (4 of 4 noise seeds on unmodified base) and can trip step-2 loss_band alone while step-1 loss and loss_mean pass (covered by the Dec 5 FAQ exception)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
