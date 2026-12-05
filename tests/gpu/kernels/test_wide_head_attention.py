@@ -238,18 +238,19 @@ def _print_timings() -> None:
 @gpu_test_main(exact_world_size=1, prefix="wide_head_attention")
 def run(ctx):
     checks: dict[str, bool] = {}
-    for name, fn in (
-        ("warm_up_leaves_no_compile", test_the_warm_up_leaves_no_compile),
-        ("gemma4_global_call_matches_fp64_default", partial(test_gemma4_global_call_matches_fp64, DEFAULT_CONFIG)),
-        (
-            "gemma4_global_call_matches_fp64_head_split_8",
-            partial(test_gemma4_global_call_matches_fp64, HEAD_SPLIT_8_CONFIG),
-        ),
-        ("strided_tails_and_partial_gradients", test_strided_tails_and_partial_gradients_match_fp64),
-        ("gemma4_call_dispatches_to_the_kernel", test_a_gemma4_global_call_dispatches_to_the_kernel),
-        ("tiny_gemma4_trains_on_the_kernel", test_a_tiny_gemma4_trains_on_the_kernel_as_on_the_previous_path),
-    ):
-        record_check(checks, name, fn)
+    # Warm-up first so no earlier check compiles a length class that warm-up would have missed.
+    record_check(checks, "warm_up_leaves_no_compile", test_the_warm_up_leaves_no_compile)
+    for config_name, config in (("default", DEFAULT_CONFIG), ("head_split_8", HEAD_SPLIT_8_CONFIG)):
+        record_check(
+            checks,
+            f"gemma4_global_call_matches_fp64_{config_name}",
+            partial(test_gemma4_global_call_matches_fp64, config),
+        )
+    record_check(checks, "strided_tails_and_partial_gradients", test_strided_tails_and_partial_gradients_match_fp64)
+    record_check(checks, "gemma4_call_dispatches_to_the_kernel", test_a_gemma4_global_call_dispatches_to_the_kernel)
+    record_check(
+        checks, "tiny_gemma4_trains_on_the_kernel", test_a_tiny_gemma4_trains_on_the_kernel_as_on_the_previous_path
+    )
     _print_timings()
     return {"checks": checks}
 

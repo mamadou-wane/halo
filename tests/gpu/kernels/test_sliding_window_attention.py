@@ -278,14 +278,15 @@ def report_timings():
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     # Warm-up first so no earlier check compiles a shape that warm-up would have missed.
-    for name, fn in (
-        ("warm_up_leaves_no_compile", test_warm_up_leaves_no_post_warmup_compiles),
-        ("gemma4_sliding_fp64_and_determinism", test_gemma4_sliding_call_matches_fp64_and_is_deterministic),
-        ("tails_batch2_scales_and_partial_grads", test_tails_batch2_scales_and_partial_gradients_match_fp64),
-        ("gemma4_sliding_dispatch_and_fallback", test_gemma4_sliding_dispatch_and_fallback),
-        ("tiny_gemma4_sliding_training", test_tiny_gemma4_trains_with_sliding_window_kernel),
-    ):
-        record_check(checks, name, fn)
+    record_check(checks, "warm_up_leaves_no_compile", test_warm_up_leaves_no_post_warmup_compiles)
+    record_check(
+        checks, "gemma4_sliding_fp64_and_determinism", test_gemma4_sliding_call_matches_fp64_and_is_deterministic
+    )
+    record_check(
+        checks, "tails_batch2_scales_and_partial_grads", test_tails_batch2_scales_and_partial_gradients_match_fp64
+    )
+    record_check(checks, "gemma4_sliding_dispatch_and_fallback", test_gemma4_sliding_dispatch_and_fallback)
+    record_check(checks, "tiny_gemma4_sliding_training", test_tiny_gemma4_trains_with_sliding_window_kernel)
     report_timings()
     return {"checks": checks}
 
