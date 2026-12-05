@@ -12,18 +12,9 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_sm_counts: dict[int, int] = {}
-
 
 def _sm_count(device: torch.device) -> int:
-    if device.type != "cuda":
-        return 8
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    count = _sm_counts.get(idx)
-    if count is None:
-        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
-        _sm_counts[idx] = count
-    return count
+    return torch.cuda.get_device_properties(device).multi_processor_count if device.type == "cuda" else 8
 
 
 def _device_ctx(device: torch.device):
@@ -46,15 +37,7 @@ def _num_warps_for_block(block_h: int, *, heavy: bool = False) -> int:
 
 @triton.jit
 def _gemma4_rmsnorm_fwd_kernel(
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    rstd_ptr,
-    stride_xr,
-    stride_or,
-    eps,
-    HIDDEN: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    x_ptr, w_ptr, out_ptr, rstd_ptr, stride_xr, stride_or, eps, HIDDEN: tl.constexpr, BLOCK_H: tl.constexpr
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
@@ -256,9 +239,7 @@ def _post_attn_split_pre_ffn_bwd_kernel(
             d_res2_tot += tl.load(d_res2_ptr + row * stride_dr2 + offs, mask=valid, other=0.0).to(tl.float32)
 
         tl.store(
-            d_res_out_ptr + row * stride_dres_out + offs,
-            d_res2_tot.to(d_res_out_ptr.dtype.element_ty),
-            mask=valid,
+            d_res_out_ptr + row * stride_dres_out + offs, d_res2_tot.to(d_res_out_ptr.dtype.element_ty), mask=valid
         )
 
         rstd_a = tl.load(rstd_attn_ptr + row)
@@ -271,9 +252,7 @@ def _post_attn_split_pre_ffn_bwd_kernel(
         dot_a = tl.sum(g_attn * n_attn, axis=0) * inv_h
         d_attn = (g_attn - n_attn * dot_a) * rstd_a
         tl.store(
-            d_attn_out_ptr + row * stride_dattn_out + offs,
-            d_attn.to(d_attn_out_ptr.dtype.element_ty),
-            mask=valid,
+            d_attn_out_ptr + row * stride_dattn_out + offs, d_attn.to(d_attn_out_ptr.dtype.element_ty), mask=valid
         )
 
         row += num_programs
@@ -386,9 +365,7 @@ def _post_ffn_sandwich_bwd_kernel(
     while row < num_rows:
         d_unscaled = tl.load(d_out_ptr + row * stride_dout + offs, mask=valid, other=0.0).to(tl.float32) * lscale
         tl.store(
-            d_res2_out_ptr + row * stride_dres2 + offs,
-            d_unscaled.to(d_res2_out_ptr.dtype.element_ty),
-            mask=valid,
+            d_res2_out_ptr + row * stride_dres2 + offs, d_unscaled.to(d_res2_out_ptr.dtype.element_ty), mask=valid
         )
 
         r1 = tl.load(rstd1_ptr + row)
@@ -418,22 +395,14 @@ def _post_ffn_sandwich_bwd_kernel(
         g1 = d_comb * w_ff1
         dot_1 = tl.sum(g1 * n1, axis=0) * inv_h
         d_mlp = (g1 - n1 * dot_1) * r1
-        tl.store(
-            d_mlp_out_ptr + row * stride_dmlp + offs,
-            d_mlp.to(d_mlp_out_ptr.dtype.element_ty),
-            mask=valid,
-        )
+        tl.store(d_mlp_out_ptr + row * stride_dmlp + offs, d_mlp.to(d_mlp_out_ptr.dtype.element_ty), mask=valid)
 
         if COMPUTE_DW_FF2:
             dw_ff2_acc += d_comb * n2
         g2 = d_comb * w_ff2
         dot_2 = tl.sum(g2 * n2, axis=0) * inv_h
         d_moe = (g2 - n2 * dot_2) * r2
-        tl.store(
-            d_moe_out_ptr + row * stride_dmoe + offs,
-            d_moe.to(d_moe_out_ptr.dtype.element_ty),
-            mask=valid,
-        )
+        tl.store(d_moe_out_ptr + row * stride_dmoe + offs, d_moe.to(d_moe_out_ptr.dtype.element_ty), mask=valid)
 
         row += num_programs
 
@@ -464,20 +433,19 @@ class _Gemma4RMSNormFn(torch.autograd.Function):
 
         out = torch.empty_like(x2d)
         rstd = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
-        if num_rows > 0:
-            with _device_ctx(x.device):
-                _gemma4_rmsnorm_fwd_kernel[(num_rows,)](
-                    x2d,
-                    weight,
-                    out,
-                    rstd,
-                    x2d.stride(0),
-                    out.stride(0),
-                    eps,
-                    HIDDEN=hidden,
-                    BLOCK_H=block_h,
-                    num_warps=_num_warps_for_block(block_h),
-                )
+        with _device_ctx(x.device):
+            _gemma4_rmsnorm_fwd_kernel[(num_rows,)](
+                x2d,
+                weight,
+                out,
+                rstd,
+                x2d.stride(0),
+                out.stride(0),
+                eps,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                num_warps=_num_warps_for_block(block_h),
+            )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.orig_shape = orig_shape
         return out.reshape(orig_shape)
@@ -491,16 +459,10 @@ class _Gemma4RMSNormFn(torch.autograd.Function):
         compute_dw = bool(ctx.needs_input_grad[1])
 
         dx = torch.empty_like(x2d)
-        if num_rows == 0:
-            dw = torch.zeros_like(weight) if compute_dw else None
-            return dx.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None, dw, None
-
         dy2d = _ensure_last_contiguous(grad_out).reshape(-1, hidden)
         num_programs = min(num_rows, _sm_count(x2d.device) * 2)
-        partial_dw = (
-            torch.empty((num_programs, hidden), device=x2d.device, dtype=torch.float32)
-            if compute_dw
-            else torch.empty((1,), device=x2d.device, dtype=torch.float32)
+        partial_dw = torch.empty(
+            (num_programs, hidden) if compute_dw else (1,), device=x2d.device, dtype=torch.float32
         )
         with _device_ctx(x2d.device):
             _gemma4_rmsnorm_bwd_kernel[(num_programs,)](
@@ -563,30 +525,29 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
         rstd_attn = torch.empty((num_rows,), device=residual.device, dtype=torch.float32)
         rstd_res2 = torch.empty((num_rows,), device=residual.device, dtype=torch.float32)
 
-        if num_rows > 0:
-            with _device_ctx(residual.device):
-                _post_attn_split_pre_ffn_fwd_kernel[(num_rows,)](
-                    res2d,
-                    attn2d,
-                    w_pa,
-                    w_ff1,
-                    w_ff2,
-                    w_r,
-                    res2,
-                    h_mlp,
-                    h_moe,
-                    h_router,
-                    rstd_attn,
-                    rstd_res2,
-                    res2d.stride(0),
-                    attn2d.stride(0),
-                    res2.stride(0),
-                    router_root_size,
-                    eps,
-                    HIDDEN=hidden,
-                    BLOCK_H=block_h,
-                    num_warps=_num_warps_for_block(block_h, heavy=True),
-                )
+        with _device_ctx(residual.device):
+            _post_attn_split_pre_ffn_fwd_kernel[(num_rows,)](
+                res2d,
+                attn2d,
+                w_pa,
+                w_ff1,
+                w_ff2,
+                w_r,
+                res2,
+                h_mlp,
+                h_moe,
+                h_router,
+                rstd_attn,
+                rstd_res2,
+                res2d.stride(0),
+                attn2d.stride(0),
+                res2.stride(0),
+                router_root_size,
+                eps,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                num_warps=_num_warps_for_block(block_h, heavy=True),
+            )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(attn2d, res2, rstd_attn, rstd_res2, w_pa, w_ff1, w_ff2, w_r)
         ctx.orig_shape = orig_shape
@@ -617,37 +578,17 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
 
         d_res_out = torch.empty((num_rows, hidden), device=attn2d.device, dtype=ctx.res_dtype)
         d_attn_out = torch.empty_like(attn2d)
-        if num_rows == 0:
-            return (
-                d_res_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
-                d_attn_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
-                torch.zeros_like(w_pa) if c_pa else None,
-                torch.zeros_like(w_ff1) if c_ff1 else None,
-                torch.zeros_like(w_ff2) if c_ff2 else None,
-                torch.zeros_like(w_r) if c_r else None,
-                None,
-                None,
-            )
-
+        grads = (d_res2, d_mlp, d_moe, d_router)
         dummy = torch.empty((1,), device=attn2d.device, dtype=attn2d.dtype)
-        dr2_t = _ensure_last_contiguous(d_res2).reshape(-1, hidden) if d_res2 is not None else dummy
-        dmlp_t = _ensure_last_contiguous(d_mlp).reshape(-1, hidden) if d_mlp is not None else dummy
-        dmoe_t = _ensure_last_contiguous(d_moe).reshape(-1, hidden) if d_moe is not None else dummy
-        drouter_t = _ensure_last_contiguous(d_router).reshape(-1, hidden) if d_router is not None else dummy
-
+        grads2d = [dummy if g is None else _ensure_last_contiguous(g).reshape(-1, hidden) for g in grads]
         num_programs = min(num_rows, _sm_count(attn2d.device))
-        any_dw = c_pa or c_ff1 or c_ff2 or c_r
-        partial_dw = (
-            torch.empty((num_programs, 4, hidden), device=attn2d.device, dtype=torch.float32)
-            if any_dw
-            else torch.empty((1,), device=attn2d.device, dtype=torch.float32)
+        dws = (c_pa, c_ff1, c_ff2, c_r)
+        partial_dw = torch.empty(
+            (num_programs, 4, hidden) if any(dws) else (1,), device=attn2d.device, dtype=torch.float32
         )
         with _device_ctx(attn2d.device):
             _post_attn_split_pre_ffn_bwd_kernel[(num_programs,)](
-                dr2_t,
-                dmlp_t,
-                dmoe_t,
-                drouter_t,
+                *grads2d,
                 attn2d,
                 res2,
                 rstd_attn,
@@ -659,10 +600,7 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
                 d_res_out,
                 d_attn_out,
                 partial_dw,
-                dr2_t.stride(0) if d_res2 is not None else 0,
-                dmlp_t.stride(0) if d_mlp is not None else 0,
-                dmoe_t.stride(0) if d_moe is not None else 0,
-                drouter_t.stride(0) if d_router is not None else 0,
+                *(0 if g is None else g2d.stride(0) for g, g2d in zip(grads, grads2d, strict=True)),
                 attn2d.stride(0),
                 res2.stride(0),
                 d_res_out.stride(0),
@@ -682,18 +620,14 @@ class _Gemma4PostAttnSplitPreFFNFn(torch.autograd.Function):
                 COMPUTE_DW_R=c_r,
                 num_warps=_num_warps_for_block(block_h, heavy=True),
             )
-        dw_sum = partial_dw.sum(dim=0) if any_dw else None
-        dw_pa = dw_sum[0].to(w_pa.dtype) if c_pa else None
-        dw_ff1 = dw_sum[1].to(w_ff1.dtype) if c_ff1 else None
-        dw_ff2 = dw_sum[2].to(w_ff2.dtype) if c_ff2 else None
-        dw_r = dw_sum[3].to(w_r.dtype) if c_r else None
+        dw_sum = partial_dw.sum(dim=0) if any(dws) else None
         return (
             d_res_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
             d_attn_out.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
-            dw_pa,
-            dw_ff1,
-            dw_ff2,
-            dw_r,
+            *(
+                dw_sum[i].to(w.dtype) if c else None
+                for i, (c, w) in enumerate(zip(dws, (w_pa, w_ff1, w_ff2, w_r), strict=True))
+            ),
             None,
             None,
         )
@@ -744,29 +678,28 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
         rstd2 = torch.empty((num_rows,), device=residual_2.device, dtype=torch.float32)
         rstdc = torch.empty((num_rows,), device=residual_2.device, dtype=torch.float32)
 
-        if num_rows > 0:
-            with _device_ctx(residual_2.device):
-                _post_ffn_sandwich_fwd_kernel[(num_rows,)](
-                    res2_2d,
-                    mlp_2d,
-                    moe_2d,
-                    w1,
-                    w2,
-                    wf,
-                    lscale,
-                    out,
-                    rstd1,
-                    rstd2,
-                    rstdc,
-                    res2_2d.stride(0),
-                    mlp_2d.stride(0),
-                    moe_2d.stride(0),
-                    out.stride(0),
-                    eps,
-                    HIDDEN=hidden,
-                    BLOCK_H=block_h,
-                    num_warps=_num_warps_for_block(block_h, heavy=True),
-                )
+        with _device_ctx(residual_2.device):
+            _post_ffn_sandwich_fwd_kernel[(num_rows,)](
+                res2_2d,
+                mlp_2d,
+                moe_2d,
+                w1,
+                w2,
+                wf,
+                lscale,
+                out,
+                rstd1,
+                rstd2,
+                rstdc,
+                res2_2d.stride(0),
+                mlp_2d.stride(0),
+                moe_2d.stride(0),
+                out.stride(0),
+                eps,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                num_warps=_num_warps_for_block(block_h, heavy=True),
+            )
         ctx.save_for_backward(mlp_2d, moe_2d, rstd1, rstd2, rstdc, w1, w2, wf, lscale)
         ctx.orig_shape = orig_shape
         ctx.res2_dtype = residual_2.dtype
@@ -786,25 +719,11 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
         d_res2 = torch.empty((num_rows, hidden), device=mlp_2d.device, dtype=ctx.res2_dtype)
         d_mlp = torch.empty_like(mlp_2d)
         d_moe = torch.empty_like(moe_2d)
-        if num_rows == 0:
-            return (
-                d_res2.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
-                d_mlp.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
-                d_moe.reshape(ctx.orig_shape) if ctx.needs_input_grad[2] else None,
-                torch.zeros_like(w1) if c1 else None,
-                torch.zeros_like(w2) if c2 else None,
-                torch.zeros_like(wf) if cf else None,
-                None,
-                None,
-            )
-
         dout_2d = _ensure_last_contiguous(grad_out).reshape(-1, hidden)
         num_programs = min(num_rows, _sm_count(mlp_2d.device))
-        any_dw = c1 or c2 or cf
-        partial_dw = (
-            torch.empty((num_programs, 3, hidden), device=mlp_2d.device, dtype=torch.float32)
-            if any_dw
-            else torch.empty((1,), device=mlp_2d.device, dtype=torch.float32)
+        dws = (c1, c2, cf)
+        partial_dw = torch.empty(
+            (num_programs, 3, hidden) if any(dws) else (1,), device=mlp_2d.device, dtype=torch.float32
         )
         with _device_ctx(mlp_2d.device):
             _post_ffn_sandwich_bwd_kernel[(num_programs,)](
@@ -837,17 +756,12 @@ class _Gemma4PostFFNSandwichFn(torch.autograd.Function):
                 COMPUTE_DW_FF=cf,
                 num_warps=_num_warps_for_block(block_h, heavy=True),
             )
-        dw_sum = partial_dw.sum(dim=0) if any_dw else None
-        dw1 = dw_sum[0].to(w1.dtype) if c1 else None
-        dw2 = dw_sum[1].to(w2.dtype) if c2 else None
-        dwf = dw_sum[2].to(wf.dtype) if cf else None
+        dw_sum = partial_dw.sum(dim=0) if any(dws) else None
         return (
             d_res2.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None,
             d_mlp.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None,
             d_moe.reshape(ctx.orig_shape) if ctx.needs_input_grad[2] else None,
-            dw1,
-            dw2,
-            dwf,
+            *(dw_sum[i].to(w.dtype) if c else None for i, (c, w) in enumerate(zip(dws, (w1, w2, wf), strict=True))),
             None,
             None,
         )

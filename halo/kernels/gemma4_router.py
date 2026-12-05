@@ -14,22 +14,18 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 _RENORM_ROWS_PER_CTA = 16
-_sm_counts: dict[int, int] = {}
 
 
 def _sm_count(device: torch.device) -> int:
-    if device.type != "cuda":
-        return 8
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    count = _sm_counts.get(idx)
-    if count is None:
-        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
-        _sm_counts[idx] = count
-    return count
+    return torch.cuda.get_device_properties(device).multi_processor_count if device.type == "cuda" else 8
 
 
 def _device_ctx(device: torch.device):
     return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
+def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
 def _norm_num_warps(block_h: int) -> int:
@@ -139,16 +135,8 @@ def _router_renorm_scale_fwd_kernel(
     k_valid = k_offs < TOP_K
     mask = r_valid[:, None] & k_valid[None, :]
 
-    vals = tl.load(
-        topk_vals_ptr + r_offs[:, None] * stride_vr + k_offs[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    idx = tl.load(
-        topk_idx_ptr + r_offs[:, None] * stride_ir + k_offs[None, :],
-        mask=mask,
-        other=0,
-    ).to(tl.int64)
+    vals = tl.load(topk_vals_ptr + r_offs[:, None] * stride_vr + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+    idx = tl.load(topk_idx_ptr + r_offs[:, None] * stride_ir + k_offs[None, :], mask=mask, other=0).to(tl.int64)
     pes = tl.load(pes_ptr + idx, mask=mask, other=0.0).to(tl.float32)
 
     denom = tl.sum(vals, axis=1)[:, None]
@@ -239,13 +227,7 @@ def _router_topk_scale_bwd_kernel(
 
 class _Gemma4RouterNormScale(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        scale: torch.Tensor,
-        scalar_root_size: float,
-        eps: float,
-    ) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, scalar_root_size: float, eps: float) -> torch.Tensor:
         if x.ndim != 2:
             raise ValueError(f"expected 2D [N, H] tensor, got shape {tuple(x.shape)}")
         num_rows, hidden = x.shape
@@ -253,27 +235,26 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
             raise ValueError(f"hidden size must be positive, got {hidden}")
         if scale.shape != (hidden,):
             raise ValueError(f"scale must have shape ({hidden},), got {tuple(scale.shape)}")
-        x = x if x.stride(-1) == 1 else x.contiguous()
+        x = _ensure_last_contiguous(x)
         scale = scale.contiguous()
         block_h = triton.next_power_of_2(hidden)
 
         out = torch.empty_like(x)
         rstd = torch.empty((num_rows,), device=x.device, dtype=torch.float32)
-        if num_rows > 0:
-            with _device_ctx(x.device):
-                _router_norm_scale_fwd_kernel[(num_rows,)](
-                    x,
-                    scale,
-                    out,
-                    rstd,
-                    x.stride(0),
-                    out.stride(0),
-                    scalar_root_size,
-                    eps,
-                    HIDDEN=hidden,
-                    BLOCK_H=block_h,
-                    num_warps=_norm_num_warps(block_h),
-                )
+        with _device_ctx(x.device):
+            _router_norm_scale_fwd_kernel[(num_rows,)](
+                x,
+                scale,
+                out,
+                rstd,
+                x.stride(0),
+                out.stride(0),
+                scalar_root_size,
+                eps,
+                HIDDEN=hidden,
+                BLOCK_H=block_h,
+                num_warps=_norm_num_warps(block_h),
+            )
         ctx.save_for_backward(x, scale, rstd)
         ctx.scalar_root_size = scalar_root_size
         return out
@@ -287,16 +268,10 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
 
         dx = torch.empty_like(x)
         compute_dscale = bool(ctx.needs_input_grad[1])
-        if num_rows == 0:
-            dscale = torch.zeros_like(scale) if compute_dscale else None
-            return dx if ctx.needs_input_grad[0] else None, dscale, None, None
-
-        grad_out = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+        grad_out = _ensure_last_contiguous(grad_out)
         num_programs = min(num_rows, _sm_count(x.device) * 2)
-        partial_dscale = (
-            torch.empty((num_programs, hidden), device=x.device, dtype=torch.float32)
-            if compute_dscale
-            else torch.empty((1,), device=x.device, dtype=torch.float32)
+        partial_dscale = torch.empty(
+            (num_programs, hidden) if compute_dscale else (1,), device=x.device, dtype=torch.float32
         )
         with _device_ctx(x.device):
             _router_norm_scale_bwd_kernel[(num_programs,)](
@@ -324,10 +299,7 @@ class _Gemma4RouterNormScale(torch.autograd.Function):
 class _Gemma4RouterTopKScale(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
-        logits: torch.Tensor,
-        per_expert_scale: torch.Tensor,
-        top_k: int,
+        ctx, logits: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if logits.ndim != 2:
             raise ValueError(f"expected 2D [N, E] router logits, got shape {tuple(logits.shape)}")
@@ -347,22 +319,21 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
         weights = torch.empty((num_rows, top_k), device=logits.device, dtype=out_dtype)
         block_k = triton.next_power_of_2(top_k)
 
-        if num_rows > 0:
-            with _device_ctx(logits.device):
-                _router_renorm_scale_fwd_kernel[(triton.cdiv(num_rows, _RENORM_ROWS_PER_CTA),)](
-                    topk_vals,
-                    topk_idx,
-                    per_expert_scale,
-                    weights,
-                    topk_vals.stride(0),
-                    topk_idx.stride(0),
-                    weights.stride(0),
-                    num_rows,
-                    ROWS=_RENORM_ROWS_PER_CTA,
-                    TOP_K=top_k,
-                    BLOCK_K=block_k,
-                    num_warps=2,
-                )
+        with _device_ctx(logits.device):
+            _router_renorm_scale_fwd_kernel[(triton.cdiv(num_rows, _RENORM_ROWS_PER_CTA),)](
+                topk_vals,
+                topk_idx,
+                per_expert_scale,
+                weights,
+                topk_vals.stride(0),
+                topk_idx.stride(0),
+                weights.stride(0),
+                num_rows,
+                ROWS=_RENORM_ROWS_PER_CTA,
+                TOP_K=top_k,
+                BLOCK_K=block_k,
+                num_warps=2,
+            )
 
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(probs, topk_vals, topk_idx, per_expert_scale)
@@ -384,28 +355,14 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
 
         if not (has_d_probs or has_d_weights):
             return None, None, None
-        if num_rows == 0:
-            d_logits = torch.empty((0, num_experts), device=probs.device, dtype=ctx.logits_dtype)
-            d_pes = torch.zeros_like(per_expert_scale) if compute_dpes else None
-            return d_logits if ctx.needs_input_grad[0] else None, d_pes, None
 
-        grad_probs_t = (
-            (grad_probs if grad_probs.stride(-1) == 1 else grad_probs.contiguous())
-            if has_d_probs
-            else torch.empty((1,), device=probs.device, dtype=torch.float32)
-        )
-        grad_weights_t = (
-            (grad_weights if grad_weights.stride(-1) == 1 else grad_weights.contiguous())
-            if has_d_weights
-            else torch.empty((1,), device=probs.device, dtype=torch.float32)
-        )
-
+        dummy = torch.empty((1,), device=probs.device, dtype=torch.float32)
+        grad_probs_t = _ensure_last_contiguous(grad_probs) if has_d_probs else dummy
+        grad_weights_t = _ensure_last_contiguous(grad_weights) if has_d_weights else dummy
         d_logits = torch.empty((num_rows, num_experts), device=probs.device, dtype=ctx.logits_dtype)
         num_programs = min(num_rows, _sm_count(probs.device) * 8)
-        partial_dpes = (
-            torch.empty((num_programs, num_experts), device=probs.device, dtype=torch.float32)
-            if compute_dpes
-            else torch.empty((1,), device=probs.device, dtype=torch.float32)
+        partial_dpes = torch.empty(
+            (num_programs, num_experts) if compute_dpes else (1,), device=probs.device, dtype=torch.float32
         )
         block_e = triton.next_power_of_2(num_experts)
         block_k = triton.next_power_of_2(top_k)
@@ -442,19 +399,14 @@ class _Gemma4RouterTopKScale(torch.autograd.Function):
 
 
 def gemma4_router_norm_scale(
-    x: torch.Tensor,
-    scale: torch.Tensor,
-    scalar_root_size: float,
-    eps: float,
+    x: torch.Tensor, scale: torch.Tensor, scalar_root_size: float, eps: float
 ) -> torch.Tensor:
     """Fused weightless RMSNorm + ``scale * scalar_root_size`` multiply for ``Gemma4TextRouter``."""
     return _Gemma4RouterNormScale.apply(x, scale, scalar_root_size, eps)
 
 
 def gemma4_router_topk_scale(
-    logits: torch.Tensor,
-    per_expert_scale: torch.Tensor,
-    top_k: int,
+    logits: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused fp32 softmax + top-k renorm + ``per_expert_scale`` multiply with atomic-free backward."""
     return _Gemma4RouterTopKScale.apply(logits, per_expert_scale, top_k)

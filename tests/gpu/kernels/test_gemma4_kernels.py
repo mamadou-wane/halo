@@ -74,9 +74,8 @@ BWD_TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2}
 ROUTER_DPES_TOL = {torch.float32: 1e-5, torch.bfloat16: 5e-3}
 
 _ALL_TRITON_KERNELS = (
-    rope_kernels._qk_norm_rope_fwd_kernel,
+    rope_kernels._norm_rope_fwd_kernel,
     rope_kernels._qk_norm_rope_bwd_kernel,
-    rope_kernels._keqv_norm_rope_fwd_kernel,
     rope_kernels._keqv_norm_rope_bwd_kernel,
     rope_kernels._v_norm_transpose_fwd_kernel,
     rope_kernels._v_norm_transpose_bwd_kernel,

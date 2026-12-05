@@ -17,7 +17,7 @@ from halo.kernels.gemma4_norms import (
     _post_attn_split_pre_ffn_fwd_kernel,
     _post_ffn_sandwich_fwd_kernel,
 )
-from halo.kernels.gemma4_rope import _keqv_norm_rope_fwd_kernel, _qk_norm_rope_fwd_kernel
+from halo.kernels.gemma4_rope import _norm_rope_fwd_kernel
 from halo.kernels.gemma4_router import _router_norm_scale_fwd_kernel
 from tests.common.repo import probe_findings
 
@@ -581,30 +581,9 @@ def test_gemma4_sandwich_norm_kernels_and_decoder_layer_match_fp64_and_upstream(
 
 def test_gemma4_bf16_ptx_has_no_fused_bf16_fma_contraction():
     """Verify SM90/SM103 PTX never contracts separate bf16 mul-then-add ops into fma.rn.bf16."""
-    rope_sig = {
-        "x_ptr": "*bf16",
-        "w_ptr": "*bf16",
-        "cos_ptr": "*bf16",
-        "sin_ptr": "*bf16",
-        "out_ptr": "*bf16",
-        "rstd_ptr": "*fp32",
-        "stride_xb": "i64",
-        "stride_xs": "i64",
-        "stride_xh": "i64",
-        "stride_cb": "i64",
-        "stride_cs": "i64",
-        "stride_sb": "i64",
-        "stride_ss": "i64",
-        "stride_ob": "i64",
-        "stride_oh": "i64",
-        "stride_os": "i64",
-        "seq_len": "i32",
-        "num_heads": "i32",
-        "eps": "fp32",
-    }
     keqv_sig = {
         "x_ptr": "*bf16",
-        "kw_ptr": "*bf16",
+        "w_ptr": "*bf16",
         "cos_ptr": "*bf16",
         "sin_ptr": "*bf16",
         "k_out_ptr": "*bf16",
@@ -624,24 +603,25 @@ def test_gemma4_bf16_ptx_has_no_fused_bf16_fma_contraction():
         "num_heads": "i32",
         "eps": "fp32",
     }
+    rope_sig = {k: v for k, v in keqv_sig.items() if k != "v_out_ptr"}
     specs = (
         (
             "qk_rope_sliding",
-            _qk_norm_rope_fwd_kernel,
+            _norm_rope_fwd_kernel,
             rope_sig,
-            {"HALF": 128, "ROT_HALF": 128, "BLOCK_HALF": 128, "NO_FMA_ASM": True},
+            {"v_out_ptr": None, "HALF": 128, "ROT_HALF": 128, "BLOCK_HALF": 128, "NO_FMA_ASM": True},
             1,
         ),
         (
             "qk_rope_global",
-            _qk_norm_rope_fwd_kernel,
+            _norm_rope_fwd_kernel,
             rope_sig,
-            {"HALF": 256, "ROT_HALF": 64, "BLOCK_HALF": 256, "NO_FMA_ASM": True},
+            {"v_out_ptr": None, "HALF": 256, "ROT_HALF": 64, "BLOCK_HALF": 256, "NO_FMA_ASM": True},
             1,
         ),
         (
             "keqv_rope_global",
-            _keqv_norm_rope_fwd_kernel,
+            _norm_rope_fwd_kernel,
             keqv_sig,
             {"HALF": 256, "ROT_HALF": 64, "BLOCK_HALF": 256, "NO_FMA_ASM": True},
             1,
