@@ -33,6 +33,7 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    UPSTREAM_RMSNORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
@@ -44,6 +45,7 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_NORM = nemotron_modeling.NemotronHRMSNormGated
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
@@ -51,6 +53,7 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
+    (_NORM, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -587,10 +590,11 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (nemotron_modeling, "mamba2_chunk_scan"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_NORM, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=["chunk_scan", "mixer_init", "mixer_forward", "rmsnorm_gated_forward", "layer_scale_init", "peft_mamba_check"],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -616,11 +620,18 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
+    patched = (
+        _MIXER.forward,
+        _MIXER.__init__,
+        _NORM.forward,
+        _SCALE.__init__,
+        peft_tuners_utils._check_lora_target_modules_mamba,
+    )
     apply_nemotron_h_patches()
     assert (
         _MIXER.forward,
         _MIXER.__init__,
+        _NORM.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
