@@ -219,8 +219,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts:
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu_b300_result.json"
 agents:
-  - {name: "Antigravity", model: "gemini-3"}
-  - {name: "Claude Code", model: "Claude Opus"}
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Claude Code", model: "Claude Fable 5.2"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+  - {name: "Antigravity", model: "Gemini 4 Carbon"}
 notes: "Official 12-point compare.py sweep was measured at commit 8995727f against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 (where FlexAttention padded rows under 129 tokens to 129 and dynamic convolutions ran eager 5D unfold); later commits modify only tests/ and competition/ files, leaving halo/ byte-identical to 8995727f. On B300 with cached model and data, one 8192x1 warm launch takes ~0.8 min (head) / ~1.5 min (base); cold download was not timed, and run.minutes (3) is an estimate."
 limitations: "CUDA bf16/fp16 training paths for Inkling-2 (CPU, KV-cache single-token decode, and dynamic convolutions with head_dim > 256 keep eager PyTorch; relative attention refuses fp64 (pin attn_implementation: eager) and caps head_dim at 128 in bf16/fp16 and 64 in fp32; fused softcap CE requires a bias-free plain nn.Linear bf16 lm_head with Liger CE enabled, labels present, and no label smoothing/logits_to_keep/TP/CP/PP, falling back to aligned split logits otherwise; short convolutions isolate packed [1, N] rows and refuse multi-row B > 1 mid-row position_ids restarts)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
