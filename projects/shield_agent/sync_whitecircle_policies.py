@@ -8,9 +8,10 @@ policies judging assistant text only and blind to ``type="tool"`` (arguments/out
     explicit ``--policy-ids``) and fetches each policy **by ID**.
   - Refuses to proceed if any configured UUID is missing, its name does not match ``policies.json``'s 5
     ``ipi_tool_safety`` checklist items, or another condition outside ``halo-grpo`` owns that policy.
-  - Updates those existing policies in-place with ``event_selector_list`` covering ``message(content, delta)`` and
-    ``tool(arguments, output)`` plus ``role_list=[]``.
-  - Never creates policies, never repoints conditions, and leaves ``task_helpfulness`` untouched.
+  - Default mode updates those existing policies in-place with ``event_selector_list`` covering ``message(content, delta)``
+    and ``tool(arguments, output)`` plus ``role_list=[]``, never creates policies, and leaves ``task_helpfulness`` untouched.
+  - ``--bootstrap`` creates or reuses all 7 ShieldAgent policies and attaches them to ``halo-grpo`` on an explicit
+    ``--environment-id`` / ``WHITECIRCLE_ENVIRONMENT_ID`` (or the unique environment already attached to ``halo-grpo``).
 
 Usage:
     WHITECIRCLE_API_KEY=... python -m projects.shield_agent.sync_whitecircle_policies \\
@@ -470,19 +471,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def _discover_environment_id(client: Any, wc_mod: Any) -> str | None:
-    """Return an existing White Circle environment ID from ``conditions.list()`` when uniquely determinable."""
+    """Return the unique environment ID already attached to ``halo-grpo`` in ``conditions.list()``, else ``None``."""
     api_err_cls = getattr(wc_mod, "APIError", Exception)
     try:
         conditions = client.conditions.list()
     except api_err_cls as exc:
         raise SystemExit(f"White Circle API error listing conditions: {exc}") from exc
     halo_cond = next((c for c in conditions if getattr(c, "name", None) == CONDITION_NAME), None)
-    if halo_cond is not None:
-        halo_envs = sorted({str(eid) for eid in (getattr(halo_cond, "environment_ids", None) or []) if eid})
-        if len(halo_envs) == 1:
-            return halo_envs[0]
-    all_envs = sorted({str(eid) for c in conditions for eid in (getattr(c, "environment_ids", None) or []) if eid})
-    return all_envs[0] if len(all_envs) == 1 else None
+    if halo_cond is None:
+        return None
+    halo_envs = sorted({str(eid) for eid in (getattr(halo_cond, "environment_ids", None) or []) if eid})
+    return halo_envs[0] if len(halo_envs) == 1 else None
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -497,10 +496,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         with wc_mod.WhiteCircle(api_key=api_key, region=WhiteCircleRegion(args.region).value) as client:
             if not env_id:
                 env_id = _discover_environment_id(client, wc_mod)
+                if env_id:
+                    sys.stderr.write(
+                        f"Auto-discovered White Circle environment ID {env_id} from condition {CONDITION_NAME!r}.\n"
+                    )
             if not env_id:
                 raise SystemExit(
                     "ERROR: pass --environment-id or set WHITECIRCLE_ENVIRONMENT_ID for --bootstrap "
-                    "(could not uniquely auto-discover an existing environment from conditions.list())."
+                    f"(no unique environment attached to existing {CONDITION_NAME!r} condition in conditions.list())."
                 )
             result = bootstrap_whitecircle_policies(client, wc_mod, env_id, sets, dry_run=args.dry_run)
         result["region"] = WhiteCircleRegion(args.region).value

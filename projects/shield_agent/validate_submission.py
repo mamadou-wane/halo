@@ -96,6 +96,24 @@ def _is_number(val: Any) -> bool:
         return False
 
 
+_PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]*>")
+
+
+def _find_placeholders(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        for m in _PLACEHOLDER_RE.finditer(obj):
+            hits.append((prefix or "<root>", m.group(0)))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            hits.extend(_find_placeholders(v, sub))
+    elif isinstance(obj, Sequence) and not isinstance(obj, (bytes, bytearray)):
+        for i, v in enumerate(obj):
+            hits.extend(_find_placeholders(v, f"{prefix}[{i}]"))
+    return hits
+
+
 def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool = False) -> list[str]:
     """Validate one parsed ``competition/submission.yaml`` dict and return human-readable error strings."""
     errors: list[str] = []
@@ -254,6 +272,10 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
         for k, v in extra.items():
             if not isinstance(v, str):
                 errors.append(f"extra.{k} must be a quoted string, got {type(v).__name__}")
+
+    if is_final:
+        for path, token in _find_placeholders(data):
+            errors.append(f"{path} contains unresolved placeholder {token!r} in final submission")
 
     # 8. Scan entire serialized manifest for accidental leaked secrets.
     serialized = yaml.safe_dump(dict(data), sort_keys=True)

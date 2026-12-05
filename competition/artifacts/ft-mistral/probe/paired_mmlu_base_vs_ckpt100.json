@@ -1,0 +1,16 @@
+{
+  "benchmark": "mmlu",
+  "base_model": "ministral3-8b-base",
+  "trained_model": "ckpt100",
+  "n_shared_items": 200,
+  "base_accuracy": 0.565,
+  "trained_accuracy": 0.535,
+  "delta_accuracy": -0.03,
+  "bootstrap_95ci": [
+    -0.075,
+    0.02
+  ],
+  "paired_wins": 9,
+  "paired_losses": 15,
+  "mcnemar_p": 0.307456
+}

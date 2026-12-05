@@ -270,6 +270,7 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     assert any("result.value" in e for e in validate_manifest_dict(null_result_val, require_final_ready=True))
     bad_ckpt_no_slash = {**template, "finetune": {**template["finetune"], "checkpoint": "local-only-ckpt"}}
     assert any("finetune.checkpoint" in e for e in validate_manifest_dict(bad_ckpt_no_slash, require_final_ready=True))
+    assert any("notes" in e and "<ADAPTER_HUB_ID>" in e for e in draft_final_errs), draft_final_errs
     bad_points = {
         **template,
         "result": {**template["result"], "points": [{"label": "p0", "baseline": 0.5, "value": "quoted"}]},
@@ -308,6 +309,7 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
             "dataset_reason": "Reference row trains on UltraChat.",
             "post": "",
         },
+        "finetune": {**template["finetune"], "checkpoint": ""},
         "partner": {
             "used": "Modal B300 sweep runner; Lovable interactive roofline and manifest studio.",
             "url": "https://halo-bench-studio.lovable.app",
@@ -318,6 +320,7 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
         "writeup": "https://halo-bench-studio.lovable.app",
         "artifacts": ["competition/results/inkling2_result.json"],
         "agents": [{"name": "Antigravity", "model": "gemini-3"}],
+        "notes": "Final opt-inkling manifest.",
         "extra": {"model": "thinkingmachines/Inkling-2-Mini", "reference_row": "inkling2-mini-sft-lora-1gpu"},
     }
     valid_ft_mistral = {
@@ -366,6 +369,7 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
         "writeup": "https://huggingface.co/spaces/mamadou-wane/shieldagent-ministral3",
         "artifacts": ["competition/results/eval_report.json"],
         "agents": [{"name": "Antigravity", "model": "gemini-3"}],
+        "notes": "Final ft-mistral manifest.",
         "extra": {"model": "mistralai/Ministral-3-8B-Instruct-2512-BF16"},
     }
 

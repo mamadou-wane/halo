@@ -445,7 +445,7 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     assert merged[0] > merged[2] > merged[1]
 
 
-def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path):
+def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path, capsys):
     env_yaml = SHIELD_DIR / "configs" / "env_grpo_ministral3_8b.yaml"
     env_parser = HaloArgumentParser(
         (
@@ -651,16 +651,19 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path):
     class _FakeConditionsAPI:
         def __init__(self, conds):
             self.conds = list(conds)
+            self.writes: list[tuple[str, str]] = []
 
         def list(self):
             return list(self.conds)
 
         def create(self, *, name, environment_ids, policy_ids):
+            self.writes.append(("create", name))
             obj = _FakeCondObj(f"cond-{len(self.conds) + 1}", name, list(policy_ids), list(environment_ids))
             self.conds.append(obj)
             return obj
 
         def update(self, cid, *, policy_ids, environment_ids):
+            self.writes.append(("update", cid))
             for c in self.conds:
                 if c.id == cid:
                     c.policy_ids = list(policy_ids)
@@ -749,14 +752,16 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path):
     sync_wc_main(["--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"])
     assert captured_init == [{"api_key": "wc-test-placeholder", "region": "us"}]
 
-    # Bootstrap CLI auto-discovers a unique environment ID from conditions.list() when WHITECIRCLE_ENVIRONMENT_ID is unset,
-    # and refuses cleanly when zero or multiple ambiguous environment IDs exist.
+    # Bootstrap CLI auto-discovers an environment ID only from an existing halo-grpo condition with exactly one env,
+    # never falling back to a foreign condition, and writes nothing on refusal.
     class _AutoEnvWCMod(_FakeWCMod):
         _conds = [_FakeCondObj("cond-1", "halo-grpo", [], ["auto-env-99"])]
+        last_client = None
 
         class WhiteCircle:
             def __init__(self, *, api_key: str, region: str = "us"):
                 self._client = _FakeClient(store={}, conds=list(_AutoEnvWCMod._conds))
+                _AutoEnvWCMod.last_client = self._client
 
             def __enter__(self):
                 return self._client
@@ -765,22 +770,43 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path):
                 return False
 
     monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _AutoEnvWCMod)
+    capsys.readouterr()
     sync_wc_main(
         ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
     )
+    out, err = capsys.readouterr()
+    assert json.loads(out)["environment_id"] == "auto-env-99"
+    assert "auto-env-99" in err
+
+    # (a) halo-grpo on env-H alongside a foreign condition on env-F picks env-H.
+    _AutoEnvWCMod._conds = [
+        _FakeCondObj("cond-foreign", "acme-prod-guard", [], ["env-F"]),
+        _FakeCondObj("cond-halo", "halo-grpo", [], ["env-H"]),
+    ]
+    sync_wc_main(
+        ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
+    )
+    out_h, err_h = capsys.readouterr()
+    assert json.loads(out_h)["environment_id"] == "env-H"
+    assert "env-H" in err_h
+
+    # (b) & (c) No halo-grpo + a single foreign condition refuses even WITHOUT --dry-run and performs zero writes.
+    _AutoEnvWCMod._conds = [_FakeCondObj("cond-foreign", "acme-prod-guard", [], ["env-PROD"])]
+    with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
+        sync_wc_main(["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json")])
+    assert _AutoEnvWCMod.last_client is not None
+    assert _AutoEnvWCMod.last_client.policies.store == {}
+    assert _AutoEnvWCMod.last_client.policies.updates == []
+    assert _AutoEnvWCMod.last_client.conditions.writes == []
+    assert [c.name for c in _AutoEnvWCMod.last_client.conditions.conds] == ["acme-prod-guard"]
+    assert _AutoEnvWCMod.last_client.conditions.conds[0].environment_ids == ["env-PROD"]
+
     _AutoEnvWCMod._conds = []
     with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
-        sync_wc_main(
-            ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
-        )
-    _AutoEnvWCMod._conds = [
-        _FakeCondObj("cond-a", "other-a", [], ["env-1"]),
-        _FakeCondObj("cond-b", "other-b", [], ["env-2"]),
-    ]
+        sync_wc_main(["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json")])
+    _AutoEnvWCMod._conds = [_FakeCondObj("cond-halo", "halo-grpo", [], ["env-1", "env-2"])]
     with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
-        sync_wc_main(
-            ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
-        )
+        sync_wc_main(["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json")])
     monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _FakeWCMod)
 
     # Step-0 bootstrap creates all 7 policies (with tool-call EventSelectors on ipi_tool_safety), creates halo-grpo,
