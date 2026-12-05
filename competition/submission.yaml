@@ -34,7 +34,7 @@ partner_tracks: ["modal"]
 title: "Fused Triton Mamba-2 SSD chunk scan and strided grouped gated RMSNorm for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free, 0-spill Triton kernels (halo/kernels/mamba2_ssd.py) supporting native seq_idx packed document isolation, zero host sync on training rows, double-float fp32 decay differences, subtraction-free dA gradients, recomputed intra-chunk CB to cut activation memory, and zero-copy strided gate/input reads, warmed at load with forked RNG."
+description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free Triton kernels (zero spills on B300 / SM103, measured) in halo/kernels/mamba2_ssd.py using exact native-dtype C@B^T and TF32 fp32-operand intermediate contractions, native canonicalized seq_idx document isolation (zero host sync on training rows), double-float fp32 decay differences, subtraction-free dA gradients, recomputed intra-chunk CB to cut activation memory, and strided input/gate reads, warmed at load with forked RNG."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -149,7 +149,8 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "state-spaces/mamba (mamba_ssm, Apache-2.0, https://github.com/state-spaces/mamba): Mamba-2 SSD chunked decomposition and stage naming; all Triton kernels in halo/kernels/mamba2_ssd.py are written from scratch for Halo with native seq_idx isolation, double-float (da_hi, da_lo) decay differences, subtraction-free dA gradients, and hybrid exact C@B^T + TF32 intermediate dots."
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -159,7 +160,7 @@ artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Antigravity", model: "gemini-3"}
   - {name: "Claude Code", model: "Claude Opus"}
-notes: ""           # free form: anything else the judges should know
+notes: "Disclosed precision differences vs eager fp32 base: (1) on CUDA bf16/fp16 inputs, raw C@B^T uses exact input dtype (bf16/fp16) with fp32 accumulation, while the 11 fp32-intermediate/gradient contractions (states, CB*L, decay-scaled x, dout, dCB, dcs) run in TF32 (input_precision='tf32', fp32 accumulation, preserving fp32 dynamic range so fp16 states cannot overflow); (2) dt-chain gradients are rounded once and dt_bias/D gradients accumulate in fp32, where base rounds through bf16 autograd. On identical 4096-token release-shape bf16 inputs (H=64 and H=128, unpacked and packed), fused-vs-base relative L2 distance is 4.2e-4-5.3e-4 (out), 4.4e-4-7.5e-4 (dA), 1.2e-3-2.0e-3 (dx/dB/dC), and <=3.35e-3 (ddt/dD/dbias). Zero register spills verified on B300 (SM103) across all 41 cached binaries. Pending 8x B300 compare.py measurement."
 limitations: "Scoped to Nemotron-H Mamba-2 mixers on CUDA bf16/fp16 (fp32 scan calls stay on the eager per-group path and log once on rank 0; causal_conv1d and MoE/attention layers are unchanged)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

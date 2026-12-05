@@ -96,8 +96,7 @@ into the fp32 logits the forward returns. The loss, the gradients and eval metri
 
 - **Gradient checkpointing stays on.** By arithmetic a token holds about 66 MB without it, so a GPU fits about
   1,650 tokens per rank. It costs 37% on a Mamba layer.
-- **Speed.** The Mamba layers take 64.8% of the tower's forward and backward at EP8 and 8,192 tokens per rank, and
-  their scan is the bottleneck. Throughput stays flat with length. Rows of many short documents scan slower: 64 × 128 costs 1.9× one 8,192-token document on a Mamba layer.
+- **Speed.** On the pre-kernel eager baseline (`HALO_NEMOTRON_MAMBA_KERNELS=0`), the Mamba layers took 64.8% of the tower's forward and backward at EP8 and 8,192 tokens per rank (with 64 × 128 short-document rows costing 1.9× one 8,192-token document). On CUDA bf16/fp16, Halo now runs fused Triton Mamba-2 SSD scan (with native in-kernel `seq_idx` document isolation) and grouped gated RMSNorm kernels by default (`halo/kernels/mamba2_ssd.py`); throughput stays flat with length.
 - **Attention.** Leave `attn_implementation` unset: FA4 runs both towers on B300, with FA2 as the fallback.
 - **Pad token.** `pad_token: <unk>` keeps the export's config equal to the release's. The tokenizer's own pad is
   its eos.

@@ -55,12 +55,20 @@ def _finalize_from_cold_caches(model: torch.nn.Module) -> dict[str, int]:
     return counts
 
 
-def _ref_fp64_recurrence(x, dt, A, B, C, D, dt_bias, seq_idx=None):
+def _ref_fp64_recurrence(x, dt, A, B, C, D, dt_bias, seq_idx=None, *, quantize_dt_dtype: torch.dtype | None = None):
     Bs, S, H, P = x.shape
     R = H // B.shape[2]
     x64, dt64, A64 = x.double(), dt.double(), A.double()
     B64, C64 = B.double().repeat_interleave(R, 2), C.double().repeat_interleave(R, 2)
-    dt64 = torch.clamp(F.softplus(dt64 + dt_bias.double()[None, None, :]), min=0.0)
+    if quantize_dt_dtype is not None:
+        # Match Base's bf16/fp16 quantized dt_eff in forward while keeping exact fp64 softplus backward at dt_pre_q.
+        dt_pre_q = (dt.detach().to(quantize_dt_dtype) + dt_bias.detach().to(quantize_dt_dtype)).to(quantize_dt_dtype)
+        dt_eff_q = torch.clamp(F.softplus(dt_pre_q), min=0.0)
+        dt_pre64 = dt64 + dt_bias.double()[None, None, :]
+        dt_sp_st = F.softplus(dt_pre_q.double() + (dt_pre64 - dt_pre64.detach()))
+        dt64 = dt_eff_q.double() + (dt_sp_st - dt_sp_st.detach())
+    else:
+        dt64 = torch.clamp(F.softplus(dt64 + dt_bias.double()[None, None, :]), min=0.0)
     h = torch.zeros((Bs, H, P, B.shape[3]), device=x.device, dtype=torch.float64)
     ys = []
     for t in range(S):
@@ -108,6 +116,73 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
         ]
         assert max(errs) <= 1e-5, f"fp64 extreme seq={seq_lens}: {errs}"
 
+    # 1b. Release-dims bf16 fused vs exact fp64 recurrence on the same bf16 inputs (incl. 1-token docs & fp32 dt_bias),
+    #     plus non-monotonic seq_idx split-on-change and large-|x| fp16 non-overflow check.
+    seq_1tok = torch.cat(
+        [torch.full((L,), i, device=dev, dtype=torch.int32) for i, L in enumerate((1, 130, 1, 127, 1, 250, 1, 1))]
+    ).unsqueeze(0)
+    # Reuse doc ID 0 after doc 1 to verify canonical split-on-change matches fp64 recurrence.
+    seq_nonmono = torch.cat(
+        [
+            torch.full((1,), 0, device=dev, dtype=torch.int32),
+            torch.full((130,), 1, device=dev, dtype=torch.int32),
+            torch.full((1,), 0, device=dev, dtype=torch.int32),
+            torch.full((127,), 2, device=dev, dtype=torch.int32),
+            torch.full((1,), 0, device=dev, dtype=torch.int32),
+            torch.full((250,), 1, device=dev, dtype=torch.int32),
+            torch.full((1,), 3, device=dev, dtype=torch.int32),
+            torch.full((1,), 0, device=dev, dtype=torch.int32),
+        ]
+    ).unsqueeze(0)
+    torch.manual_seed(42)
+    xb = torch.randn(1, 512, 128, 64, device=dev, dtype=torch.bfloat16)
+    dtb = (torch.randn(1, 512, 128, device=dev, dtype=torch.bfloat16) - 2.0).detach()
+    Ab = (-torch.arange(1, 129, device=dev, dtype=torch.float32) * 0.1).detach()
+    Bb = torch.randn(1, 512, 8, 128, device=dev, dtype=torch.bfloat16)
+    Cb = torch.randn(1, 512, 8, 128, device=dev, dtype=torch.bfloat16)
+    Db = torch.ones(128, device=dev, dtype=torch.bfloat16)
+    dbb = torch.randn(128, device=dev, dtype=torch.float32)  # fp32_non_ep_params dt_bias rounding check
+    gob = torch.randn(1, 512, 128, 64, device=dev, dtype=torch.float32)
+    xr, dtr, Ar, Br, Cr, Dr, dbr = (t.detach().double().requires_grad_(True) for t in (xb, dtb, Ab, Bb, Cb, Db, dbb))
+    yr = _ref_fp64_recurrence(xr, dtr, Ar, Br, Cr, Dr, dbr, seq_1tok, quantize_dt_dtype=dtb.dtype)
+    (yr * gob.double()).sum().backward()
+    for tag, sq in (("1tok_monotonic", seq_1tok), ("1tok_nonmonotonic", seq_nonmono)):
+        tf = [t.detach().clone().requires_grad_(True) for t in (xb, dtb, Ab, Bb, Cb, Db, dbb)]
+        yf = fused_mamba2_chunk_scan(
+            tf[0], tf[1], tf[2], tf[3], tf[4], 128, D=tf[5], dt_bias=tf[6], dt_softplus=True, seq_idx=sq
+        )
+        yf.backward(gob)
+        fp64_errs = {
+            "out": fro_rel_err(yf, yr),
+            **{
+                n: fro_rel_err(a.grad, r.grad)
+                for n, a, r in zip(
+                    ("x", "dt", "A", "B", "C", "D", "bias"), tf, (xr, dtr, Ar, Br, Cr, Dr, dbr), strict=True
+                )
+            },
+        }
+        print(
+            f"mamba2_fp64_base_dt {tag}: " + " ".join(f"{k}={v:.4e}" for k, v in fp64_errs.items()),
+            flush=True,
+        )
+        assert fp64_errs["out"] <= 1e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
+        assert fp64_errs["A"] <= 1.5e-3 and fp64_errs["bias"] <= 1.5e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
+        assert max(fp64_errs[k] for k in ("x", "dt", "B", "C", "D")) <= 4e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
+
+    # 1c. Large-|x| fp16 inputs stay finite (fp32 states never cast to fp16).
+    torch.manual_seed(99)
+    xf16 = (torch.randn(1, 512, 32, 64, device=dev, dtype=torch.float16) * 20.0).detach().requires_grad_(True)
+    dtf16 = (torch.randn(1, 512, 32, device=dev, dtype=torch.float16) + 2.0).detach().requires_grad_(True)
+    Af16 = (-torch.ones(32, device=dev, dtype=torch.float32) * 0.05).detach().requires_grad_(True)
+    Bf16 = (torch.randn(1, 512, 4, 128, device=dev, dtype=torch.float16) * 5.0).detach().requires_grad_(True)
+    Cf16 = (torch.randn(1, 512, 4, 128, device=dev, dtype=torch.float16) * 5.0).detach().requires_grad_(True)
+    Df16 = torch.ones(32, device=dev, dtype=torch.float16, requires_grad=True)
+    dbf16 = torch.zeros(32, device=dev, dtype=torch.float16, requires_grad=True)
+    yf16 = fused_mamba2_chunk_scan(xf16, dtf16, Af16, Bf16, Cf16, 128, D=Df16, dt_bias=dbf16, dt_softplus=True)
+    assert torch.isfinite(yf16).all(), f"fp16 overflow: {(~torch.isfinite(yf16)).sum().item()} non-finite outputs"
+    yf16.mean().backward()
+    assert all(torch.isfinite(t.grad).all() for t in (xf16, dtf16, Af16, Bf16, Cf16, Df16, dbf16))
+
     # 2. Release-shape Lightning (H=64) & Super-VL (H=128) bf16 parity (unpacked & skewed, strided views, bitwise)
     skewed = torch.cat(
         [torch.full((L,), i, device=dev, dtype=torch.int32) for i, L in enumerate((2048, 1024, 512, 256, 128, 64, 64))]
@@ -123,7 +198,7 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
         dt0 = (proj.split([H * P, conv_dim, H], dim=-1)[2] - 2.0).detach()
         A0 = -torch.arange(1, H + 1, device=dev, dtype=torch.float32) * 0.1
         D0 = torch.ones(H, device=dev, dtype=torch.bfloat16)
-        db0 = torch.ones(H, device=dev, dtype=torch.bfloat16)
+        db0 = torch.randn(H, device=dev, dtype=torch.float32, generator=g_gen)
         go = torch.randn(B, S, H, P, device=dev, dtype=torch.float32, generator=g_gen)
         for sq in (None, skewed):
             with patch.dict(os.environ, {"HALO_NEMOTRON_MAMBA_KERNELS": "0"}):
@@ -150,11 +225,16 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
             )
             yf1.backward(go)
             o_err = fro_rel_err(yf1, ye)
-            assert o_err <= 3e-3, f"H={H} sq={sq is not None} out={o_err:.2e}"
             names = ("x", "dt", "A", "B", "C", "D", "bias")
             g_errs = {n: fro_rel_err(a.grad, b.grad) for n, a, b in zip(names, tf1, te, strict=True)}
+            print(
+                f"mamba2_4k_vs_base H={H} packed={sq is not None}: out={o_err:.4e} "
+                + " ".join(f"{k}={v:.4e}" for k, v in g_errs.items()),
+                flush=True,
+            )
+            assert o_err <= 1e-3, f"H={H} sq={sq is not None} out={o_err:.2e}"
             for n, err in g_errs.items():
-                tol = 2e-2 if n in ("A", "bias") else 1e-2
+                tol = 1.5e-3 if n == "A" else (2.5e-3 if n in ("x", "B", "C") else 5e-3)
                 assert err <= tol, f"H={H} sq={sq is not None} {n}={err:.2e} all={g_errs}"
             # Bitwise determinism
             tf2 = [t.detach().clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, db0)]

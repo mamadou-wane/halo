@@ -106,6 +106,21 @@ _check_scan("Q256_nq8", S=300, Q=256)
 _check_scan("init_final_strided_clamp", B=2, S=150, Q=64, use_init=True, ret_fin=True, dt_limit=(0.1, 1.5), strided=True)
 _check_scan("noD_noBias_noSoftplus", S=96, Q=32, has_d=False, has_bias=False, dt_softplus=False)
 
+# Non-monotonic seq_idx (reused doc ID 0 after doc 1) must match split-on-change recurrence.
+torch.manual_seed(99)
+x_nm = torch.randn(1, 64, 4, 16, requires_grad=True)
+dt_nm = (torch.randn(1, 64, 4) * 0.5).detach().requires_grad_(True)
+A_nm = (-torch.linspace(0.5, 4.0, 4)).detach().requires_grad_(True)
+B_nm = torch.randn(1, 64, 2, 16, requires_grad=True)
+C_nm = torch.randn(1, 64, 2, 16, requires_grad=True)
+D_nm = torch.randn(4, requires_grad=True)
+db_nm = torch.randn(4, requires_grad=True)
+sq_nm = torch.cat([torch.zeros(20), torch.ones(15), torch.zeros(25), torch.full((4,), 2)]).to(torch.int32).unsqueeze(0)
+yr_nm, _ = _ref_fp64(x_nm.double(), dt_nm.double(), A_nm.double(), B_nm.double(), C_nm.double(), D_nm.double(), db_nm.double(), None, True, (0.0, float("inf")), sq_nm)
+yf_nm = fused_mamba2_chunk_scan(x_nm, dt_nm, A_nm, B_nm, C_nm, 32, D=D_nm, dt_bias=db_nm, dt_softplus=True, seq_idx=sq_nm)
+if _rel(yf_nm, yr_nm) > 1e-5:
+    findings.append(f"nonmonotonic_seq_idx:{{_rel(yf_nm, yr_nm):.2e}}")
+
 for has_gate in (True, False):
     torch.manual_seed(7)
     raw = torch.randn(2, 17, 128 * 3)
@@ -182,17 +197,17 @@ def test_interpreted_mamba2_ssd_and_norm_match_fp64():
 
 
 def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
-    base = {"HAS_SEQ_IDX": True, "DOT_PREC": 1, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
+    base = {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
     specs = (
         (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
         (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
-        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 3),
+        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 8, 3),
         (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}, 4, 3),
         (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}, 4, 3),
         (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}, 4, 3),
         (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 8, 2),
-        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 3),
-        (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 1, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}, 8, 2),
+        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 8, 3),
+        (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}, 8, 2),
         (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}, 8, 2),
         (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}, 4, 2),
         (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 8, 2),
@@ -207,7 +222,7 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
             ptx = triton.compile(
                 src, target=GPUTarget("cuda", cc, 32), options={"num_warps": nw, "num_stages": ns}
             ).asm["ptx"]
-            assert ptx and ".local" not in ptx, f"{fn.__name__} sm_{cc} spilled to .local"
+            assert ptx and ".local" not in ptx, f"{fn.__name__} sm_{cc} emitted .local in PTX"
 
 
 def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):
@@ -260,6 +275,21 @@ def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):
             nemotron_h._document_chunk_scan(
                 x, dt, A, B_t, C_t, 16, None, None, None, True, (0.0, float("inf")), True, seq_idx=sq_multi
             )
+
+    # Direct fused_mamba2_chunk_scan rejects seq_idx + initial_states together.
+    with pytest.raises(ValueError, match="seq_idx and initial_states"):
+        mamba2_ssd.fused_mamba2_chunk_scan(
+            torch.zeros(1, 4, 4, 16),
+            torch.zeros(1, 4, 4),
+            -torch.ones(4),
+            torch.zeros(1, 4, 2, 16),
+            torch.zeros(1, 4, 2, 16),
+            16,
+            initial_states=torch.zeros(1, 4, 16, 16),
+            seq_idx=sq_multi,
+        )
+    assert not hasattr(mamba2_ssd, "can_fuse_mamba2_chunk_scan")
+    assert not hasattr(mamba2_ssd, "can_fuse_grouped_gated_rmsnorm")
 
     # warm_registered_kernels isolates CPU RNG state.
     def _rng_warmup(_model):
