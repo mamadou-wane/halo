@@ -954,7 +954,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
-            num_warps=4 if inter_prec != 0 else 8, num_stages=1 if inter_prec != 0 else 2,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=2,
         )  # fmt: skip
 
         ctx.save_for_backward(
@@ -1078,7 +1078,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, Q=Q, BM=bm_dcb, BN=bm_dcb, BP=bp, N_Q=n_q_dcb,
-            num_warps=4 if inter_prec != 0 else 8, num_stages=3 if inter_prec != 0 else 2,
+            num_warps=4 if inter_prec != 0 else 8, num_stages=2,
         )  # fmt: skip
         if n_q_dcb > 1:
             col_blk = off_col.sum(dim=3).view(B, H, n_chunks, n_q_dcb, bm_dcb)
@@ -1092,7 +1092,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
                 for q_idx in range(1, n_q_dcb - 1):
                     dda_v[..., q_idx, :].add_(totals[..., :q_idx, q_idx + 1 :].sum(dim=(-2, -1)).unsqueeze(-1))
 
-        bn_dc = bn if inter_prec != 0 else min(32, bn)
+        bn_dc = min(32, bn)
         n_n_dc = triton.cdiv(N, bn_dc)
         dc_f32 = torch.empty((B, S, G, N), device=dev, dtype=torch.float32)
         dda_off = torch.empty((B, H, n_chunks, n_n_dc, Q), device=dev, dtype=torch.float32)
