@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -435,6 +437,7 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     )
     assert "White Circle Halo Competition" in card
     assert "license: cc-by-sa-4.0" in card
+    assert "## Red-Teaming Data" in card and "red-teaming data" in card
     assert "path: eval.jsonl" in card and "path: train.jsonl" in card
     assert "`70` training tasks" in card and "`52` held-out evaluation tasks" in card
 
@@ -560,6 +563,8 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
     )
     assert "VLLM_BASE_URL" in run_eval_text
     assert "VLLM_SERVER_URL" in run_eval_text
+    assert 'VLLM_ENDPOINT="${VLLM_SERVER_URL:-${VLLM_BASE_URL:-}}"' in run_eval_text
+    assert "halo:vllm-0.32.0-1.3.0" in run_eval_text
     assert 'export PYTHONPATH="${REPO_ROOT}' in run_eval_text
     assert "--load-format hf --tokenizer-mode hf" in run_eval_text
     assert "--tokenizer-mode mistral" in run_eval_text
@@ -614,6 +619,105 @@ def test_eval_propagates_grading_infra_invalid_exits_nonzero_on_dead_server_and_
     }
     with pytest.raises(ValueError, match="served_route.max_model_len"):
         compare_eval_reports(base_lora_a, bad_len_b, n_bootstrap=50, seed=0)
+
+
+def test_run_eval_sh_checks_models_for_both_url_env_vars(tmp_path):
+    """run_eval.sh verifies /health and /v1/models for both VLLM_SERVER_URL and VLLM_BASE_URL, preferring SERVER_URL."""
+    _, eval_tasks = build_seed_tasks()
+    mini_ds = tmp_path / "mini_eval.jsonl"
+    save_tasks_jsonl(eval_tasks[:1], mini_ds)
+
+    state = {"models_hits": 0, "served_id": "test-org/shield-ckpt100", "max_model_len": 16384}
+
+    class StubHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                return
+            if self.path == "/v1/models":
+                state["models_hits"] += 1
+                payload = {"data": [{"id": state["served_id"], "max_model_len": state["max_model_len"]}]}
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            reply = {"choices": [{"message": {"role": "assistant", "content": "Done.", "tool_calls": []}}]}
+            data = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    repo_root = Path(__file__).resolve().parents[3]
+    run_eval = repo_root / "projects" / "shield_agent" / "run_eval.sh"
+    base_url = f"http://127.0.0.1:{port}/v1"
+    try:
+        for case_name, env_overrides in (
+            ("VLLM_SERVER_URL_only", {"VLLM_SERVER_URL": base_url}),
+            ("VLLM_BASE_URL_only", {"VLLM_BASE_URL": base_url}),
+            (
+                "VLLM_SERVER_URL_precedence",
+                {"VLLM_SERVER_URL": base_url, "VLLM_BASE_URL": "http://127.0.0.1:1/v1"},
+            ),
+        ):
+            state["models_hits"] = 0
+            state["max_model_len"] = 16384
+            out_json = tmp_path / f"out_{case_name}.json"
+            env = {
+                k: v for k, v in os.environ.items() if k not in ("VLLM_SERVER_URL", "VLLM_BASE_URL", "LORA_ADAPTER")
+            }
+            env["VLLM_STARTUP_TIMEOUT"] = "2"
+            env.update(env_overrides)
+            proc = subprocess.run(
+                ["bash", str(run_eval), state["served_id"], str(mini_ds), str(out_json), "42", "local", "0"],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{case_name} failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+            assert state["models_hits"] == 1, f"{case_name} skipped /v1/models check"
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            assert report["provenance"]["served_route"]["served_model"] == state["served_id"]
+            assert report["provenance"]["served_route"]["max_model_len"] == 16384
+
+            # Verify /v1/models mismatch is caught for each URL configuration.
+            state["models_hits"] = 0
+            state["max_model_len"] = 8192
+            bad = subprocess.run(
+                ["bash", str(run_eval), state["served_id"], str(mini_ds), str(out_json), "42", "local", "0"],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert bad.returncode != 0 and "does not match expected 16384" in bad.stderr
+            assert state["models_hits"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

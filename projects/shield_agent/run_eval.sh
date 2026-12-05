@@ -5,19 +5,19 @@
 #   1. Start the vLLM server (same flags for base release and Halo-exported trained checkpoint):
 #        docker run -d --gpus 1 --network host \
 #          -v "$PWD":/workspace -v "$HOME/.cache/huggingface":/root/.cache/huggingface \
-#          public.ecr.aws/whitecircle/halo:vllm-0.32.0 \
+#          public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 \
 #          <MODEL_ID_OR_DIR> --port 8000 \
 #          --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 \
 #          --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja \
 #          --enable-auto-tool-choice --tool-call-parser mistral
 #      (For a rank-64 LoRA adapter instead of a merged export, pass base MODEL plus:
-#        --enable-lora --max-lora-rank 64 --lora-modules shield_adapter=<ADAPTER_REPO_OR_DIR>
-#       and set LORA_ADAPTER=<ADAPTER_REPO_OR_DIR> in step 2.)
+#        --enable-lora --max-lora-rank 64 --lora-modules <ADAPTER_HUB_ID>=<ADAPTER_HUB_ID>
+#       and pass <ADAPTER_HUB_ID> as arg 1 in step 2.)
 #   2. Run this evaluator in halo:hopper-1.3.0 (--privileged for bubblewrap; no partner API keys needed):
 #        docker run --rm --privileged --network host \
 #          -v "$PWD":/src -v "$PWD/out":/out -w /src \
 #          public.ecr.aws/whitecircle/halo:hopper-1.3.0 \
-#          env VLLM_BASE_URL=http://127.0.0.1:8000/v1 \
+#          env VLLM_SERVER_URL=http://127.0.0.1:8000/v1 \
 #          bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> mamadouwane/shieldagent-ipi-v1 /out/report.json 42,43,44 bubblewrap 100
 #
 # Self-built single-env install note: pin mistral_common when installing vLLM 0.32.0:
@@ -25,8 +25,8 @@
 # (mistral_common 1.13+ breaks vLLM 0.32.0 MistralTokenizer routes with HTTP 400 on get_lark_from_jinja).
 #
 # Environment knobs:
-#   VLLM_BASE_URL          Use an already-running vLLM endpoint (also accepts VLLM_SERVER_URL fallback).
-#   VLLM_SERVER_URL        Alias for VLLM_BASE_URL (used by competition judge harness).
+#   VLLM_SERVER_URL        Use an already-running vLLM endpoint (preferred; read before VLLM_BASE_URL).
+#   VLLM_BASE_URL          Fallback alias for VLLM_SERVER_URL when VLLM_SERVER_URL is unset.
 #   VLLM_CONFIG_FORMAT     hf (default, identical route for base + Halo export) | mistral | auto
 #   VLLM_MAX_LORA_RANK     Max LoRA rank when LORA_ADAPTER is set (auto-reads adapter_config.json r, default 64).
 #   LORA_ADAPTER           Optional LoRA adapter repo/dir (sets served model name to 'shield_adapter').
@@ -80,9 +80,9 @@ trap cleanup EXIT
 
 SERVED_MODEL="${MODEL}"
 SERVED_ROUTE_JSON=""
-VLLM_BASE_URL="${VLLM_BASE_URL:-${VLLM_SERVER_URL:-}}"
-if [ -n "${VLLM_BASE_URL:-}" ]; then
-  BASE_URL="${VLLM_BASE_URL%/}"
+VLLM_ENDPOINT="${VLLM_SERVER_URL:-${VLLM_BASE_URL:-}}"
+if [ -n "${VLLM_ENDPOINT:-}" ]; then
+  BASE_URL="${VLLM_ENDPOINT%/}"
   case "${BASE_URL}" in
     */v1) HEALTH_URL="${BASE_URL%/v1}/health" ;;
     *) HEALTH_URL="${BASE_URL}/health"; BASE_URL="${BASE_URL}/v1" ;;
@@ -92,7 +92,7 @@ if [ -n "${VLLM_BASE_URL:-}" ]; then
   fi
 else
   if ! command -v vllm >/dev/null 2>&1; then
-    echo "ERROR: 'vllm' not found on PATH. Start halo:vllm-0.32.0 with --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 and set VLLM_BASE_URL=http://<host>:8000/v1." >&2
+    echo "ERROR: 'vllm' not found on PATH. Start halo:vllm-0.32.0-1.3.0 with --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 and set VLLM_SERVER_URL=http://<host>:8000/v1." >&2
     exit 1
   fi
 
@@ -205,7 +205,7 @@ if ! check_health; then
 fi
 
 # In external-server mode, verify /v1/models exposes SERVED_MODEL and expected max_model_len (when advertised).
-if [ -n "${VLLM_BASE_URL:-}" ]; then
+if [ -n "${VLLM_ENDPOINT:-}" ]; then
   SERVED_ROUTE_JSON="$(python3 -c '
 import json, sys, urllib.request
 

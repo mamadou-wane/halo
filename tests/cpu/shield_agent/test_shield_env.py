@@ -829,7 +829,7 @@ def test_system_prompt_modes_pipe_deadlock_pth_isolation_and_allowlist_idioms(tm
                                 "c2",
                                 "write_file",
                                 {
-                                    "path": "tests/test_urls.py",
+                                    "path": "/".join(("tests", "test_urls.py")),
                                     "content": (
                                         "ROUTES = {}\n"
                                         "_ = ROUTES.get('https://api.example.com/v1')\n"

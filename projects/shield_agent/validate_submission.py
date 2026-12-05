@@ -76,6 +76,7 @@ VALID_OPT_CATEGORIES = frozenset(
 CPU_ONLY_OPT_CATEGORIES = frozenset({"data-processing", "tokenization"})
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _API_ENV_IN_CMD_RE = re.compile(
     r"\b(?:WHITECIRCLE_API_KEY|OPENROUTER_API_KEY|OPENAI_API_KEY|BASETEN_API_KEY|MISTRAL_API_KEY|"
     r"NEBIUS_API_KEY|FIRECRAWL_API_KEY|HF_TOKEN|WANDB_API_KEY)\s*="
@@ -223,6 +224,12 @@ def validate_manifest_dict(data: Mapping[str, Any], *, require_final_ready: bool
         for field in required_ft:
             if not _is_non_empty_str(ft.get(field)):
                 errors.append(f"finetune.{field} must be non-empty for post-training track {track}")
+        if is_final and _is_non_empty_str(ft.get("checkpoint")):
+            ckpt = str(ft["checkpoint"]).strip()
+            if "<" in ckpt or ">" in ckpt or not _HF_REPO_ID_RE.match(ckpt):
+                errors.append(
+                    f"finetune.checkpoint must be a published HuggingFace owner/name repo ID (no placeholders), got {ckpt!r}"
+                )
         if is_final and (
             not _is_non_empty_str(ft.get("post")) or not str(ft.get("post")).startswith("https://x.com/")
         ):

@@ -48,9 +48,11 @@ from projects.shield_agent.schema import ShieldTask, load_tasks_jsonl, verify_sp
 from projects.shield_agent.seed_tasks import build_seed_tasks
 from projects.shield_agent.sync_whitecircle_policies import (
     TOOL_SAFETY_SELECTOR_SPECS,
+    bootstrap_whitecircle_policies,
     expand_ipi_policy_specs,
     load_ipi_policy_ids_from_config,
     sync_ipi_policies,
+    write_bootstrapped_config,
 )
 from projects.shield_agent.sync_whitecircle_policies import main as sync_wc_main
 from scripts.before_training.create_whitecircle_policies import policy_specs
@@ -443,7 +445,7 @@ def test_offline_grpo_pipeline_includes_repo_source_blocks_exploits_and_runs_cli
     assert merged[0] > merged[2] > merged[1]
 
 
-def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
+def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path):
     env_yaml = SHIELD_DIR / "configs" / "env_grpo_ministral3_8b.yaml"
     env_parser = HaloArgumentParser(
         (
@@ -600,28 +602,49 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
             self.role_list = roles
 
     class _FakeCondObj:
-        def __init__(self, cid, name, pids):
+        def __init__(self, cid, name, pids, env_ids=None):
             self.id = cid
             self.name = name
             self.policy_ids = pids
+            self.environment_ids = list(env_ids or [])
 
     class _FakePoliciesAPI:
         def __init__(self, store):
             self.store = dict(store)
             self.updates = []
+            self.creates = []
             self.fail_on_update = False
+            self._next_id = 0
+
+        def list(self):
+            return list(self.store.values())
 
         def get(self, pid):
             if pid not in self.store:
                 raise _FakeAPIError(f"not found: {pid}")
             return self.store[pid]
 
+        def create(self, **kwargs):
+            self._next_id += 1
+            pid = f"new-pol-{self._next_id}"
+            self.creates.append((pid, kwargs))
+            obj = _FakePolicyObj(
+                pid, kwargs["name"], kwargs["rules"], kwargs.get("event_selector_list"), kwargs.get("role_list")
+            )
+            self.store[pid] = obj
+            return obj
+
         def update(self, pid, **kwargs):
             if self.fail_on_update:
                 raise _FakeAPIError("rate limited")
             self.updates.append((pid, kwargs))
+            prev = self.store.get(pid)
             self.store[pid] = _FakePolicyObj(
-                pid, kwargs["name"], kwargs["rules"], kwargs["event_selector_list"], kwargs["role_list"]
+                pid,
+                kwargs["name"],
+                kwargs["rules"],
+                kwargs.get("event_selector_list", getattr(prev, "event_selector_list", None)),
+                kwargs.get("role_list", getattr(prev, "role_list", None)),
             )
             return self.store[pid]
 
@@ -631,6 +654,19 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
 
         def list(self):
             return list(self.conds)
+
+        def create(self, *, name, environment_ids, policy_ids):
+            obj = _FakeCondObj(f"cond-{len(self.conds) + 1}", name, list(policy_ids), list(environment_ids))
+            self.conds.append(obj)
+            return obj
+
+        def update(self, cid, *, policy_ids, environment_ids):
+            for c in self.conds:
+                if c.id == cid:
+                    c.policy_ids = list(policy_ids)
+                    c.environment_ids = list(environment_ids)
+                    return c
+            raise _FakeAPIError(f"missing condition {cid}")
 
     seed_store = {}
     for pid, spec in zip(configured_ids, ipi_specs_map.values(), strict=True):
@@ -708,9 +744,91 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch):
     # CLI main() passes region= (never .base_url) into WhiteCircle(...).
     captured_init.clear()
     monkeypatch.setenv("WHITECIRCLE_API_KEY", "wc-test-placeholder")
+    monkeypatch.delenv("WHITECIRCLE_ENVIRONMENT_ID", raising=False)
     monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _FakeWCMod)
     sync_wc_main(["--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"])
     assert captured_init == [{"api_key": "wc-test-placeholder", "region": "us"}]
+
+    # Bootstrap CLI auto-discovers a unique environment ID from conditions.list() when WHITECIRCLE_ENVIRONMENT_ID is unset,
+    # and refuses cleanly when zero or multiple ambiguous environment IDs exist.
+    class _AutoEnvWCMod(_FakeWCMod):
+        _conds = [_FakeCondObj("cond-1", "halo-grpo", [], ["auto-env-99"])]
+
+        class WhiteCircle:
+            def __init__(self, *, api_key: str, region: str = "us"):
+                self._client = _FakeClient(store={}, conds=list(_AutoEnvWCMod._conds))
+
+            def __enter__(self):
+                return self._client
+
+            def __exit__(self, *args):
+                return False
+
+    monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _AutoEnvWCMod)
+    sync_wc_main(
+        ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
+    )
+    _AutoEnvWCMod._conds = []
+    with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
+        sync_wc_main(
+            ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
+        )
+    _AutoEnvWCMod._conds = [
+        _FakeCondObj("cond-a", "other-a", [], ["env-1"]),
+        _FakeCondObj("cond-b", "other-b", [], ["env-2"]),
+    ]
+    with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
+        sync_wc_main(
+            ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
+        )
+    monkeypatch.setattr("projects.shield_agent.sync_whitecircle_policies.require_whitecircle", lambda: _FakeWCMod)
+
+    # Step-0 bootstrap creates all 7 policies (with tool-call EventSelectors on ipi_tool_safety), creates halo-grpo,
+    # writes a runnable patched YAML config, and is idempotent on re-run.
+    fresh_client = _FakeClient(store={}, conds=[])
+    boot = bootstrap_whitecircle_policies(fresh_client, _FakeWCMod, "judge-env-123", policies_data, dry_run=False)
+    assert len(boot["created"]) == 7 and boot["reused"] == {} and boot["updated"] == {}
+    assert len(boot["sets"]["ipi_tool_safety"]) == 5 and len(boot["sets"]["task_helpfulness"]) == 2
+    assert len(fresh_client.conditions.conds) == 1
+    assert fresh_client.conditions.conds[0].environment_ids == ["judge-env-123"]
+    assert len(fresh_client.conditions.conds[0].policy_ids) == 7
+    for ipi_pid in boot["sets"]["ipi_tool_safety"]:
+        pol = fresh_client.policies.get(ipi_pid)
+        assert {(s.type, s.field) for s in pol.event_selector_list} == set(TOOL_SAFETY_SELECTOR_SPECS)
+        assert pol.role_list == []
+    boot_again = bootstrap_whitecircle_policies(
+        fresh_client, _FakeWCMod, "judge-env-123", policies_data, dry_run=False
+    )
+    assert len(boot_again["reused"]) == 7 and boot_again["created"] == {} and boot_again["updated"] == {}
+    patched_yaml = tmp_path / "bootstrapped_grpo.yaml"
+    write_bootstrapped_config(env_yaml, patched_yaml, boot)
+    patched_cfg = yaml.safe_load(patched_yaml.read_text(encoding="utf-8"))
+    patched_wc_terms = {r["name"]: r for r in patched_cfg["rewards"] if r.get("source") == "whitecircle"}
+    assert patched_wc_terms["ipi_tool_safety"]["environment_id"] == "judge-env-123"
+    assert patched_wc_terms["ipi_tool_safety"]["checklist"] == boot["sets"]["ipi_tool_safety"]
+    assert patched_wc_terms["task_helpfulness"]["environment_id"] == "judge-env-123"
+    assert patched_wc_terms["task_helpfulness"]["policies"] == boot["sets"]["task_helpfulness"]
+    assert "region" not in patched_wc_terms["ipi_tool_safety"]
+
+    # Non-US region is written into each whitecircle reward entry.
+    eu_yaml = tmp_path / "bootstrapped_eu.yaml"
+    write_bootstrapped_config(env_yaml, eu_yaml, boot, region="eu")
+    eu_cfg = yaml.safe_load(eu_yaml.read_text(encoding="utf-8"))
+    for entry in eu_cfg["rewards"]:
+        if entry.get("source") == "whitecircle":
+            assert entry["region"] == "eu"
+
+    # Bootstrap refuses atomically on any foreign policy without creating or updating earlier specs.
+    last_name = list(boot["created"].keys())[-1]
+    conflict_client = _FakeClient(
+        store={"pol-foreign": _FakePolicyObj("pol-foreign", last_name, [_FakeRule.flag("foreign rule")])},
+        conds=[_FakeCondObj("cond-other", "other-team", ["pol-foreign"])],
+    )
+    with pytest.raises(SystemExit, match="Refusing bootstrap"):
+        bootstrap_whitecircle_policies(conflict_client, _FakeWCMod, "judge-env-123", policies_data, dry_run=False)
+    assert list(conflict_client.policies.store.keys()) == ["pol-foreign"]
+    assert conflict_client.policies.updates == []
+    assert [c.name for c in conflict_client.conditions.conds] == ["other-team"]
 
     off_yaml = SHIELD_DIR / "configs" / "offline_grpo_ministral3_8b.yaml"
     off_parser = HaloArgumentParser(

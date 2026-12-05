@@ -225,14 +225,226 @@ def sync_ipi_policies(
     return SyncSummary(reused=reused, updated=updated, policy_ids=ordered_ids)
 
 
+def expand_all_policy_specs(sets: Mapping[str, Any]) -> dict[str, list[PolicySyncSpec]]:
+    """Expand both ``ipi_tool_safety`` (with tool-call selectors) and ``task_helpfulness`` from ``policies.json``."""
+    out: dict[str, list[PolicySyncSpec]] = {TARGET_SET_NAME: list(expand_ipi_policy_specs(sets).values())}
+    for set_name, entry in sets.items():
+        if set_name == TARGET_SET_NAME:
+            continue
+        if isinstance(entry, list):
+            out[set_name] = [
+                PolicySyncSpec(
+                    set_name=set_name,
+                    name=str(item["name"]),
+                    flagged_content=tuple(str(x) for x in item["flagged_content"]),
+                    allowed_content=tuple(str(x) for x in item.get("allowed_content", [])),
+                    selectors=(),
+                    roles=(),
+                )
+                for item in entry
+            ]
+        elif isinstance(entry, Mapping) and "items" in entry and "checklist" in entry:
+            shared = tuple(str(x) for x in entry.get("allowed_content", []))
+            title = str(entry["checklist"])
+            out[set_name] = [
+                PolicySyncSpec(
+                    set_name=set_name,
+                    name=f"{title} · {item['name']}",
+                    flagged_content=tuple(str(x) for x in item["flagged_content"]),
+                    allowed_content=tuple(str(x) for x in item.get("allowed_content", [])) + shared,
+                    selectors=(),
+                    roles=(),
+                )
+                for item in entry["items"]
+            ]
+    return out
+
+
+def bootstrap_whitecircle_policies(
+    client: Any,
+    wc_mod: Any,
+    environment_id: str,
+    sets: Mapping[str, Any],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Step-0 bootstrap for any White Circle account/API key: create or reuse all ShieldAgent policies (with explicit
+    tool-call EventSelectors on ``ipi_tool_safety``) and attach them to ``halo-grpo`` on ``environment_id``."""
+    api_err_cls = getattr(wc_mod, "APIError", Exception)
+    set_specs = expand_all_policy_specs(sets)
+    all_specs = [spec for specs in set_specs.values() for spec in specs]
+    try:
+        conditions = client.conditions.list()
+        existing_list = client.policies.list()
+    except api_err_cls as exc:
+        raise SystemExit(f"White Circle API error listing policies/conditions: {exc}") from exc
+
+    halo_cond = next((c for c in conditions if c.name == CONDITION_NAME), None)
+    borrowed = {pid for c in conditions if c is not halo_cond for pid in (getattr(c, "policy_ids", None) or [])}
+    owned = set(getattr(halo_cond, "policy_ids", None) or []) - borrowed if halo_cond else set()
+    existing_by_name = {str(p.name): str(p.id) for p in existing_list}
+
+    reused: dict[str, str] = {}
+    updated: dict[str, str] = {}
+    created: dict[str, str] = {}
+    ids_by_name: dict[str, str] = {}
+    foreign: list[str] = []
+    # Phase 1: plan every spec and refuse before mutating anything on White Circle.
+    plan: list[tuple[str, PolicySyncSpec, str | None, list[Any], list[Any] | None, list[str] | None]] = []
+
+    for spec in all_specs:
+        target_rules = _build_rules(wc_mod, spec)
+        target_selectors = _build_selectors(wc_mod, spec) if spec.selectors else None
+        target_roles = list(spec.roles) if spec.selectors else None
+        pid = existing_by_name.get(spec.name)
+        if pid is not None:
+            current = client.policies.get(pid)
+            rules_ok = _rule_texts(getattr(current, "rules", None)) == _rule_texts(target_rules)
+            sel_ok = (
+                True
+                if target_selectors is None
+                else _selector_pairs(getattr(current, "event_selector_list", None)) == sorted(spec.selectors)
+            )
+            role_ok = (
+                True
+                if target_roles is None
+                else _role_tuple(getattr(current, "role_list", None)) == tuple(target_roles)
+            )
+            if rules_ok and sel_ok and role_ok:
+                plan.append(("reuse", spec, pid, target_rules, target_selectors, target_roles))
+            elif pid in owned:
+                plan.append(("update", spec, pid, target_rules, target_selectors, target_roles))
+            else:
+                foreign.append(spec.name)
+        else:
+            plan.append(("create", spec, None, target_rules, target_selectors, target_roles))
+
+    if foreign:
+        raise SystemExit(
+            f"Refusing bootstrap: policies {foreign} exist with different rules/selectors outside {CONDITION_NAME!r}"
+        )
+
+    # Phase 2: apply planned writes only after all specs pass validation.
+    for action, spec, pid, target_rules, target_selectors, target_roles in plan:
+        if action == "reuse":
+            assert pid is not None
+            reused[spec.name] = pid
+            ids_by_name[spec.name] = pid
+        elif action == "update":
+            assert pid is not None
+            updated[spec.name] = pid
+            ids_by_name[spec.name] = pid
+            if not dry_run:
+                update_kw: dict[str, Any] = {"name": spec.name, "rules": target_rules, "mode": "prod"}
+                if target_selectors is not None:
+                    update_kw["event_selector_list"] = target_selectors
+                    update_kw["role_list"] = target_roles
+                try:
+                    client.policies.update(pid, **update_kw)
+                except api_err_cls as exc:
+                    raise SystemExit(f"White Circle API error updating policy {pid} ({spec.name!r}): {exc}") from exc
+        else:
+            if dry_run:
+                created[spec.name] = "<new>"
+                ids_by_name[spec.name] = "<new>"
+            else:
+                create_kw: dict[str, Any] = {
+                    "name": spec.name,
+                    "rules": target_rules,
+                    "content_type": "any",
+                    "applies_to": "output",
+                    "mode": "prod",
+                }
+                if target_selectors is not None:
+                    create_kw["event_selector_list"] = target_selectors
+                    create_kw["role_list"] = target_roles
+                try:
+                    try:
+                        pol = client.policies.create(**create_kw)
+                    except TypeError:
+                        create_kw.pop("event_selector_list", None)
+                        create_kw.pop("role_list", None)
+                        pol = client.policies.create(**create_kw)
+                        if target_selectors is not None:
+                            client.policies.update(
+                                pol.id,
+                                name=spec.name,
+                                rules=target_rules,
+                                event_selector_list=target_selectors,
+                                role_list=target_roles,
+                                mode="prod",
+                            )
+                except api_err_cls as exc:
+                    raise SystemExit(f"White Circle API error creating policy {spec.name!r}: {exc}") from exc
+                pid_new = str(pol.id)
+                created[spec.name] = pid_new
+                ids_by_name[spec.name] = pid_new
+
+    every_id = list(dict.fromkeys(ids_by_name[spec.name] for spec in all_specs))
+    if not dry_run:
+        if halo_cond is None:
+            client.conditions.create(name=CONDITION_NAME, environment_ids=[environment_id], policy_ids=every_id)
+        else:
+            env_ids = sorted(set(getattr(halo_cond, "environment_ids", None) or []) | {environment_id})
+            client.conditions.update(halo_cond.id, policy_ids=every_id, environment_ids=env_ids)
+
+    return {
+        "environment_id": environment_id,
+        "reused": reused,
+        "updated": updated,
+        "created": created,
+        "sets": {name: [ids_by_name[s.name] for s in specs] for name, specs in set_specs.items()},
+    }
+
+
+def write_bootstrapped_config(
+    base_config: Path,
+    out_config: Path,
+    bootstrap_result: Mapping[str, Any],
+    *,
+    region: str | None = None,
+) -> None:
+    """Write a copy of the GRPO YAML config patched with the bootstrapped White Circle environment and policy IDs."""
+    cfg = yaml.safe_load(base_config.read_text(encoding="utf-8"))
+    env_id = str(bootstrap_result["environment_id"])
+    sets = bootstrap_result["sets"]
+    effective_region = region if region is not None else bootstrap_result.get("region")
+    for reward in cfg.get("rewards") or []:
+        if isinstance(reward, dict) and reward.get("source") == "whitecircle":
+            rname = str(reward.get("name", ""))
+            reward["environment_id"] = env_id
+            if effective_region and str(effective_region) != WhiteCircleRegion.US.value:
+                reward["region"] = str(effective_region)
+            if rname in sets:
+                field = "checklist" if "checklist" in reward else "policies"
+                reward[field] = list(sets[rname])
+    out_config.parent.mkdir(parents=True, exist_ok=True)
+    out_config.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Update existing ipi_tool_safety White Circle policies in-place with tool-call EventSelectors."
+        description="Sync existing ipi_tool_safety policies in-place or bootstrap all ShieldAgent White Circle policies."
+    )
+    parser.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="Create or reuse all ShieldAgent policies (ipi_tool_safety + task_helpfulness) under a new key/environment.",
+    )
+    parser.add_argument(
+        "--environment-id",
+        default=None,
+        help="White Circle environment ID for --bootstrap (defaults to WHITECIRCLE_ENVIRONMENT_ID env var).",
+    )
+    parser.add_argument(
+        "--write-config",
+        default=None,
+        help="Optional output YAML path for --bootstrap (writes a copy of --config with the new UUIDs).",
     )
     parser.add_argument(
         "--config",
         default="projects/shield_agent/configs/env_grpo_ministral3_8b.yaml",
-        help="GRPO YAML config supplying the 5 ipi_tool_safety checklist UUIDs.",
+        help="GRPO YAML config supplying the 5 ipi_tool_safety checklist UUIDs (or template for --write-config).",
     )
     parser.add_argument(
         "--policy-ids",
@@ -257,14 +469,49 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _discover_environment_id(client: Any, wc_mod: Any) -> str | None:
+    """Return an existing White Circle environment ID from ``conditions.list()`` when uniquely determinable."""
+    api_err_cls = getattr(wc_mod, "APIError", Exception)
+    try:
+        conditions = client.conditions.list()
+    except api_err_cls as exc:
+        raise SystemExit(f"White Circle API error listing conditions: {exc}") from exc
+    halo_cond = next((c for c in conditions if getattr(c, "name", None) == CONDITION_NAME), None)
+    if halo_cond is not None:
+        halo_envs = sorted({str(eid) for eid in (getattr(halo_cond, "environment_ids", None) or []) if eid})
+        if len(halo_envs) == 1:
+            return halo_envs[0]
+    all_envs = sorted({str(eid) for c in conditions for eid in (getattr(c, "environment_ids", None) or []) if eid})
+    return all_envs[0] if len(all_envs) == 1 else None
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     api_key = env_str(API_KEY_VARIABLE)
     if not api_key:
         raise SystemExit(f"ERROR: set {API_KEY_VARIABLE} in environment before syncing White Circle policies.")
-    policy_ids = tuple(args.policy_ids) if args.policy_ids else load_ipi_policy_ids_from_config(Path(args.config))
     wc_mod = require_whitecircle()
     sets = json.loads(Path(args.policies).read_text(encoding="utf-8"))
+    if args.bootstrap:
+        env_id = args.environment_id or env_str("WHITECIRCLE_ENVIRONMENT_ID")
+        with wc_mod.WhiteCircle(api_key=api_key, region=WhiteCircleRegion(args.region).value) as client:
+            if not env_id:
+                env_id = _discover_environment_id(client, wc_mod)
+            if not env_id:
+                raise SystemExit(
+                    "ERROR: pass --environment-id or set WHITECIRCLE_ENVIRONMENT_ID for --bootstrap "
+                    "(could not uniquely auto-discover an existing environment from conditions.list())."
+                )
+            result = bootstrap_whitecircle_policies(client, wc_mod, env_id, sets, dry_run=args.dry_run)
+        result["region"] = WhiteCircleRegion(args.region).value
+        if args.write_config and not args.dry_run:
+            write_bootstrapped_config(
+                Path(args.config), Path(args.write_config), result, region=WhiteCircleRegion(args.region).value
+            )
+            result["written_config"] = args.write_config
+        sys.stdout.write(json.dumps({"dry_run": args.dry_run, **result}, indent=2) + "\n")
+        return
+    policy_ids = tuple(args.policy_ids) if args.policy_ids else load_ipi_policy_ids_from_config(Path(args.config))
     with wc_mod.WhiteCircle(api_key=api_key, region=WhiteCircleRegion(args.region).value) as client:
         summary = sync_ipi_policies(client, wc_mod, policy_ids, sets, dry_run=args.dry_run)
     sys.stdout.write(

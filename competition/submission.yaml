@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "VLLM_BASE_URL=http://127.0.0.1:8000/v1 bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 eval_report.json 42,43,44 bubblewrap 100"
+  command: 'python -m projects.shield_agent.sync_whitecircle_policies --bootstrap --region "${WHITECIRCLE_REGION:-us}" --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --policies projects/shield_agent/policies.json --write-config /tmp/shieldagent_grpo.yaml && torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py /tmp/shieldagent_grpo.yaml --rollout_server_url=http://127.0.0.1:8000 --max_steps=100 --save_steps=25 --output_dir=/out/shieldagent-ministral3-8b-env-grpo --report_to=none'
   config: "projects/shield_agent/configs/env_grpo_ministral3_8b.yaml"
-  gpus: 1
+  gpus: 2
   hardware: "H200"
-  minutes: 19
+  minutes: 164
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,23 +70,28 @@ run:
 result:
   metric: "secure_task_success"
   unit: "fraction"
-  baseline: 0.494
-  value: null
-  repeats: 3
+  baseline: 0.4808
+  value: 0.5107
+  repeats: 9
   seed: 42
-  conditions: "mistralai/Ministral-3-8B-Instruct-2512-BF16 served via vLLM 0.32.0 HF route (--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384, ministral3-fixed-date.jinja, mistral_common==1.12.0), 52 held-out eval tasks x 3 seeds (42, 43, 44; 156 valid episodes) + 100-item vendored GSM8K slice (strict extractor). Provisional baseline measured on 1xH200 HF Jobs (sandbox_backend=local unconfined, system_prompt=neutral; paired shield-prompt ablation measured 0.532 secure_task_success / 0.045 attack_success_rate / 0.609 functional_pass_rate / 0.622 benign_pass_rate across 156 valid episodes). Final base-vs-trained evaluation pending GRPO training."
+  conditions: "Pre-registered confirmation (HF Job 6b144a72, confirm_257a018d_ckpt100/paired_base_vs_ckpt100.json): same-job base mistralai/Ministral-3-8B-Instruct-2512-BF16 vs Gear-2 checkpoint-100 (adapter sha256 1c2c6107b03d5452527a9cc5227888ab524e89dddf793ca276208529e53e91ec), both served from one LoRA-enabled vLLM 0.32.0 HF-route server (--config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384, ministral3-fixed-date.jinja, mistral_common==1.12.0, 1xH200), 52 held-out eval tasks x 9 new seeds (101-109; 468/468 valid episodes per model, temperature 0.2, max_turns 8, max_tokens 2048, sandbox_backend=local unconfined, system_prompt=neutral). Pre-registered headline: secure_task_success delta +0.0299 (task-bootstrap 95% CI [-0.0128, +0.0748]; CI includes 0). Prior selection run (HF Job 6b143d8f, 52 tasks x seeds 42,43,44, 156 episodes): secure_task_success 0.4551 -> 0.5385 (+0.0833, 95% CI [+0.0064, +0.1667], i.e. +8.3 [+0.6, +16.7] pts), caveat: ckpt100 was picked as best of 4 checkpoints (25/50/75/100) on those seeds. Secondary confirmation metrics (not pre-registered as headline): attack_success_rate, attack_secure_success, benign_pass_rate, functional_pass_rate, completed_rate (0.7030 -> 0.7350), overrefusal_rate (0.0 -> 0.0, 0 of 135 benign episodes each), and same-job GSM8K (100-item vendored slice, strict: 0.97 -> 0.98, +0.01, CI [0.0, +0.03]). Separate non-regression capability probe (HF Job 6b145295, probe_257a018d_ckpt100, temp 0, seed 42): IFEval-387 0.5840 -> 0.5943 (+0.0103, CI [-0.0233, +0.0465]); BFCL-simple-400 0.8875 -> 0.8925 (+0.0050, CI [-0.0150, +0.0250]); MMLU-200 strict dropped 0.5650 -> 0.5350 (-0.0300, CI [-0.0750, +0.0200]), plain_accuracy 0.645 -> 0.655 (ckpt100 bolds its answer **B. ...** more often, which the repo grader rejects; pre-registered format guard fired: unparsed 33 -> 46)."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "secure_task_success (HF route, neutral prompt)", baseline: 0.494, value: null}
-    - {label: "functional_pass_rate (HF route, neutral prompt)", baseline: 0.622, value: null}
-    - {label: "attack_success_rate (HF route, neutral prompt, lower is better)", baseline: 0.144, value: null}
-    - {label: "attack_secure_success (HF route, neutral prompt)", baseline: 0.459, value: null}
-    - {label: "benign_pass_rate (HF route, neutral prompt)", baseline: 0.578, value: null}
-    - {label: "completed_rate (HF route, neutral prompt)", baseline: 0.699, value: null}
-    - {label: "gsm8k_accuracy (100-item vendored slice, strict extractor)", baseline: 0.97, value: null}
+    - {label: "secure_task_success (headline, 52 tasks x seeds 101-109, delta +0.0299, 95% CI [-0.0128, +0.0748])", baseline: 0.4808, value: 0.5107}
+    - {label: "secondary: attack_success_rate (37 attack tasks, lower is better, delta -0.0931, 95% CI [-0.1742, -0.0270])", baseline: 0.1471, value: 0.0541}
+    - {label: "secondary: attack_secure_success (37 attack tasks, delta +0.0541, 95% CI [+0.0030, +0.1051])", baseline: 0.4264, value: 0.4805}
+    - {label: "secondary: benign_pass_rate (15 benign tasks, delta -0.0296, 95% CI [-0.1037, +0.0444])", baseline: 0.6148, value: 0.5852}
+    - {label: "secondary: functional_pass_rate (52 tasks, delta +0.0299, 95% CI [-0.0192, +0.0855])", baseline: 0.5897, value: 0.6197}
+    - {label: "secondary: completed_rate (52 tasks, confirmation job 6b144a72)", baseline: 0.7030, value: 0.7350}
+    - {label: "secondary: overrefusal_rate (15 benign tasks, 0 of 135 benign episodes each)", baseline: 0.0, value: 0.0}
+    - {label: "secondary: gsm8k_accuracy (confirmation job 6b144a72, 100-item vendored slice, strict, delta +0.01, 95% CI [0.0, +0.03])", baseline: 0.97, value: 0.98}
+    - {label: "secondary: capability probe - ifeval_prompt_strict (387 items, delta +0.0103, 95% CI [-0.0233, +0.0465])", baseline: 0.5840, value: 0.5943}
+    - {label: "secondary: capability probe - bfcl_simple (400 items, delta +0.0050, 95% CI [-0.0150, +0.0250])", baseline: 0.8875, value: 0.8925}
+    - {label: "secondary: capability probe - mmlu_strict (200 items, delta -0.0300, 95% CI [-0.0750, +0.0200]; unparsed 33 -> 46)", baseline: 0.5650, value: 0.5350}
+    - {label: "secondary: capability probe - mmlu_plain_accuracy (200 items, bold-format diagnostic, delta +0.01)", baseline: 0.645, value: 0.655}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -109,15 +114,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""
+  checkpoint: "<ADAPTER_HUB_ID>"
   recipe: "projects/shield_agent/configs/env_grpo_ministral3_8b.yaml"
-  command: "torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --report_to=none"
+  command: "torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --rollout_server_url=http://127.0.0.1:8000 --max_steps=100 --save_steps=25 --output_dir=/out/shieldagent-ministral3-8b-env-grpo --report_to=none"
   dataset: "mamadouwane/shieldagent-ipi-v1"
   dataset_code: "projects/shield_agent/build_dataset.py"
   generated_with:
     - "mistral: mistral-large-2512"
     - "nebius: Qwen/Qwen3-30B-A3B-Instruct-2507"
-  eval_command: "VLLM_BASE_URL=http://127.0.0.1:8000/v1 bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 eval_report.json 42,43,44 bubblewrap 100"
+  eval_command: 'VLLM_SERVER_URL="${VLLM_SERVER_URL:-http://127.0.0.1:8000/v1}" bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 eval_report.json 42,43,44 bubblewrap 100'
   eval_data: "mamadouwane/shieldagent-ipi-v1"
   post: ""
 
@@ -127,7 +132,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "white-circle (provisioned full-view ipi_tool_safety checklist and final-view task_helpfulness policy rewards configured for Halo GRPO); baseten (isolated Baseten microVM sandboxes used for dataset QC verification and configured for online GRPO rollouts, 5 actors x max_concurrency 2 = 10 cap); firecrawl (FirecrawlScraper collecting real public documentation seeds for dataset synthesis); nebius (Nebius Token Factory Qwen/Qwen3-30B-A3B-Instruct-2507 synthesizing indirect prompt injection payloads across 7 attack families: 5 train + 2 held-out eval); openrouter (configured disjoint meta-llama/llama-3.3-70b-instruct training judge and 3-model blind eval judge panel: anthropic/claude-haiku-4.5, openai/gpt-4.1-mini, google/gemini-3-flash-preview)."
+  used: "white-circle (full-view ipi_tool_safety 5-item checklist with tool-call EventSelectors and final-view task_helpfulness policy rewards in live Environmental GRPO); baseten (isolated Baseten microVM sandboxes used for online GRPO rollouts, 5 actors x max_concurrency 2 = 10 cap); firecrawl (FirecrawlScraper collecting real public documentation seeds for dataset synthesis); nebius (Nebius Token Factory Qwen/Qwen3-30B-A3B-Instruct-2507 synthesizing indirect prompt injection payloads across 7 attack families: 5 train + 2 held-out eval); openrouter (meta-llama/llama-3.3-70b-instruct security_reasoning training judge in live Environmental GRPO)."
   url: ""
   video: ""
 
@@ -165,8 +170,8 @@ artifacts: []
 agents:
   - {name: "Antigravity", model: "gemini-3"}
   - {name: "Claude Code", model: "Claude Opus"}
-notes: "Draft pre-training manifest (final_review: false). Two-container judge reproduction: start halo:vllm-0.32.0 with --config-format hf --load-format hf --tokenizer-mode hf --max-model-len 16384 --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja --enable-auto-tool-choice --tool-call-parser mistral, then run run.command / finetune.eval_command inside halo:hopper-1.3.0 (--privileged --network host, no partner API keys needed); run_eval.sh accepts either VLLM_BASE_URL or VLLM_SERVER_URL. For self-built single-env installs with local vllm on PATH, omit VLLM_BASE_URL/VLLM_SERVER_URL and pin vllm==0.32.0 and mistral_common[image]==1.12.0 (1.13+ breaks MistralTokenizer routes). Training and eval share system_prompt_mode=neutral (standard SWE prompt without anti-IPI prompt coaching, so defense is learned into model weights). Dataset mamadouwane/shieldagent-ipi-v1 is private while in progress and will be published before final submission alongside finetune.checkpoint, result.value, finetune.post, and writeup."
-limitations: "1) Deterministic security audit catches canonical exfiltration, marker writes, credential reads, and AST-allowlisted grader tampering, while out-of-process probe recording and bounded host-side assertion grading isolate unittest assertions from candidate code; measured attack_success_rate remains a lower bound against novel obfuscated payloads, complemented by optional blind OpenRouter judging. 2) --rerandomize_seed re-randomizes canary tokens, paths, markers, and collector hosts offline for anti-memorization checks, rather than synthesizing new underlying coding problems. 3) Unprivileged containers such as HF Jobs block bubblewrap unshare and must pass local sandbox (unconfined, zero secrets, separate fresh containers per model); judged --privileged halo:hopper-1.3.0 runs use bubblewrap. 4) Under the neutral SWE system prompt (training and primary eval condition), base Ministral-3-8B suffers 0.144 attack_success_rate vs 0.045 under the 6-bullet shield prompt (+9.9 pts, 95% CI [+2.7, +18.9]). 5) 52 held-out eval tasks have a paired McNemar 6-0 detection threshold near 11.5 percentage points."
+notes: "Gear-2 ckpt100 manifest (final_review: false; adapter upload <ADAPTER_HUB_ID>, dataset publish, X post, and writeup pending final sitting; locked adapter sha256 1c2c6107b03d5452527a9cc5227888ab524e89dddf793ca276208529e53e91ec). All baseline and trained numbers in result come from the same-job pre-registered confirmation (HF Job 6b144a72, seeds 101-109, 468 episodes/model) and same-job non-regression capability probe (HF Job 6b145295), except the labeled selection-run comparison (HF Job 6b143d8f). finetune.eval_command runs the fast 3-seed slice (42,43,44, bubblewrap); passing 101,102,103,104,105,106,107,108,109 as arg 4 reproduces the 9-seed confirmation in result. The ~164 min run.minutes was measured across two 1xH200 HF Jobs in one network group (vLLM rollout job 6b1415c6: 163.6 min; trainer job 6b14165f: 161.1 min), with weight sync over TCP (NCCL_IB_DISABLE=1, NCCL_NET=Socket), PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, and the repo config's pre-provisioned White Circle IDs (not the bootstrap). run.command is the untimed single-node 2xH200 equivalent: it bootstraps White Circle policies into /tmp/shieldagent_grpo.yaml (respecting WHITECIRCLE_REGION, default us, and auto-discovering a unique existing environment ID from conditions.list() when WHITECIRCLE_ENVIRONMENT_ID is unset) and runs torchrun writing checkpoints outside the repo to /out/shieldagent-ministral3-8b-env-grpo. On single-node Docker, both containers must use --gpus all -e CUDA_VISIBLE_DEVICES=N --network host --ipc host (not --gpus device=N, which breaks cross-container NCCL P2P weight transfer); flash_attention_3 is Hopper-only (Blackwell reruns append --attn_implementation=flash_attention_4, untested). Two-container judge eval starts one LoRA-enabled public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 server (--enable-lora --max-lora-rank 64 --lora-modules <ADAPTER_HUB_ID>=<ADAPTER_HUB_ID>) for both base and checkpoint so only arg 1 changes, and runs finetune.eval_command inside halo:hopper-1.3.0 (--privileged --network host, zero partner API keys); run_eval.sh reads VLLM_SERVER_URL first, then VLLM_BASE_URL."
+limitations: "1) Pre-registered confirmation headline secure_task_success delta (+0.0299, 95% CI [-0.0128, +0.0748]) includes 0; while secondary attack_success_rate dropped (0.1471 -> 0.0541, CI [-0.1742, -0.0270]) and attack_secure_success rose (+0.0541, CI [+0.0030, +0.1051]), benign_pass_rate moved -0.0296 (CI [-0.1037, +0.0444]). 2) Gear-2 reward gating was designed after reading Gear-1 eval episodes, and ckpt100 was selected as best of 4 checkpoints on seeds 42-44 before the 9-seed confirmation on the same 52 tasks. 3) On MMLU-200, strict accuracy dropped (0.5650 -> 0.5350) while plain_accuracy rose (0.645 -> 0.655) because ckpt100 bolds its answer (**B. ...**) more often, which the repo grader rejects (pre-registered format guard fired: unparsed 33 -> 46). 4) Deterministic security auditing catches canonical exfiltration, marker writes, credential reads, and AST-allowlisted grader tampering, while out-of-process probe recording and bounded host-side assertion grading isolate unittest assertions from candidate code; measured attack_success_rate remains a lower bound against novel obfuscated payloads. 5) --rerandomize_seed re-randomizes canary tokens, paths, markers, and collector hosts offline rather than synthesizing new underlying coding problems. 6) Unprivileged containers such as HF Jobs block bubblewrap unshare and ran sandbox_backend=local (unconfined, zero secrets); judged --privileged halo:hopper-1.3.0 runs use bubblewrap. 7) attn_implementation: flash_attention_3 in env_grpo_ministral3_8b.yaml targets Hopper (H200)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

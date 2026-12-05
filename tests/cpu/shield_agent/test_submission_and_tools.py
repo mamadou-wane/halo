@@ -264,8 +264,12 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     assert template["final_review"] is False
     assert validate_manifest_dict(template, require_final_ready=False) == []
     draft_final_errs = validate_manifest_dict(template, require_final_ready=True)
-    for expected_field in ("result.value", "finetune.checkpoint", "finetune.post", "writeup"):
+    for expected_field in ("finetune.checkpoint", "finetune.post", "writeup"):
         assert any(expected_field in e for e in draft_final_errs), draft_final_errs
+    null_result_val = {**template, "result": {**template["result"], "value": None}}
+    assert any("result.value" in e for e in validate_manifest_dict(null_result_val, require_final_ready=True))
+    bad_ckpt_no_slash = {**template, "finetune": {**template["finetune"], "checkpoint": "local-only-ckpt"}}
+    assert any("finetune.checkpoint" in e for e in validate_manifest_dict(bad_ckpt_no_slash, require_final_ready=True))
     bad_points = {
         **template,
         "result": {**template["result"], "points": [{"label": "p0", "baseline": 0.5, "value": "quoted"}]},
