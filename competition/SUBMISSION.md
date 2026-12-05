@@ -7,15 +7,15 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-inkling
 - Model: thinkingmachines/Inkling-2-Mini
-- Category: sft-step-time
-- Reference row: inkling2-mini-sft-lora-1gpu
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: modal
 - Team lead: @mamadou-wane
 - Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-At base (`db5cca3f`), FlexAttention ran per-row calls with rows under 129 tokens padded to 129, contiguous `q`/`k`/`v` copies, an eager sink epilogue, and atomic fp32 bias gradients. Static short convolutions wrapped `causal-conv1d` in eager fp32 glue; dynamic convolutions ran an eager 5D unfold; residuals, clipping, norms, gates, and the LM head ran eagerly. We replaced them with tiled TMA attention, fused Triton kernels (message-gate norms, concat, tanh, and mix only), and split 16-aligned cuBLAS GEMMs plus Triton softcap-CE, cutting HBM traffic and launches.
+At base (`db5cca3f`), FlexAttention ran per-row calls with rows under 129 tokens padded to 129, contiguous `q`/`k`/`v` copies, an eager sink epilogue, and atomic fp32 bias gradients. Static short convolutions wrapped `causal-conv1d` in eager fp32 glue; dynamic convolutions ran an eager 5D unfold; residuals, clipping, norms, gates, and the LM head ran eagerly. We replaced them with tiled TMA attention, fused Triton kernels for residuals, convolutions, clipping, norms, SwiGLU, and message gates (norms, concat, tanh, and mix), and split 16-aligned cuBLAS GEMMs plus Triton softcap-CE, cutting HBM traffic and launches.
 
 ### Differences from base
 
