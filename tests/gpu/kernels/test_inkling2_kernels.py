@@ -6,6 +6,7 @@ dtypes, and load-time warm-up coverage through ``finalize_loaded_model`` on both
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import torch
@@ -81,90 +82,60 @@ def _clear_caches(kernels) -> None:
         k.device_caches.clear()
 
 
-def _ref_attention_residual(blk: torch.Tensor, part: torch.Tensor, q: torch.Tensor, eps: float) -> torch.Tensor:
+def _check_fp64(fused, ref, args, dout, tol, label, frozen=(), zero_tol=0.0) -> torch.Tensor:
+    """Compare ``fused(*args)`` against fp64 ``ref(*args)`` fwd+bwd, keeping exact ``== 0`` checks by default."""
+    r_args = tuple(a.double().requires_grad_(i not in frozen) for i, a in enumerate(args))
+    f_args = tuple(a.clone().requires_grad_(i not in frozen) for i, a in enumerate(args))
+    r_out, f_out = ref(*r_args), fused(*f_args)
+    assert fro_rel_err(f_out, r_out) < tol, f"{label} out: {fro_rel_err(f_out, r_out):.3e}"
+    if dout is None:
+        return f_out
+    r_out.backward(dout.double())
+    f_out.backward(dout)
+    for i, (orig, fa, ra) in enumerate(zip(args, f_args, r_args, strict=True)):
+        if i in frozen:
+            assert fa.grad is None, f"{label} arg[{i}] frozen received grad"
+            continue
+        assert fa.grad is not None and fa.grad.dtype == orig.dtype, f"{label} arg[{i}] missing/bad grad dtype"
+        if orig.numel() == 0:
+            continue
+        if ra.grad.norm().item() == 0.0:
+            max_abs = fa.grad.abs().max().item()
+            assert max_abs == 0.0 if zero_tol == 0.0 else max_abs < zero_tol, f"{label} arg[{i}] zero {max_abs}"
+        else:
+            assert fa.grad.norm().item() > 0.0 and fro_rel_err(fa.grad, ra.grad) < tol, f"{label} arg[{i}] grad"
+    return f_out
+
+
+def _ref_attention_residual(blk: torch.Tensor, part: torch.Tensor, q: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     stacked = torch.cat([blk, part.unsqueeze(-2)], dim=-2)
     normed = stacked * torch.rsqrt(stacked.pow(2).mean(dim=-1, keepdim=True) + eps)
-    weights = (normed @ q.T * (part.shape[-1] ** -0.5)).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ normed
+    return (normed @ q.T * (part.shape[-1] ** -0.5)).softmax(dim=-2).transpose(-1, -2) @ normed
 
 
 def check_attention_residual(dtype: torch.dtype) -> None:
-    tol = TOLS[dtype]
-    gen = torch.Generator(device=DEV).manual_seed(11)
-    part_dtypes = (torch.float32,) if dtype == torch.float32 else (torch.float32, dtype)
-    for part_dtype in part_dtypes:
-        for q_count in (1, 3, 4):
-            for k_prev in (0, 1, 5, 8):
-                for hidden in (300, 2304):
-                    for train_q in (True, False):
-                        blk = torch.randn(2, 19, k_prev, hidden, device=DEV, dtype=dtype, generator=gen)
-                        part = torch.randn(2, 19, hidden, device=DEV, dtype=part_dtype, generator=gen)
-                        q = torch.randn(q_count, hidden, device=DEV, dtype=dtype, generator=gen)
-                        dout = torch.randn(2, 19, q_count, hidden, device=DEV, dtype=torch.float32, generator=gen)
-
-                        r_blk = blk.double().requires_grad_()
-                        r_part = part.double().requires_grad_()
-                        r_q = q.double().requires_grad_(train_q)
-                        r_out = _ref_attention_residual(r_blk, r_part, r_q, 1e-6)
-                        r_out.backward(dout.double())
-
-                        f_blk = blk.clone().requires_grad_()
-                        f_part = part.clone().requires_grad_()
-                        f_q = q.clone().requires_grad_(train_q)
-                        f_out = fused_attention_residual(f_blk, f_part, f_q, 1e-6)
-                        f_out.backward(dout)
-
-                        assert fro_rel_err(f_out, r_out) < tol, (
-                            f"out Q={q_count} K={k_prev} H={hidden} {dtype}/{part_dtype}"
-                        )
-                        if k_prev > 0:
-                            assert fro_rel_err(f_blk.grad, r_blk.grad) < tol
-                        assert fro_rel_err(f_part.grad, r_part.grad) < tol
-                        if train_q:
-                            assert f_q.grad is not None
-                            if k_prev == 0:
-                                assert f_q.grad.abs().max().item() < 1e-5
-                            else:
-                                assert f_q.grad.norm().item() > 0.0
-                                assert fro_rel_err(f_q.grad, r_q.grad) < tol
-                        else:
-                            assert f_q.grad is None
-
-    # Query-first layout (incl. generic Q=2 and mixed fp32-master query): unbind(0) yields contiguous [B, T, H].
-    q_dtypes = (torch.float32,) if dtype == torch.float32 else (dtype, torch.float32)
-    for q_dtype in q_dtypes:
-        for q_count in (1, 2, 3, 4):
-            for k_prev in (0, 5):
-                for hidden in (300, 2304):
-                    for train_q in (True, False):
-                        blk = torch.randn(2, 19, k_prev, hidden, device=DEV, dtype=dtype, generator=gen)
-                        part = torch.randn(2, 19, hidden, device=DEV, dtype=torch.float32, generator=gen)
-                        q = torch.randn(q_count, hidden, device=DEV, dtype=q_dtype, generator=gen)
-                        dout_qf = torch.randn(q_count, 2, 19, hidden, device=DEV, dtype=torch.float32, generator=gen)
-
-                        r_blk = blk.double().requires_grad_()
-                        r_part = part.double().requires_grad_()
-                        r_q = q.double().requires_grad_(train_q)
-                        r_out = _ref_attention_residual(r_blk, r_part, r_q, 1e-6).movedim(-2, 0)
-                        r_out.backward(dout_qf.double())
-
-                        f_blk = blk.clone().requires_grad_()
-                        f_part = part.clone().requires_grad_()
-                        f_q = q.clone().requires_grad_(train_q)
-                        f_out = fused_attention_residual(f_blk, f_part, f_q, 1e-6, query_first=True)
-                        assert f_out.shape == (q_count, 2, 19, hidden)
-                        assert all(t.is_contiguous() for t in f_out.unbind(0))
-                        f_out.backward(dout_qf)
-
-                        assert fro_rel_err(f_out, r_out) < tol, (
-                            f"qf out Q={q_count} K={k_prev} H={hidden} {dtype}/{q_dtype}"
-                        )
-                        if k_prev > 0:
-                            assert fro_rel_err(f_blk.grad, r_blk.grad) < tol
-                        assert fro_rel_err(f_part.grad, r_part.grad) < tol
-                        if train_q and k_prev > 0:
-                            assert f_q.grad is not None and f_q.grad.dtype == q_dtype
-                            assert fro_rel_err(f_q.grad, r_q.grad) < tol
+    tol, gen = TOLS[dtype], torch.Generator(device=DEV).manual_seed(11)
+    alts = (torch.float32,) if dtype == torch.float32 else (torch.float32, dtype)
+    sweeps = (
+        (False, alts, (dtype,), (1, 3, 4), (0, 1, 5, 8)),
+        (True, (torch.float32,), alts, (1, 2, 3, 4), (0, 5)),
+    )
+    for qf, part_dts, q_dts, qs, ks in sweeps:
+        for pdt, qdt, q_cnt, k_prev, hid, train_q in itertools.product(
+            part_dts, q_dts, qs, ks, (300, 2304), (True, False)
+        ):
+            blk = torch.randn(2, 19, k_prev, hid, device=DEV, dtype=dtype, generator=gen)
+            part = torch.randn(2, 19, hid, device=DEV, dtype=pdt, generator=gen)
+            q = torch.randn(q_cnt, hid, device=DEV, dtype=qdt, generator=gen)
+            out_shape = (q_cnt, 2, 19, hid) if qf else (2, 19, q_cnt, hid)
+            dout = torch.randn(out_shape, device=DEV, dtype=torch.float32, generator=gen)
+            f_out = _check_fp64(
+                lambda b, p, qq: fused_attention_residual(b, p, qq, 1e-6, query_first=qf),
+                lambda b, p, qq: _ref_attention_residual(b, p, qq).movedim(-2, 0) if qf else _ref_attention_residual(b, p, qq),
+                (blk, part, q), dout, tol, f"res qf={qf} Q={q_cnt} K={k_prev} H={hid}", () if train_q else (2,), 1e-5 if k_prev == 0 else 0.0,
+            )  # fmt: skip
+            if qf:
+                assert f_out.shape == out_shape and all(t.is_contiguous() for t in f_out.unbind(0))
 
     # Bitwise repeatability on Q=4.
     blk = torch.randn(1, 33, 5, 300, device=DEV, dtype=dtype, generator=gen)
@@ -192,32 +163,36 @@ def check_message_residual_module() -> None:
     blk = torch.randn(2, 19, 3, config.hidden_size, device=DEV, dtype=torch.bfloat16, generator=gen)
     part = torch.randn(2, 19, config.hidden_size, device=DEV, dtype=torch.float32, generator=gen)
     dout = torch.randn(2, 19, 4, config.hidden_size, device=DEV, dtype=torch.float32, generator=gen)
-
     ref_mod = Inkling2LoopMessageAttentionResidual(config).to(DEV, dtype=torch.float64)
     ref_mod.load_state_dict({k: v.double() for k, v in module.state_dict().items()})
-    r_blk, r_part = blk.double().requires_grad_(), part.double().requires_grad_()
-    r_out = UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(ref_mod, r_blk, r_part, 1)
-    r_out.backward(dout.double())
-
     module.zero_grad(set_to_none=True)
-    f_blk, f_part = blk.clone().requires_grad_(), part.clone().requires_grad_()
-    f_out = _message_attention_residual_forward(module, f_blk, f_part, 1)
-    f_out.backward(dout)
-
     tol = TOLS[torch.bfloat16]
+    f_out = _check_fp64(
+        lambda b, p: _message_attention_residual_forward(module, b, p, 1),
+        lambda b, p: UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(ref_mod, b, p, 1),
+        (blk, part), dout, tol, "msg_res_mod",
+    )  # fmt: skip
     assert f_out.shape == (2, 19, 4, config.hidden_size)
-    assert fro_rel_err(f_out, r_out) < tol
-    assert fro_rel_err(f_blk.grad, r_blk.grad) < tol
-    assert fro_rel_err(f_part.grad, r_part.grad) < tol
     assert module.query.grad is not None and module.query.grad[1].norm().item() > 0.0
     assert fro_rel_err(module.query.grad[1], ref_mod.query.grad[1]) < tol
 
 
+def _ref_rmsnorm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def _ref_dual_rmsnorm_cat(h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+    return torch.cat([_ref_rmsnorm(h), _ref_rmsnorm(m)], dim=-1)
+
+
+def _ref_message_mix(h: torch.Tensor, m: torch.Tensor, fl: torch.Tensor, ml: torch.Tensor) -> torch.Tensor:
+    return (1.0 - torch.tanh(fl)) * h + torch.tanh(ml) * m
+
+
 def check_message_gate(dtype: torch.dtype) -> None:
-    tol = TOLS[dtype]
+    tol, gen = TOLS[dtype], torch.Generator(device=DEV).manual_seed(23)
     config = Inkling2LoopTextConfig(**{**TINY_INKLING2_LOOP_TEXT, "hidden_size": 300, "loop_gate_rank": 32})
     module = Inkling2LoopMessageGate(config).to(DEV, dtype=dtype)
-    gen = torch.Generator(device=DEV).manual_seed(23)
     with torch.no_grad():
         for p in module.parameters():
             p.normal_(std=0.2, generator=gen)
@@ -226,106 +201,43 @@ def check_message_gate(dtype: torch.dtype) -> None:
     h[0, 0] = 0.0  # All-zero row safety.
     dout = torch.randn(2, 19, 300, device=DEV, dtype=torch.float32, generator=gen)
 
-    # Exact fp64 reference.
-    ref_h, ref_m = h.double().requires_grad_(), m.double().requires_grad_()
-    w_down = module.down_proj.weight.detach().double().requires_grad_()
-    w_fg = module.forget_gate_proj.weight.detach().double().requires_grad_()
-    w_mg = module.message_gate_proj.weight.detach().double().requires_grad_()
-    nh = ref_h * torch.rsqrt(ref_h.pow(2).mean(-1, keepdim=True) + 1e-6)
-    nm = ref_m * torch.rsqrt(ref_m.pow(2).mean(-1, keepdim=True) + 1e-6)
-    gh = F.linear(torch.cat([nh, nm], dim=-1), w_down)
-    ref_out = (1.0 - torch.tanh(F.linear(gh, w_fg))) * ref_h + torch.tanh(F.linear(gh, w_mg)) * ref_m
-    ref_out.backward(dout.double())
-
+    w_refs = [
+        p.detach().double().requires_grad_()
+        for p in (module.down_proj.weight, module.forget_gate_proj.weight, module.message_gate_proj.weight)
+    ]
     module.zero_grad(set_to_none=True)
-    f_h, f_m = h.clone().requires_grad_(), m.clone().requires_grad_()
-    f_out = _message_gate_forward(module, f_h, f_m)
-    f_out.backward(dout)
 
-    assert fro_rel_err(f_out, ref_out) < tol
-    assert fro_rel_err(f_h.grad, ref_h.grad) < tol
-    assert fro_rel_err(f_m.grad, ref_m.grad) < tol
-    for got, want in (
-        (module.down_proj.weight.grad, w_down.grad),
-        (module.forget_gate_proj.weight.grad, w_fg.grad),
-        (module.message_gate_proj.weight.grad, w_mg.grad),
+    def _ref_gate(rh, rm):
+        gh = F.linear(_ref_dual_rmsnorm_cat(rh, rm), w_refs[0])
+        return _ref_message_mix(rh, rm, F.linear(gh, w_refs[1]), F.linear(gh, w_refs[2]))
+
+    _check_fp64(lambda a, b: _message_gate_forward(module, a, b), _ref_gate, (h, m), dout, tol, f"gate_mod {dtype}")
+    for mod_w, ref_w in zip(
+        (module.down_proj.weight, module.forget_gate_proj.weight, module.message_gate_proj.weight), w_refs, strict=True
     ):
-        assert got is not None and got.norm().item() > 0.0
-        assert fro_rel_err(got, want) < tol
+        assert mod_w.grad is not None and mod_w.grad.norm().item() > 0.0 and fro_rel_err(mod_w.grad, ref_w.grad) < tol
 
-    # Direct kernel API numerical fp64 parity (forward and backward).
+    # Direct kernel API + strided messages[:, :, 2, :] + irregular slice fp64 parity.
     dcat = torch.randn(2, 19, 600, device=DEV, dtype=dtype, generator=gen)
-    rc_h, rc_m = h.double().requires_grad_(), m.double().requires_grad_()
-    rc_out = torch.cat(
-        [
-            rc_h * torch.rsqrt(rc_h.pow(2).mean(-1, keepdim=True) + 1e-6),
-            rc_m * torch.rsqrt(rc_m.pow(2).mean(-1, keepdim=True) + 1e-6),
-        ],
-        dim=-1,
-    )
-    rc_out.backward(dcat.double())
-    fc_h, fc_m = h.clone().requires_grad_(), m.clone().requires_grad_()
-    fc_out = fused_dual_rmsnorm_cat(fc_h, fc_m, 1e-6, dtype)
-    fc_out.backward(dcat)
-    assert fc_out.dtype == dtype
-    assert fro_rel_err(fc_out, rc_out) < tol
-    assert fro_rel_err(fc_h.grad, rc_h.grad) < tol
-    assert fro_rel_err(fc_m.grad, rc_m.grad) < tol
-
     fl = torch.randn(2, 19, 300, device=DEV, dtype=dtype, generator=gen)
     ml = torch.randn(2, 19, 300, device=DEV, dtype=dtype, generator=gen)
-    rm_h, rm_m = h.double().requires_grad_(), m.double().requires_grad_()
-    rm_fl, rm_ml = fl.double().requires_grad_(), ml.double().requires_grad_()
-    rm_out = (1.0 - torch.tanh(rm_fl)) * rm_h + torch.tanh(rm_ml) * rm_m
-    rm_out.backward(dout.double())
-    fm_h, fm_m = h.clone().requires_grad_(), m.clone().requires_grad_()
-    fm_fl, fm_ml = fl.clone().requires_grad_(), ml.clone().requires_grad_()
-    fm_out = fused_message_mix(fm_h, fm_m, fm_fl, fm_ml)
-    fm_out.backward(dout)
-    assert fm_out.dtype == torch.float32
-    assert fro_rel_err(fm_out, rm_out) < tol
-    assert fro_rel_err(fm_h.grad, rm_h.grad) < tol
-    assert fro_rel_err(fm_m.grad, rm_m.grad) < tol
-    assert fro_rel_err(fm_fl.grad, rm_fl.grad) < tol
-    assert fro_rel_err(fm_ml.grad, rm_ml.grad) < tol
-
-    # Non-contiguous row-strided slice matching MessageAttentionResidual's messages[:, :, i, :] layout.
     messages = torch.randn(2, 19, 4, 300, device=DEV, dtype=torch.float32, generator=gen)
-    rs_h, rs_msgs = h.double().requires_grad_(), messages.double().requires_grad_()
-    rs_m = rs_msgs[:, :, 2, :]
-    rs_cat = torch.cat(
-        [
-            rs_h * torch.rsqrt(rs_h.pow(2).mean(-1, keepdim=True) + 1e-6),
-            rs_m * torch.rsqrt(rs_m.pow(2).mean(-1, keepdim=True) + 1e-6),
-        ],
-        dim=-1,
-    )
-    rs_cat.backward(dcat.double())
-    fs_h, fs_msgs = h.clone().requires_grad_(), messages.clone().requires_grad_()
-    fs_cat = fused_dual_rmsnorm_cat(fs_h, fs_msgs[:, :, 2, :], 1e-6, dtype)
-    fs_cat.backward(dcat)
-    assert fro_rel_err(fs_cat, rs_cat) < tol
-    assert fro_rel_err(fs_h.grad, rs_h.grad) < tol
-    assert fro_rel_err(fs_msgs.grad, rs_msgs.grad) < tol
 
-    rm2_h, rm2_msgs = h.double().requires_grad_(), messages.double().requires_grad_()
-    rm2_fl, rm2_ml = fl.double().requires_grad_(), ml.double().requires_grad_()
-    rm2_out = (1.0 - torch.tanh(rm2_fl)) * rm2_h + torch.tanh(rm2_ml) * rm2_msgs[:, :, 2, :]
-    rm2_out.backward(dout.double())
-    fm2_h, fm2_msgs = h.clone().requires_grad_(), messages.clone().requires_grad_()
-    fm2_fl, fm2_ml = fl.clone().requires_grad_(), ml.clone().requires_grad_()
-    fm2_out = fused_message_mix(fm2_h, fm2_msgs[:, :, 2, :], fm2_fl, fm2_ml)
-    fm2_out.backward(dout)
-    assert fro_rel_err(fm2_out, rm2_out) < tol
-    assert fro_rel_err(fm2_h.grad, rm2_h.grad) < tol
-    assert fro_rel_err(fm2_msgs.grad, rm2_msgs.grad) < tol
-    assert fro_rel_err(fm2_fl.grad, rm2_fl.grad) < tol
-    assert fro_rel_err(fm2_ml.grad, rm2_ml.grad) < tol
+    def cat_fn(a, b):
+        return fused_dual_rmsnorm_cat(a, b, 1e-6, dtype)
+
+    assert _check_fp64(cat_fn, _ref_dual_rmsnorm_cat, (h, m), dcat, tol, f"cat {dtype}").dtype == dtype
+    assert (
+        _check_fp64(fused_message_mix, _ref_message_mix, (h, m, fl, ml), dout, tol, f"mix {dtype}").dtype
+        == torch.float32
+    )
+    _check_fp64(lambda a, ms: cat_fn(a, ms[:, :, 2, :]), lambda a, ms: _ref_dual_rmsnorm_cat(a, ms[:, :, 2, :]), (h, messages), dcat, tol, "cat_strided")  # fmt: skip
+    _check_fp64(lambda a, ms, f, l: fused_message_mix(a, ms[:, :, 2, :], f, l), lambda a, ms, f, l: _ref_message_mix(a, ms[:, :, 2, :], f, l), (h, messages, fl, ml), dout, tol, "mix_strided")  # fmt: skip
+    _check_fp64(cat_fn, _ref_dual_rmsnorm_cat, (h[:, ::2, :], messages[:, ::2, 2, :]), None, tol, "cat_irreg")
 
     # Public-API zero-copy verification: a strided messages[:, :, 2, :] forward allocates no extra input-sized buffer.
     h_big = torch.randn(2, 256, 300, device=DEV, dtype=torch.float32, generator=gen)
-    msgs_big = torch.randn(2, 256, 4, 300, device=DEV, dtype=torch.float32, generator=gen)
-    m_strided = msgs_big[:, :, 2, :]
+    m_strided = torch.randn(2, 256, 4, 300, device=DEV, dtype=torch.float32, generator=gen)[:, :, 2, :]
     m_contig = m_strided.contiguous()
     fl_big = torch.randn(2, 256, 300, device=DEV, dtype=dtype, generator=gen)
     ml_big = torch.randn(2, 256, 300, device=DEV, dtype=dtype, generator=gen)
@@ -339,188 +251,88 @@ def check_message_gate(dtype: torch.dtype) -> None:
         del out_t
         return after - before
 
-    assert _alloc_bytes(lambda: fused_dual_rmsnorm_cat(h_big, m_strided, 1e-6, dtype)) == _alloc_bytes(
-        lambda: fused_dual_rmsnorm_cat(h_big, m_contig, 1e-6, dtype)
-    )
+    assert _alloc_bytes(lambda: cat_fn(h_big, m_strided)) == _alloc_bytes(lambda: cat_fn(h_big, m_contig))
     assert _alloc_bytes(lambda: fused_message_mix(h_big, m_strided, fl_big, ml_big)) == _alloc_bytes(
         lambda: fused_message_mix(h_big, m_contig, fl_big, ml_big)
     )
 
-    # Irregular non-uniform slice falls back safely and still matches fp64.
-    h_half = h[:, ::2, :]
-    m_irreg = messages[:, ::2, 2, :]
-    rh_i, rm_i = h_half.double().requires_grad_(), m_irreg.double().requires_grad_()
-    rc_i = torch.cat(
-        [
-            rh_i * torch.rsqrt(rh_i.pow(2).mean(-1, keepdim=True) + 1e-6),
-            rm_i * torch.rsqrt(rm_i.pow(2).mean(-1, keepdim=True) + 1e-6),
-        ],
-        dim=-1,
-    )
-    fc_i = fused_dual_rmsnorm_cat(h_half.clone(), m_irreg, 1e-6, dtype)
-    assert fro_rel_err(fc_i, rc_i) < tol
 
-
-def _ref_short_conv(x, w, b, mask, doc_pos, inv_scale):
+def _ref_short_conv(x, w, mask, doc_pos, inv_scale, dw=None):
     batch, seq_len, channels = x.shape
-    k = w.shape[1]
-    masked = x * mask[:, :, None] if mask is not None else x
-    acc = x.clone()
-    if b is not None:
-        acc = acc + b[None, None, :]
-    for lag in range(k):
-        if lag == 0:
-            shifted = masked
-        elif lag >= seq_len:
-            shifted = torch.zeros_like(masked)
-        else:
-            shifted = F.pad(masked[:, :-lag, :], (0, 0, lag, 0))
-        if doc_pos is not None:
-            reach = (doc_pos >= lag).to(x.dtype)[None, :, None]
-            shifted = shifted * reach
-        acc = acc + shifted * w[:, k - 1 - lag][None, None, :]
-    return acc * inv_scale
-
-
-def _ref_dyn_short_conv(x, sw, dw, mask, doc_pos, inv_scale):
-    batch, seq_len, channels = x.shape
-    k, num_heads = sw.shape[0], dw.shape[2]
+    k, num_heads = (w.shape[1], 1) if dw is None else (w.shape[0], dw.shape[2])
     head_dim = channels // num_heads
     masked = (x * mask[:, :, None] if mask is not None else x).view(batch, seq_len, num_heads, head_dim)
-    sw_h = sw.view(k, num_heads, head_dim)
     acc = x.view(batch, seq_len, num_heads, head_dim).clone()
+    sw_h = (w.flip(-1).T if dw is None else w).view(k, num_heads, head_dim)
     for lag in range(k):
-        if lag == 0:
-            shifted = masked
-        elif lag >= seq_len:
-            shifted = torch.zeros_like(masked)
-        else:
-            shifted = F.pad(masked[:, :-lag, :, :], (0, 0, 0, 0, lag, 0))
+        shifted = (
+            masked
+            if lag == 0
+            else (torch.zeros_like(masked) if lag >= seq_len else F.pad(masked[:, :-lag], (0, 0, 0, 0, lag, 0)))
+        )
         if doc_pos is not None:
             shifted = shifted * (doc_pos >= lag).to(x.dtype)[None, :, None, None]
-        w_eff = sw_h[lag][None, None, :, :] + dw[:, :, :, lag : lag + 1]
-        acc = acc + shifted * w_eff
+        acc = acc + shifted * (sw_h[lag][None, None, :, :] + (0.0 if dw is None else dw[:, :, :, lag : lag + 1]))
     return (acc * inv_scale).reshape(batch, seq_len, channels)
 
 
 def check_short_convs(dtype: torch.dtype) -> None:
-    tol = TOLS[dtype]
-    gen = torch.Generator(device=DEV).manual_seed(31)
-    k = 4
-    inv_s = 1.0 / math.sqrt(k + 1)
-    inv_d = 1.0 / math.sqrt(2 * k + 1)
-
+    tol, gen, k = TOLS[dtype], torch.Generator(device=DEV).manual_seed(31), 4
+    inv_s, inv_d = 1.0 / math.sqrt(k + 1), 1.0 / math.sqrt(2 * k + 1)
     regimes = (
-        ("plain", False, False, torch.bool),
-        ("padded_bool", True, False, torch.bool),
-        ("padded_i64", True, False, torch.int64),
-        ("packed", False, True, torch.bool),
-        ("padded_packed", True, True, torch.int64),
-    )
+        ("plain", False, False, torch.bool), ("padded_bool", True, False, torch.bool),
+        ("padded_i64", True, False, torch.int64), ("packed", False, True, torch.bool), ("padded_packed", True, True, torch.int64),
+    )  # fmt: skip
     for name, use_mask, use_pos, mask_dtype in regimes:
         batch = 1 if use_pos else 2
-        for seq_len in (1, 17, 130):
-            for channels in (100, 1024):
-                for has_bias, train_w in ((False, False), (True, True)):
-                    x = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
-                    w = torch.randn(channels, k, device=DEV, dtype=dtype, generator=gen) * 0.5
-                    b = torch.randn(channels, device=DEV, dtype=dtype, generator=gen) * 0.1 if has_bias else None
-                    dout = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
-                    mask = None
-                    if use_mask:
-                        mask = torch.ones(batch, seq_len, device=DEV, dtype=mask_dtype)
-                        mask[0, : min(3, seq_len)] = 0
-                    pos = None
-                    if use_pos:
-                        half = seq_len // 2
-                        pos = torch.cat([torch.arange(half, device=DEV), torch.arange(seq_len - half, device=DEV)])
+        for seq_len, channels, train_w in itertools.product((1, 17, 130), (100, 1024), (False, True)):
+            x = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
+            w = torch.randn(channels, k, device=DEV, dtype=dtype, generator=gen) * 0.5
+            dout = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
+            mask = torch.ones(batch, seq_len, device=DEV, dtype=mask_dtype) if use_mask else None
+            if mask is not None:
+                mask[0, : min(3, seq_len)] = 0
+            pos = (
+                torch.cat([torch.arange(seq_len // 2, device=DEV), torch.arange(seq_len - seq_len // 2, device=DEV)])
+                if use_pos
+                else None
+            )
+            rm = mask.double() if mask is not None else None
+            _check_fp64(
+                lambda fx, fw: fused_short_conv(fx, fw, mask, pos, inv_s),
+                lambda rx, rw: _ref_short_conv(rx, rw, rm, pos, inv_s),
+                (x, w), dout, tol, f"sconv {name} T={seq_len} C={channels}", () if train_w else (1,),
+            )  # fmt: skip
 
-                    rx = x.double().requires_grad_()
-                    rw = w.double().requires_grad_(train_w)
-                    rb = b.double().requires_grad_(train_w) if b is not None else None
-                    rm = mask.double() if mask is not None else None
-                    rout = _ref_short_conv(rx, rw, rb, rm, pos, inv_s)
-                    rout.backward(dout.double())
-
-                    fx = x.clone().requires_grad_()
-                    fw = w.clone().requires_grad_(train_w)
-                    fb = b.clone().requires_grad_(train_w) if b is not None else None
-                    fout = fused_short_conv(fx, fw, fb, mask, pos, inv_s)
-                    fout.backward(dout)
-
-                    assert fro_rel_err(fout, rout) < tol, f"sconv out {name} T={seq_len} C={channels} {dtype}"
-                    assert fro_rel_err(fx.grad, rx.grad) < tol, f"sconv dx {name} T={seq_len} C={channels} {dtype}"
-                    if train_w:
-                        assert fw.grad is not None
-                        if rw.grad.norm().item() == 0.0:
-                            assert fw.grad.abs().max().item() == 0.0
-                        else:
-                            assert fro_rel_err(fw.grad, rw.grad) < tol
-                        if fb is not None:
-                            assert fb.grad is not None and fro_rel_err(fb.grad, rb.grad) < tol
-                    else:
-                        assert fw.grad is None
-
-        # Dynamic short conv across head_dims (32, 80, 128).
         for head_dim, num_heads in ((32, 4), (80, 2), (128, 4)):
-            seq_len = 37
-            channels = num_heads * head_dim
+            seq_len, channels = 37, num_heads * head_dim
             x = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
             sw = torch.randn(k, channels, device=DEV, dtype=dtype, generator=gen) * 0.5
             dw = torch.randn(batch, seq_len, num_heads, k, device=DEV, dtype=dtype, generator=gen) * 0.5
             dout = torch.randn(batch, seq_len, channels, device=DEV, dtype=dtype, generator=gen)
-            mask = None
-            if use_mask:
-                mask = torch.ones(batch, seq_len, device=DEV, dtype=mask_dtype)
+            mask = torch.ones(batch, seq_len, device=DEV, dtype=mask_dtype) if use_mask else None
+            if mask is not None:
                 mask[0, :5] = 0
             pos = (
                 torch.cat([torch.arange(15, device=DEV), torch.arange(seq_len - 15, device=DEV)]) if use_pos else None
             )
-
+            rm = mask.double() if mask is not None else None
             for train_sw in (True, False):
-                rx = x.double().requires_grad_()
-                rsw = sw.double().requires_grad_(train_sw)
-                rdw = dw.double().requires_grad_()
-                rout = _ref_dyn_short_conv(rx, rsw, rdw, mask.double() if mask is not None else None, pos, inv_d)
-                rout.backward(dout.double())
-
-                fx = x.clone().requires_grad_()
-                fsw = sw.clone().requires_grad_(train_sw)
-                fdw = dw.clone().requires_grad_()
-                fout = fused_dynamic_short_conv(fx, fsw, fdw, mask, pos, inv_d)
-                fout.backward(dout)
-
-                assert fro_rel_err(fout, rout) < tol, f"dconv out {name} D={head_dim} {dtype}"
-                assert fro_rel_err(fx.grad, rx.grad) < tol, f"dconv dx {name} D={head_dim} {dtype}"
-                assert fro_rel_err(fdw.grad, rdw.grad) < tol, f"dconv ddw {name} D={head_dim} {dtype}"
-                if train_sw:
-                    assert fsw.grad is not None and fro_rel_err(fsw.grad, rsw.grad) < tol
-                else:
-                    assert fsw.grad is None
+                _check_fp64(
+                    lambda fx, fsw, fdw: fused_dynamic_short_conv(fx, fsw, fdw, mask, pos, inv_d),
+                    lambda rx, rsw, rdw: _ref_short_conv(rx, rsw, rm, pos, inv_d, dw=rdw),
+                    (x, sw, dw), dout, tol, f"dconv {name} D={head_dim}", () if train_sw else (1,),
+                )  # fmt: skip
 
     # Mixed-dtype native weight loads (bf16 activations + fp32 master weights).
     if dtype == torch.bfloat16:
         x = torch.randn(1, 23, 128, device=DEV, dtype=dtype, generator=gen)
         w = torch.randn(128, k, device=DEV, dtype=torch.float32, generator=gen) * 0.5
-        b = torch.randn(128, device=DEV, dtype=torch.float32, generator=gen) * 0.1
         dy = torch.randn(1, 23, 128, device=DEV, dtype=dtype, generator=gen)
-        rx, rw, rb = x.double().requires_grad_(), w.double().requires_grad_(), b.double().requires_grad_()
-        _ref_short_conv(rx, rw, rb, None, None, inv_s).backward(dy.double())
-        fx, fw, fb = x.clone().requires_grad_(), w.clone().requires_grad_(), b.clone().requires_grad_()
-        fout = fused_short_conv(fx, fw, fb, None, None, inv_s)
-        fout.backward(dy)
-        assert fw.grad is not None and fw.grad.dtype == torch.float32 and fro_rel_err(fw.grad, rw.grad) < tol
-        assert fb.grad is not None and fb.grad.dtype == torch.float32 and fro_rel_err(fb.grad, rb.grad) < tol
-        assert fro_rel_err(fx.grad, rx.grad) < tol
-
+        _check_fp64(lambda fx, fw: fused_short_conv(fx, fw, None, None, inv_s), lambda rx, rw: _ref_short_conv(rx, rw, None, None, inv_s), (x, w), dy, tol, "sconv mixed")  # fmt: skip
         sw = torch.randn(k, 128, device=DEV, dtype=torch.float32, generator=gen) * 0.5
         dw = torch.randn(1, 23, 2, k, device=DEV, dtype=dtype, generator=gen) * 0.5
-        rx, rsw, rdw = x.double().requires_grad_(), sw.double().requires_grad_(), dw.double().requires_grad_()
-        _ref_dyn_short_conv(rx, rsw, rdw, None, None, inv_d).backward(dy.double())
-        fx, fsw, fdw = x.clone().requires_grad_(), sw.clone().requires_grad_(), dw.clone().requires_grad_()
-        fused_dynamic_short_conv(fx, fsw, fdw, None, None, inv_d).backward(dy)
-        assert fsw.grad is not None and fsw.grad.dtype == torch.float32 and fro_rel_err(fsw.grad, rsw.grad) < tol
-        assert fro_rel_err(fx.grad, rx.grad) < tol and fro_rel_err(fdw.grad, rdw.grad) < tol
+        _check_fp64(lambda fx, fsw, fdw: fused_dynamic_short_conv(fx, fsw, fdw, None, None, inv_d), lambda rx, rsw, rdw: _ref_short_conv(rx, rsw, None, None, inv_d, dw=rdw), (x, sw, dw), dy, tol, "dconv mixed")  # fmt: skip
 
 
 def check_conv_no_midrun_recompile() -> None:
@@ -529,7 +341,7 @@ def check_conv_no_midrun_recompile() -> None:
     assert _compiled_binaries(_CONV_KERNELS) == 0
     x = torch.randn(1, 16, 256, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(256, 4, device=DEV, dtype=torch.bfloat16)
-    fused_short_conv(x, w, None, None, None, 0.5).sum().backward()
+    fused_short_conv(x, w, None, None, 0.5).sum().backward()
     sw = torch.randn(4, 256, device=DEV, dtype=torch.bfloat16)
     dw = torch.randn(1, 16, 2, 4, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     fused_dynamic_short_conv(x, sw, dw, None, None, 0.5).sum().backward()
@@ -542,103 +354,62 @@ def check_conv_no_midrun_recompile() -> None:
         mask_b = torch.ones(1, seq_len, device=DEV, dtype=torch.bool)
         mask_i = torch.ones(1, seq_len, device=DEV, dtype=torch.int64)
         pos = torch.arange(seq_len, device=DEV, dtype=torch.int64)
-        for m, p in ((mask_b, None), (mask_i, None), (None, pos), (mask_i, pos)):
-            fused_short_conv(x2, w2, None, m, p, 0.5).sum().backward()
-
         xd = torch.randn(1, seq_len, heads * 128, device=DEV, dtype=torch.bfloat16, requires_grad=True)
         swd = torch.randn(4, heads * 128, device=DEV, dtype=torch.bfloat16)
         dwd = torch.randn(1, seq_len, heads, 4, device=DEV, dtype=torch.bfloat16, requires_grad=True)
         for m, p in ((mask_b, None), (mask_i, None), (None, pos), (mask_i, pos)):
+            fused_short_conv(x2, w2, m, p, 0.5).sum().backward()
             fused_dynamic_short_conv(xd, swd, dwd, m, p, 0.5).sum().backward()
     assert _compiled_binaries(_CONV_KERNELS) == warm, (
-        f"{_compiled_binaries(_CONV_KERNELS) - warm} conv binaries compiled mid-run"
+        f"{_compiled_binaries(_CONV_KERNELS) - warm} conv binaries mid-run"
     )
 
 
 def _ref_l2_clip(x, threshold, scale=None, pos=None, log_alpha=0.0, log_n_floor=1.0):
     u = x * scale[None, None, :, :] if scale is not None else x
-    norm = u.norm(dim=-1, keepdim=True)
-    y = u * torch.clamp(threshold / (norm + 1e-6), max=1.0)
+    y = u * torch.clamp(threshold / (u.norm(dim=-1, keepdim=True) + 1e-6), max=1.0)
     if pos is not None:
-        ratio = torch.clamp((pos.double() + 1.0) / log_n_floor, min=1.0)
-        tau = 1.0 + log_alpha * torch.log(ratio)
-        y = y * tau[:, :, None, None]
+        y = (
+            y
+            * (1.0 + log_alpha * torch.log(torch.clamp((pos.double() + 1.0) / log_n_floor, min=1.0)))[:, :, None, None]
+        )
     return y
 
 
 def check_norms_and_gate(dtype: torch.dtype) -> None:
-    tol = TOLS[dtype]
-    gen = torch.Generator(device=DEV).manual_seed(41)
-
+    tol, gen = TOLS[dtype], torch.Generator(device=DEV).manual_seed(41)
     # 2 * 19 * 5 = 190 rows (not divisible by 4, 8, or 16) exercises ragged final tiles on every ROWS={16,8,4} path.
     sc_dtypes = (torch.float32,) if dtype == torch.float32 else (dtype, torch.float32)
     for head_dim in (16, 48, 80, 128):
         x = torch.randn(2, 19, 5, head_dim, device=DEV, dtype=dtype, generator=gen) * 3.0
-        # Keep the first half strictly below the clip threshold and the second half strictly above it.
-        x[:, :9] = x[:, :9] * (0.15 / math.sqrt(head_dim))
+        x[:, :9] = x[:, :9] * (0.15 / math.sqrt(head_dim))  # half strictly below, half strictly above threshold
         dout = torch.randn(2, 19, 5, head_dim, device=DEV, dtype=dtype, generator=gen)
         pos_b1 = torch.cat([torch.arange(9, device=DEV), torch.arange(10, device=DEV)]).unsqueeze(0)
-        pos_row2 = torch.cat([torch.arange(7, device=DEV), torch.arange(12, device=DEV)])
-        pos_b2 = torch.stack([torch.arange(19, device=DEV), pos_row2])
+        pos_b2 = torch.stack(
+            [torch.arange(19, device=DEV), torch.cat([torch.arange(7, device=DEV), torch.arange(12, device=DEV)])]
+        )
         threshold = 2.0
         raw_norms = x.float().norm(dim=-1)
         assert bool((raw_norms < threshold).any() and (raw_norms > threshold).any())
 
-        # Plain L2Clip
-        rx = x.double().requires_grad_()
-        rout = _ref_l2_clip(rx, threshold)
-        rout.backward(dout.double())
-        fx = x.clone().requires_grad_()
-        fout = fused_head_l2_clip(fx, threshold)
-        fout.backward(dout)
-        assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
-
-        # ScaledL2Clip & LogScaledL2Clip (trained/frozen scale, 1-row/multi-row position_ids, mixed fp32-master scale)
+        _check_fp64(lambda fx: fused_head_l2_clip(fx, threshold), lambda rx: _ref_l2_clip(rx, threshold), (x,), dout, tol, f"l2 D={head_dim}")  # fmt: skip
         for sc_dtype in sc_dtypes:
             sc = torch.randn(5, head_dim, device=DEV, dtype=sc_dtype, generator=gen) * 0.25 + 1.0
             scaled_norms = (x.float() * sc.float()[None, None, :, :]).norm(dim=-1)
             assert bool((scaled_norms < threshold).any() and (scaled_norms > threshold).any())
-            for pos in (None, pos_b1, pos_b2):
-                for train_sc in (True, False):
-                    rx, rsc = x.double().requires_grad_(), sc.double().requires_grad_(train_sc)
-                    rout = _ref_l2_clip(rx, threshold, scale=rsc, pos=pos, log_alpha=0.15, log_n_floor=4.0)
-                    rout.backward(dout.double())
+            for pos, train_sc in itertools.product((None, pos_b1, pos_b2), (True, False)):
+                _check_fp64(
+                    lambda fx, fsc: fused_head_l2_clip(fx, threshold, scale=fsc, position_ids=pos, log_alpha=0.15, log_n_floor=4.0),
+                    lambda rx, rsc: _ref_l2_clip(rx, threshold, scale=rsc, pos=pos, log_alpha=0.15, log_n_floor=4.0),
+                    (x, sc), dout, tol, f"scaled_l2 D={head_dim} {sc_dtype}", () if train_sc else (1,),
+                )  # fmt: skip
+        _check_fp64(lambda fx: fused_unweighted_rmsnorm(fx, 1e-6), _ref_rmsnorm, (x,), dout, tol, f"rmsnorm D={head_dim}")  # fmt: skip
 
-                    fx, fsc = x.clone().requires_grad_(), sc.clone().requires_grad_(train_sc)
-                    fout = fused_head_l2_clip(
-                        fx, threshold, scale=fsc, position_ids=pos, log_alpha=0.15, log_n_floor=4.0
-                    )
-                    fout.backward(dout)
-                    assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
-                    if train_sc:
-                        assert fsc.grad is not None and fsc.grad.dtype == sc_dtype and fsc.grad.norm().item() > 0.0
-                        assert fro_rel_err(fsc.grad, rsc.grad) < tol
-                    else:
-                        assert fsc.grad is None
-
-        # UnweightedRMSNorm
-        rx = x.double().requires_grad_()
-        rout = rx * torch.rsqrt(rx.pow(2).mean(-1, keepdim=True) + 1e-6)
-        rout.backward(dout.double())
-        fx = x.clone().requires_grad_()
-        fout = fused_unweighted_rmsnorm(fx, 1e-6)
-        fout.backward(dout)
-        assert fro_rel_err(fout, rout) < tol and fro_rel_err(fx.grad, rx.grad) < tol
-
-    # GatedOutputProjection sigmoid-mul
     for width in (300, 2304):
         x = torch.randn(2, 19, width, device=DEV, dtype=dtype, generator=gen)
         g = torch.randn(2, 19, width, device=DEV, dtype=dtype, generator=gen)
         dout = torch.randn(2, 19, width, device=DEV, dtype=dtype, generator=gen)
-        rx, rg = x.double().requires_grad_(), g.double().requires_grad_()
-        rout = rx * torch.sigmoid(rg)
-        rout.backward(dout.double())
-        fx, fg = x.clone().requires_grad_(), g.clone().requires_grad_()
-        fout = fused_sigmoid_mul(fx, fg)
-        fout.backward(dout)
-        assert fro_rel_err(fout, rout) < tol
-        assert fro_rel_err(fx.grad, rx.grad) < tol
-        assert fro_rel_err(fg.grad, rg.grad) < tol
+        _check_fp64(fused_sigmoid_mul, lambda rx, rg: rx * torch.sigmoid(rg), (x, g), dout, tol, f"sigmul W={width}")
 
 
 def check_norms_no_midrun_recompile() -> None:
@@ -661,60 +432,31 @@ def check_norms_no_midrun_recompile() -> None:
 
 def check_gradient_chunk_seams() -> None:
     """Exercise the 4096-row gradient reduction seams in ``d_query``, conv ``dw``/``dsw``, and L2-clip ``d_scale``."""
-    seq_len = 4100
-    gen = torch.Generator(device=DEV).manual_seed(61)
-    tol = TOLS[torch.float32]
+    seq_len, gen, tol = 4100, torch.Generator(device=DEV).manual_seed(61), TOLS[torch.float32]
+    blk = torch.randn(1, seq_len, 2, 64, device=DEV, generator=gen)
+    part = torch.randn(1, seq_len, 64, device=DEV, generator=gen)
+    q = torch.randn(3, 64, device=DEV, generator=gen)
+    dout = torch.randn(1, seq_len, 3, 64, device=DEV, generator=gen)
+    _check_fp64(lambda b, p, qq: fused_attention_residual(b, p, qq, 1e-6), _ref_attention_residual, (blk, part, q), dout, tol, "seam dq", (0, 1))  # fmt: skip
 
-    # Attention residual d_query across _QUERY_GRAD_ROWS = 4096.
-    blk = torch.randn(1, seq_len, 2, 64, device=DEV, dtype=torch.float32, generator=gen)
-    part = torch.randn(1, seq_len, 64, device=DEV, dtype=torch.float32, generator=gen)
-    q = torch.randn(3, 64, device=DEV, dtype=torch.float32, generator=gen)
-    dout = torch.randn(1, seq_len, 3, 64, device=DEV, dtype=torch.float32, generator=gen)
-    rq = q.double().requires_grad_()
-    _ref_attention_residual(blk.double(), part.double(), rq, 1e-6).backward(dout.double())
-    fq = q.clone().requires_grad_()
-    fused_attention_residual(blk, part, fq, 1e-6).backward(dout)
-    assert fq.grad is not None and fro_rel_err(fq.grad, rq.grad) < tol
-
-    # Short conv & dynamic short conv weight grads across _DW_CHUNK_TOKENS = 4096 (with mask and packed restarts).
-    x = torch.randn(1, seq_len, 64, device=DEV, dtype=torch.float32, generator=gen)
-    w = torch.randn(64, 4, device=DEV, dtype=torch.float32, generator=gen) * 0.5
-    b = torch.randn(64, device=DEV, dtype=torch.float32, generator=gen) * 0.1
-    dy = torch.randn(1, seq_len, 64, device=DEV, dtype=torch.float32, generator=gen)
+    x = torch.randn(1, seq_len, 64, device=DEV, generator=gen)
+    w = torch.randn(64, 4, device=DEV, generator=gen) * 0.5
+    dy = torch.randn(1, seq_len, 64, device=DEV, generator=gen)
     mask = torch.ones(1, seq_len, device=DEV, dtype=torch.int64)
     mask[0, :11] = 0
     pos = torch.cat([torch.arange(2050, device=DEV), torch.arange(seq_len - 2050, device=DEV)])
-    inv_s = 1.0 / math.sqrt(5)
-    rw, rb = w.double().requires_grad_(), b.double().requires_grad_()
-    _ref_short_conv(x.double(), rw, rb, mask.double(), pos, inv_s).backward(dy.double())
-    fw, fb = w.clone().requires_grad_(), b.clone().requires_grad_()
-    fused_short_conv(x, fw, fb, mask, pos, inv_s).backward(dy)
-    assert fw.grad is not None and fro_rel_err(fw.grad, rw.grad) < tol
-    assert fb.grad is not None and fro_rel_err(fb.grad, rb.grad) < tol
+    inv_s, inv_d = 1.0 / math.sqrt(5), 1.0 / math.sqrt(9)
+    _check_fp64(lambda fx, fw: fused_short_conv(fx, fw, mask, pos, inv_s), lambda rx, rw: _ref_short_conv(rx, rw, mask.double(), pos, inv_s), (x, w), dy, tol, "seam sconv", (0,))  # fmt: skip
 
-    sw = torch.randn(4, 64, device=DEV, dtype=torch.float32, generator=gen) * 0.5
-    dw = torch.randn(1, seq_len, 2, 4, device=DEV, dtype=torch.float32, generator=gen) * 0.5
-    inv_d = 1.0 / math.sqrt(9)
-    rsw = sw.double().requires_grad_()
-    _ref_dyn_short_conv(x.double(), rsw, dw.double(), mask.double(), pos, inv_d).backward(dy.double())
-    fsw = sw.clone().requires_grad_()
-    fused_dynamic_short_conv(x, fsw, dw, mask, pos, inv_d).backward(dy)
-    assert fsw.grad is not None and fro_rel_err(fsw.grad, rsw.grad) < tol
+    sw = torch.randn(4, 64, device=DEV, generator=gen) * 0.5
+    dw = torch.randn(1, seq_len, 2, 4, device=DEV, generator=gen) * 0.5
+    _check_fp64(lambda fx, fsw, fdw: fused_dynamic_short_conv(fx, fsw, fdw, mask, pos, inv_d), lambda rx, rsw, rdw: _ref_short_conv(rx, rsw, mask.double(), pos, inv_d, dw=rdw), (x, sw, dw), dy, tol, "seam dconv", (0, 2))  # fmt: skip
 
-    # LogScaledL2Clip d_scale across _SCALE_GRAD_ROWS = 4096 (mix of clipped and unclipped rows).
-    xh = torch.randn(1, seq_len, 2, 32, device=DEV, dtype=torch.float32, generator=gen) * 3.0
+    xh = torch.randn(1, seq_len, 2, 32, device=DEV, generator=gen) * 3.0
     xh[:, :2048] = xh[:, :2048] * 0.02
-    sc = torch.randn(2, 32, device=DEV, dtype=torch.float32, generator=gen) * 0.25 + 1.0
-    dyh = torch.randn(1, seq_len, 2, 32, device=DEV, dtype=torch.float32, generator=gen)
-    rsc = sc.double().requires_grad_()
-    _ref_l2_clip(xh.double(), 2.0, scale=rsc, pos=pos.unsqueeze(0), log_alpha=0.15, log_n_floor=4.0).backward(
-        dyh.double()
-    )
-    fsc = sc.clone().requires_grad_()
-    fused_head_l2_clip(xh, 2.0, scale=fsc, position_ids=pos.unsqueeze(0), log_alpha=0.15, log_n_floor=4.0).backward(
-        dyh
-    )
-    assert fsc.grad is not None and fro_rel_err(fsc.grad, rsc.grad) < tol
+    sc = torch.randn(2, 32, device=DEV, generator=gen) * 0.25 + 1.0
+    dyh = torch.randn(1, seq_len, 2, 32, device=DEV, generator=gen)
+    _check_fp64(lambda fx, fsc: fused_head_l2_clip(fx, 2.0, scale=fsc, position_ids=pos.unsqueeze(0), log_alpha=0.15, log_n_floor=4.0), lambda rx, rsc: _ref_l2_clip(rx, 2.0, scale=rsc, pos=pos.unsqueeze(0), log_alpha=0.15, log_n_floor=4.0), (xh, sc), dyh, tol, "seam l2", (0,))  # fmt: skip
 
 
 def _expected_family_kernels(family: str) -> tuple:
@@ -915,13 +657,7 @@ def check_fused_softcap_ce() -> None:
                 fx = x.clone().requires_grad_(True)
                 fw = w.clone().requires_grad_(train_w)
                 f_loss, f_acc = fused_softcap_cross_entropy(
-                    fx,
-                    fw,
-                    labels,
-                    softcap=softcap,
-                    num_items_in_batch=num_items,
-                    return_token_accuracy=True,
-                    chunk_rows=chunk_rows,
+                    fx, fw, labels, softcap=softcap, num_items_in_batch=num_items, chunk_rows=chunk_rows
                 )
                 (f_loss * 2.0).backward()
 
@@ -984,9 +720,9 @@ def check_fused_softcap_ce() -> None:
     x_200k = torch.randn((1, 16, 128), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=True)
     w_200k = torch.randn((200058, 128), device=DEV, dtype=torch.bfloat16, generator=gen) * 0.05
     y_200k = torch.randint(0, 200058, (1, 16), device=DEV, generator=gen)
-    fused_softcap_cross_entropy(x_200k, w_200k, y_200k, softcap=30.0, return_token_accuracy=True)[0].backward()
+    fused_softcap_cross_entropy(x_200k, w_200k, y_200k, softcap=30.0)[0].backward()
     with torch.no_grad():
-        fused_softcap_cross_entropy(x_200k.detach(), w_200k, y_200k, softcap=30.0, return_token_accuracy=True)
+        fused_softcap_cross_entropy(x_200k.detach(), w_200k, y_200k, softcap=30.0)
     assert _compiled_binaries(ce_kernels) == warm_200k, "mid-run CE compile at V=200058"
 
     # Each head class warms its train and eval binaries at load, fuses a step through the CUDA gates, runs an unfused
