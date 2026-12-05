@@ -470,6 +470,88 @@ class _FusedQKNormRope(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 4. Fused Muse Glimmer logit scaling + tanh softcap: y = cap * tanh(x * mult / cap)
+# ---------------------------------------------------------------------------
+_SOFTCAP_BLOCK = 2048
+
+
+@triton.jit(do_not_specialize=["n_elems", "two_scale_in", "cap"])
+def _muse_softcap_fwd_kernel(x_ptr, y_ptr, n_elems, two_scale_in, cap, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + tl.arange(0, BLOCK), 8), BLOCK)
+    if (pid + 1) * BLOCK <= n_elems:
+        x = tl.load(x_ptr + offs)
+        t = 2.0 * tl.sigmoid(x.to(tl.float32) * two_scale_in) - 1.0
+        tl.store(y_ptr + offs, (t * cap).to(x.dtype))
+    else:
+        m = offs < n_elems
+        x = tl.load(x_ptr + offs, mask=m, other=0.0)
+        t = 2.0 * tl.sigmoid(x.to(tl.float32) * two_scale_in) - 1.0
+        tl.store(y_ptr + offs, (t * cap).to(x.dtype), mask=m)
+
+
+@triton.jit(do_not_specialize=["n_elems", "inv_cap", "mult"])
+def _muse_softcap_bwd_kernel(y_ptr, dy_ptr, dx_ptr, n_elems, inv_cap, mult, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = tl.max_contiguous(tl.multiple_of(pid * BLOCK + tl.arange(0, BLOCK), 8), BLOCK)
+    if (pid + 1) * BLOCK <= n_elems:
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        dy = tl.load(dy_ptr + offs)
+        t = y * inv_cap
+        tl.store(dx_ptr + offs, (dy.to(tl.float32) * mult * (1.0 - t * t)).to(dy.dtype))
+    else:
+        m = offs < n_elems
+        y = tl.load(y_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + offs, mask=m, other=0.0)
+        t = y * inv_cap
+        tl.store(dx_ptr + offs, (dy.to(tl.float32) * mult * (1.0 - t * t)).to(dy.dtype), mask=m)
+
+
+class _FusedMuseLogitSoftcap(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, output_multiplier: float, softcap: float, inplace: bool) -> torch.Tensor:
+        x_c = x if x.is_contiguous() else x.contiguous()
+        y = x_c if (inplace and x_c is x) else torch.empty_like(x_c)
+        n_elems = x_c.numel()
+        if n_elems > 0:
+            grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
+            _muse_softcap_fwd_kernel[grid](
+                x_c,
+                y,
+                n_elems,
+                float(2.0 * output_multiplier / softcap),
+                float(softcap),
+                BLOCK=_SOFTCAP_BLOCK,
+                num_warps=8,
+            )
+        if y is x:
+            ctx.mark_dirty(x)
+        ctx.save_for_backward(y)
+        ctx.meta = (float(output_multiplier), float(softcap))
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (y,) = ctx.saved_tensors
+        mult, cap = ctx.meta
+        dy = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+        dx = torch.empty_like(dy)
+        n_elems = dy.numel()
+        if n_elems > 0:
+            grid = (triton.cdiv(n_elems, _SOFTCAP_BLOCK),)
+            _muse_softcap_bwd_kernel[grid](
+                y, dy, dx, n_elems, float(1.0 / cap), float(mult), BLOCK=_SOFTCAP_BLOCK, num_warps=8
+            )
+        return dx, None, None, None
+
+
+def fused_muse_logit_softcap(
+    logits: torch.Tensor, output_multiplier: float, softcap: float, *, inplace: bool = False
+) -> torch.Tensor:
+    return _FusedMuseLogitSoftcap.apply(logits, float(output_multiplier), float(softcap), bool(inplace))
+
+
 def can_fuse_muse_norm(x: torch.Tensor, D: int) -> bool:
     return (
         uses_muse_glimmer_kernels()
@@ -546,3 +628,5 @@ def warm_muse_glimmer_kernels(
                     q, k, cos if use_r else None, sin if use_r else None, head_dim, 1e-5, 3.87
                 )
                 (qo.sum() + ko.sum()).backward()
+    lg = torch.randn((2, 32), device=device, dtype=dtype, requires_grad=True)
+    fused_muse_logit_softcap(lg, 0.2, 20.0, inplace=False).sum().backward()

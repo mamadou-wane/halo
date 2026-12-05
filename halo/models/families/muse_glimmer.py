@@ -1,5 +1,5 @@
 """Muse Glimmer patched forwards on CUDA: fused centered (1 + w) sandwich RMSNorms with residual adds, fused weightless
-QK-norm + RoPE (and NoPE), and upstream fused SwiGLU MLP."""
+QK-norm + RoPE (and NoPE), shared-input multi-projection and gated-activation LoRA fusions, and in-place logit softcap."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import torch
 import torch.nn as nn
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+    MuseGlimmerCausalLMOutputWithPast,
+    MuseGlimmerForConditionalGeneration,
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
     MuseGlimmerTextCenteredRMSNorm,
@@ -14,18 +16,22 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
     eager_attention_forward,
+    slice_logits_to_keep,
 )
 
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.fused_lora import fused_gated_lora_linear, fused_lora_multi_linear
 from halo.kernels.muse_glimmer import (
     can_fuse_muse_norm,
     can_fuse_muse_qk_norm_rope,
     fused_muse_centered_rmsnorm,
+    fused_muse_logit_softcap,
     fused_muse_qk_norm_rope,
     fused_muse_sandwich,
     uses_muse_glimmer_kernels,
     warm_muse_glimmer_kernels,
 )
+from halo.models.fused_lora import extract_fused_lora_args
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -34,6 +40,7 @@ UPSTREAM_DECODER_LAYER_FORWARD = MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = MuseGlimmerTextAttention.forward
 UPSTREAM_MLP_FORWARD = MuseGlimmerTextMLP.forward
 UPSTREAM_CENTERED_NORM_FORWARD = MuseGlimmerTextCenteredRMSNorm.forward
+UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = MuseGlimmerForConditionalGeneration.forward
 
 _glu_by_act_type: dict[type, GluCombine | None] = {}
 
@@ -44,6 +51,24 @@ def _is_plain_tensor(t: object) -> bool:
 
 def _is_plain_centered_norm(mod: object, device: torch.device) -> bool:
     return type(mod) is MuseGlimmerTextCenteredRMSNorm and _is_plain_tensor(mod.weight) and mod.weight.device == device
+
+
+def _extract_plain_linear(mod: object, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    if not isinstance(mod, nn.Linear) or type(mod).forward is not nn.Linear.forward:
+        return None
+    w, b = mod.weight, mod.bias
+    if (
+        _is_plain_tensor(w)
+        and w.device == x.device
+        and w.dtype == x.dtype
+        and (b is None or (_is_plain_tensor(b) and b.device == x.device and b.dtype == x.dtype))
+    ):
+        return w, b
+    return None
+
+
+def _is_silu_act(act_fn: object) -> bool:
+    return isinstance(act_fn, nn.SiLU) or type(act_fn).__name__ == "SiLUActivation"
 
 
 def _centered_rmsnorm_forward(self: MuseGlimmerTextCenteredRMSNorm, x: torch.Tensor) -> torch.Tensor:
@@ -140,9 +165,20 @@ def _attention_forward(
             **kwargs,
         )
     input_shape = hidden_states.shape[:-1]
-    q_raw = self.q_proj(hidden_states)
-    k_raw = self.k_proj(hidden_states)
-    value_states = self.v_proj(hidden_states).view(*input_shape, -1, self.head_dim).transpose(1, 2)
+    qa = extract_fused_lora_args(self.q_proj, hidden_states)
+    ka = extract_fused_lora_args(self.k_proj, hidden_states)
+    va = extract_fused_lora_args(self.v_proj, hidden_states)
+    if qa is not None and ka is not None and va is not None and qa[5] == ka[5] == va[5]:
+        ga = _extract_plain_linear(self.gate_proj, hidden_states)
+        outs = fused_lora_multi_linear(hidden_states, (qa[:5], ka[:5], va[:5]), qa[5], extra=ga)
+        q_raw, k_raw, v_raw = outs[0], outs[1], outs[2]
+        gate = outs[3] if ga is not None else self.gate_proj(hidden_states)
+    else:
+        q_raw = self.q_proj(hidden_states)
+        k_raw = self.k_proj(hidden_states)
+        v_raw = self.v_proj(hidden_states)
+        gate = self.gate_proj(hidden_states)
+    value_states = v_raw.view(*input_shape, -1, self.head_dim).transpose(1, 2)
     query_states, key_states = fused_muse_qk_norm_rope(
         q_raw, k_raw, cos, sin, self.head_dim, self.qk_norm.eps, self.qk_scale_factor
     )
@@ -162,21 +198,110 @@ def _attention_forward(
         sliding_window=self.sliding_window,
         **kwargs,
     )
-    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = attn_output * torch.sigmoid(self.gate_proj(hidden_states))
+    attn_output = attn_output.reshape(*input_shape, -1)
+    oa = extract_fused_lora_args(self.o_proj, attn_output)
+    if oa is not None and gate.shape == attn_output.shape and gate.dtype == attn_output.dtype:
+        return fused_gated_lora_linear(gate, attn_output, *oa, is_swiglu=False), attn_weights
+    attn_output = attn_output.contiguous() * torch.sigmoid(gate)
     return self.o_proj(attn_output), attn_weights
 
 
 def _mlp_forward(self: MuseGlimmerTextMLP, x: torch.Tensor) -> torch.Tensor:
     if uses_muse_glimmer_kernels() and x.is_cuda:
+        ga = extract_fused_lora_args(self.gate_proj, x)
+        ua = extract_fused_lora_args(self.up_proj, x)
+        if ga is not None and ua is not None and ga[5] == ua[5]:
+            gate, up = fused_lora_multi_linear(x, (ga[:5], ua[:5]), ga[5])
+        else:
+            gate, up = self.gate_proj(x), self.up_proj(x)
+        if _is_silu_act(self.act_fn):
+            da = extract_fused_lora_args(self.down_proj, gate)
+            if da is not None and gate.shape == up.shape and gate.dtype == up.dtype:
+                return fused_gated_lora_linear(gate, up, *da, is_swiglu=True)
         act_type = type(self.act_fn)
         combine = _glu_by_act_type.get(act_type)
         if act_type not in _glu_by_act_type:
             combine = resolve_fused_glu_mul(self.act_fn)
             _glu_by_act_type[act_type] = combine
         if combine is not None:
-            return self.down_proj(combine(self.gate_proj(x), self.up_proj(x)))
+            return self.down_proj(combine(gate, up))
+        return self.down_proj(self.act_fn(gate) * up)
     return UPSTREAM_MLP_FORWARD(self, x)
+
+
+def _for_conditional_generation_forward(
+    self: MuseGlimmerForConditionalGeneration,
+    input_ids: torch.LongTensor | None = None,
+    pixel_values: torch.Tensor | None = None,
+    image_grid_thw: torch.LongTensor | None = None,
+    pixel_values_videos: torch.Tensor | None = None,
+    video_grid_thw: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    inputs_embeds: torch.Tensor | None = None,
+    labels: torch.LongTensor | None = None,
+    use_cache: bool | None = None,
+    logits_to_keep: int | torch.Tensor = 0,
+    mm_encoder_outputs: dict | None = None,
+    **kwargs,
+):
+    if cache is None and "past_key_values" in kwargs:
+        cache = kwargs.pop("past_key_values")
+    return_dict = kwargs.get("return_dict")
+    use_rd = getattr(self.config, "use_return_dict", True) if return_dict is None else return_dict
+    tc = self.config.text_config
+    mult = getattr(tc, "output_multiplier", None)
+    cap = getattr(tc, "final_logit_softcapping", None)
+    if not (uses_muse_glimmer_kernels() and use_rd and mult is not None and cap is not None and cap > 0):
+        return UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD(
+            self,
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            use_cache=use_cache,
+            logits_to_keep=logits_to_keep,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+    kwargs.pop("return_dict", None)
+    outputs = self.model(
+        input_ids=input_ids,
+        pixel_values=pixel_values,
+        image_grid_thw=image_grid_thw,
+        pixel_values_videos=pixel_values_videos,
+        video_grid_thw=video_grid_thw,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        inputs_embeds=inputs_embeds,
+        use_cache=use_cache,
+        mm_encoder_outputs=mm_encoder_outputs,
+        **kwargs,
+    )
+    hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
+    logits = self.lm_head(hidden_states)
+    if logits.is_cuda and logits.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        logits = fused_muse_logit_softcap(logits, mult, cap, inplace=not logits.is_leaf)
+    else:
+        logits = torch.tanh((logits * mult) / cap) * cap
+    loss = self.loss_function(logits, labels, tc.vocab_size, **kwargs) if labels is not None else None
+    return MuseGlimmerCausalLMOutputWithPast(
+        loss=loss,
+        logits=logits,
+        cache=outputs.cache,
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        image_outputs=outputs.image_outputs,
+        video_outputs=outputs.video_outputs,
+    )
 
 
 def _warm_muse_glimmer_model(model: nn.Module) -> None:
@@ -222,10 +347,32 @@ def apply_muse_glimmer_patches() -> None:
     )
     verify_upstream_parameters(MuseGlimmerTextMLP.forward, ("self", "x"), "_mlp_forward")
     verify_upstream_parameters(MuseGlimmerTextCenteredRMSNorm.forward, ("self", "x"), "_centered_rmsnorm_forward")
+    verify_upstream_parameters(
+        MuseGlimmerForConditionalGeneration.forward,
+        (
+            "self",
+            "input_ids",
+            "pixel_values",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+            "attention_mask",
+            "position_ids",
+            "cache",
+            "inputs_embeds",
+            "labels",
+            "use_cache",
+            "logits_to_keep",
+            "mm_encoder_outputs",
+            "kwargs",
+        ),
+        "_for_conditional_generation_forward",
+    )
     _decoder_layer_forward._muse_glimmer_patched = True  # type: ignore[attr-defined]
     patch_layer_forward(MuseGlimmerTextDecoderLayer, _decoder_layer_forward)
     patch_layer_forward(MuseGlimmerTextAttention, _attention_forward)
     patch_layer_forward(MuseGlimmerTextMLP, _mlp_forward)
     patch_layer_forward(MuseGlimmerTextCenteredRMSNorm, _centered_rmsnorm_forward)
+    patch_layer_forward(MuseGlimmerForConditionalGeneration, _for_conditional_generation_forward)
     register_kernel_warmup(_warm_muse_glimmer_model)
     MuseGlimmerTextDecoderLayer.forward._muse_glimmer_patched = True  # type: ignore[attr-defined]

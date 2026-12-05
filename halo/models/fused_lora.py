@@ -19,39 +19,38 @@ def _is_plain_tensor(t: object) -> bool:
     return type(t) in (torch.Tensor, nn.Parameter)
 
 
-def _fused_peft_lora_forward(self: PeftLoraLinear, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+def extract_fused_lora_args(
+    mod: object, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float, float] | None:
+    """Return ``(base_w, base_b, lora_a, lora_b, scaling, dropout_p)`` if ``mod`` is an eligible single-adapter CUDA
+    vanilla bf16/fp16 PEFT LoRA Linear, else ``None``."""
     if (
-        not uses_fused_lora()
-        or args
-        or kwargs
-        or self.disable_adapters
-        or self.merged
+        not isinstance(mod, PeftLoraLinear)
+        or not uses_fused_lora()
+        or mod.disable_adapters
+        or mod.merged
         or not x.is_cuda
         or x.dtype not in _LORA_FAST_DTYPES
         or torch.is_autocast_enabled("cuda")
     ):
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-
-    active = self.active_adapters
+        return None
+    active = mod.active_adapters
     if len(active) != 1:
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
+        return None
     adapter = active[0]
-    if adapter not in self.lora_A or adapter in self.lora_variant:
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-
-    base = self.base_layer
+    if adapter not in mod.lora_A or adapter in mod.lora_variant:
+        return None
+    base = mod.base_layer
     if not isinstance(base, nn.Linear) or type(base).forward is not nn.Linear.forward:
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-    la_mod = self.lora_A[adapter]
-    lb_mod = self.lora_B[adapter]
+        return None
+    la_mod, lb_mod = mod.lora_A[adapter], mod.lora_B[adapter]
     if (
         not isinstance(la_mod, nn.Linear)
         or not isinstance(lb_mod, nn.Linear)
         or la_mod.bias is not None
         or lb_mod.bias is not None
     ):
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-
+        return None
     bw, bb, la, lb = base.weight, base.bias, la_mod.weight, lb_mod.weight
     if not (
         _is_plain_tensor(bw)
@@ -65,20 +64,26 @@ def _fused_peft_lora_forward(self: PeftLoraLinear, x: torch.Tensor, *args, **kwa
         and la.dtype == x.dtype
         and lb.dtype == x.dtype
     ):
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-
-    drop_mod = self.lora_dropout[adapter]
+        return None
+    drop_mod = mod.lora_dropout[adapter]
     if isinstance(drop_mod, nn.Identity):
         p = 0.0
     elif isinstance(drop_mod, nn.Dropout) and not drop_mod.inplace:
-        p = float(drop_mod.p) if self.training else 0.0
+        p = float(drop_mod.p) if mod.training else 0.0
     else:
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
-
+        return None
     if not (0.0 <= p < 1.0):
-        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
+        return None
+    return bw, bb, la, lb, float(mod.scaling[adapter]), p
 
-    return fused_lora_linear(x, bw, bb, la, lb, float(self.scaling[adapter]), p)
+
+def _fused_peft_lora_forward(self: PeftLoraLinear, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    if args or kwargs:
+        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
+    extracted = extract_fused_lora_args(self, x)
+    if extracted is None:
+        return UPSTREAM_PEFT_LORA_LINEAR_FORWARD(self, x, *args, **kwargs)
+    return fused_lora_linear(x, *extracted)
 
 
 def _warm_fused_lora_model(model: nn.Module) -> None:
