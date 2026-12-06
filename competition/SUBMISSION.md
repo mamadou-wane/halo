@@ -25,7 +25,7 @@ At base (`db5cca3f`), Gemma 4 26B-A4B's `sdpa_flex_sliding` path ran sliding lay
 
 ## Result
 
-Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) across all required row points including `16384x1`. Prior diagnostic on `8b75dd63` passed all checks except step-2 `loss_band` at `1024x16`, while `step1_loss` and `loss_mean` passed. Step 2 is the first loss shaped by an update. Base's `AdamWBF16` lands this row's `1e-5` update only through stochastic rounding because one step moves most bf16 weights by less than half a bf16 step (White Circle, "How we made Gemma 4 training 1.7x faster"). Injecting `1.3e-3` attention-output noise into unmodified base trips step-2 `loss_band` in 4 of 4 seeds at `1024x16`, which is covered by the Dec 5 FAQ exception.
+Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) across all required row points including `16384x1`. Prior diagnostic on `8b75dd63` passed all checks except step-2 `loss_band` at `1024x16`, while `step1_loss` and `loss_mean` passed. Step 2 is the first loss shaped by an update. Base's `AdamWBF16` lands this row's `1e-5` update only through stochastic rounding because one step moves most bf16 weights by less than half a bf16 step (White Circle, "How we made Gemma 4 training 1.7x faster"). Injecting `1.3e-3` attention-output noise into unmodified base trips step-2 `loss_band` in 4 of 4 noise arms (3 seeds) at `1024x16`, which is covered by the Dec 5 FAQ exception.
 
 ## How to reproduce
 

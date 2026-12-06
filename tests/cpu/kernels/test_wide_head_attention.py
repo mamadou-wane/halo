@@ -4,10 +4,13 @@ process: forward and backward against an fp32 reference and, through ``sdpa_flex
 attention, what backward holds, and one binary per kernel for every length. In process: the predicate the dispatch
 reads, the shapes the entry point refuses and the warm-up's wait."""
 
+import inspect
+
 import pytest
 import torch
 
 from halo.kernels.wide_head_attention import (
+    _WideHeadAttention,
     supports_wide_head_attention,
     warm_wide_head_attention,
     wide_head_attention,
@@ -86,6 +89,7 @@ def on_cuda(monkeypatch):
         (_inputs(heads=6, kv_heads=4), False),
         (_inputs(kv_seq=4), False),
         (_inputs(batch=0), False),
+        (_inputs(heads=0), False),
         (_inputs(kv_heads=0), False),
         (_inputs(seq=0), False),
     ],
@@ -99,6 +103,7 @@ def on_cuda(monkeypatch):
         "ungrouped",
         "unequal_lengths",
         "empty_batch",
+        "empty_heads",
         "empty_kv",
         "empty_seq",
     ],
@@ -136,14 +141,21 @@ def test_supports_refuses_cpu_tensors():
         (_inputs(head_dim=256), "head width 512"),
         (_inputs(heads=6, kv_heads=4), "6 query heads do not group over 4 KV heads"),
         (_inputs(batch=0), "non-empty"),
+        (_inputs(heads=0), "non-empty"),
         (_inputs(kv_heads=0), "non-empty"),
         (_inputs(seq=0), "non-empty"),
     ],
-    ids=["unequal_lengths", "head_dim_256", "ungrouped", "empty_batch", "empty_kv", "empty_seq"],
+    ids=["unequal_lengths", "head_dim_256", "ungrouped", "empty_batch", "empty_heads", "empty_kv", "empty_seq"],
 )
 def test_shapes_the_kernel_does_not_take_raise(inputs, message):
     with pytest.raises(ValueError, match=message):
         wide_head_attention(*inputs, 1.0)
+
+
+def test_backward_binds_cuda_stream_context():
+    src = inspect.getsource(_WideHeadAttention.backward)
+    assert "with _device_ctx(" in src
+    assert "current_stream(" in src and ".query()" in src
 
 
 def test_the_warm_up_waits_for_its_launches(on_cuda, monkeypatch):

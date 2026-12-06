@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import subprocess
 import tempfile
@@ -230,6 +231,7 @@ def on_cuda(monkeypatch):
         (_inputs(kv_seq=16), 1024, False),
         (_inputs(), 0, False),
         (_inputs(batch=0), 1024, False),
+        (_inputs(heads=0), 1024, False),
         (_inputs(kv_heads=0), 1024, False),
         (_inputs(seq=0), 1024, False),
     ],
@@ -246,6 +248,7 @@ def on_cuda(monkeypatch):
         "unequal",
         "zero_window",
         "empty_batch",
+        "empty_heads",
         "empty_kv",
         "empty_seq",
     ],
@@ -273,6 +276,7 @@ def test_supports_refuses_non_sm100_subclasses_and_cpu(monkeypatch):
         (_inputs(kv_seq=16), 1024, "one length"),
         (_inputs(heads=6, kv_heads=4), 1024, "do not group"),
         (_inputs(batch=0), 1024, "non-empty"),
+        (_inputs(heads=0), 1024, "non-empty"),
         (_inputs(kv_heads=0), 1024, "non-empty"),
         (_inputs(seq=0), 1024, "non-empty"),
     ],
@@ -280,6 +284,12 @@ def test_supports_refuses_non_sm100_subclasses_and_cpu(monkeypatch):
 def test_unsupported_shapes_raise(inputs, window, message):
     with pytest.raises(ValueError, match=message):
         sliding_window_attention(*inputs, window, 1.0)
+
+
+def test_backward_binds_cuda_stream_context():
+    src = inspect.getsource(swa._SlidingWindowAttention.backward)
+    assert "with _device_ctx(" in src
+    assert "current_stream(" in src and ".query()" in src
 
 
 def _mask(seq: int, window: int, batch: int = 1, split: int | None = None) -> torch.Tensor:
