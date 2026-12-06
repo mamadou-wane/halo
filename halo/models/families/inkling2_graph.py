@@ -125,8 +125,10 @@ def _fingerprint(modules: tuple[nn.Module, ...]) -> tuple | None:
     for module in modules:
         if _has_module_hooks(module):
             return None
-        # Child counts/identities catch added/removed/swapped modules; merged_adapters catches PEFT merge() via .data.
-        parts.append((tuple(module._modules.values()), tuple(getattr(module, "merged_adapters", ()))))
+        # Child identities catch added/removed/swapped modules; PEFT tuner layers set merged_adapters per instance,
+        # and getattr would raise and catch an AttributeError on every other module.
+        merged = module.__dict__.get("merged_adapters")
+        parts.append((tuple(module._modules.values()), tuple(merged) if merged else ()))
         for param in module._parameters.values():
             if param is None:
                 continue

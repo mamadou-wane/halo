@@ -10,6 +10,7 @@ import logging
 import pytest
 import torch
 import torch.nn as nn
+from peft import LoraConfig, get_peft_model
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopForConditionalGeneration,
     Inkling2LoopModelOutputWithPast,
@@ -558,6 +559,29 @@ def test_capture_entry_sync_debug_refusal_and_fatal_graph_error(monkeypatch, cap
     monkeypatch.setattr(torch.cuda, "graph", _ok_graph_ctx)
     entry_real = ig._capture_entry(real_prepared, tuple(real_text.modules()), ("fp",), real_trainable)
     assert entry_real is not None and entry_real.static_out.shape[:2] == (1, 16)
+
+
+def test_fingerprint_tracks_real_peft_lora_merge_unmerge():
+    class _TinyProj(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+
+    peft_model = get_peft_model(_TinyProj(), LoraConfig(r=2, lora_alpha=4, target_modules=["proj"]))
+    mods = tuple(peft_model.modules())
+    lora_mods = [m for m in mods if "merged_adapters" in m.__dict__]
+    assert len(lora_mods) == 1 and lora_mods[0].__dict__["merged_adapters"] == []
+
+    fp_before = ig._fingerprint(mods)
+    assert fp_before is not None
+
+    peft_model.merge_adapter()
+    fp_merged = ig._fingerprint(mods)
+    assert fp_merged is not None and fp_merged != fp_before
+
+    peft_model.unmerge_adapter()
+    fp_unmerged = ig._fingerprint(mods)
+    assert fp_unmerged == fp_before
 
 
 if __name__ == "__main__":
