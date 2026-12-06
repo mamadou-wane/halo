@@ -214,7 +214,10 @@ def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict)
 def _find_capture_plan(
     text: nn.Module, device: torch.device
 ) -> tuple[tuple[nn.Module, ...], tuple, tuple[nn.Parameter, ...]] | None:
-    if getattr(getattr(text, "config", None), "_attn_implementation", None) != INKLING2_RELATIVE_FLEX:
+    text_cfg = getattr(text, "config", None)
+    if getattr(text_cfg, "_attn_implementation", None) != INKLING2_RELATIVE_FLEX or not getattr(
+        text_cfg, "is_causal", True
+    ):
         return None
     modules = tuple(text.modules())
     for module in modules:
@@ -313,7 +316,10 @@ def _capture_entry(
     def forward_text() -> torch.Tensor:
         # A cached row mask would freeze one document layout; clearing it keeps build_row_mask on the GPU in the graph.
         clear_row_masks(static_pos)
-        out = prepared.text(input_ids=static_ids, attention_mask=None, position_ids=static_pos, use_cache=False)
+        # Pre-built all-None mask dict skips transformers' find_packed_sequence_indices() host sync outside capture
+        # while matching what create_*_mask returns for unpadded inkling2_relative_flex.
+        masks = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        out = prepared.text(input_ids=static_ids, attention_mask=masks, position_ids=static_pos, use_cache=False)
         return out.last_hidden_state
 
     try:
