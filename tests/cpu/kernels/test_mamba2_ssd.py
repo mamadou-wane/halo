@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import subprocess
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +17,7 @@ import torch
 import torch.nn as nn
 import triton
 from triton.backends.compiler import GPUTarget
+from triton.backends.nvidia.compiler import get_ptxas
 from triton.compiler import ASTSource
 
 from halo.kernels import mamba2_ssd
@@ -106,6 +110,30 @@ _check_scan("Q256_nq8", S=300, Q=256)
 _check_scan("init_final_strided_clamp", B=2, S=150, Q=64, use_init=True, ret_fin=True, dt_limit=(0.1, 1.5), strided=True)
 _check_scan("noD_noBias_noSoftplus", S=96, Q=32, has_d=False, has_bias=False, dt_softplus=False)
 
+# Dominant-element cancellation check: 5e3x spike in off-diagonal dL exercises both in-block col_sum and cross-block
+# suf in _chunk_cumsum_bwd_kernel; subtraction-based exclusive cumsum degrades to ~1e-4 relative error on dA/ddt.
+torch.manual_seed(123)
+x_dom = torch.randn(1, 128, 4, 16)
+x_dom[:, 15] *= 5000.0
+x_dom[:, 110] *= 5000.0
+x_dom = x_dom.detach().requires_grad_(True)
+dt_dom = (torch.randn(1, 128, 4) * 0.2 - 1.5).detach().requires_grad_(True)
+A_dom = (-torch.linspace(0.05, 0.2, 4)).detach().requires_grad_(True)
+B_dom = torch.randn(1, 128, 2, 16, requires_grad=True)
+C_dom = torch.randn(1, 128, 2, 16, requires_grad=True)
+D_dom = torch.randn(4, requires_grad=True)
+db_dom = torch.randn(4, requires_grad=True)
+go_dom = torch.randn(1, 128, 4, 16)
+go_dom[:, 110] *= 5000.0
+xr_d, dtr_d, Ar_d, Br_d, Cr_d, Dr_d, dbr_d = (t.detach().double().requires_grad_(True) for t in (x_dom, dt_dom, A_dom, B_dom, C_dom, D_dom, db_dom))
+yr_d, _ = _ref_fp64(xr_d, dtr_d, Ar_d, Br_d, Cr_d, Dr_d, dbr_d)
+(yr_d * go_dom.double()).sum().backward()
+yf_d = fused_mamba2_chunk_scan(x_dom, dt_dom, A_dom, B_dom, C_dom, 128, D=D_dom, dt_bias=db_dom, dt_softplus=True)
+(yf_d * go_dom).sum().backward()
+dom_errs = [_rel(A_dom.grad, Ar_d.grad), _rel(dt_dom.grad, dtr_d.grad), _rel(db_dom.grad, dbr_d.grad)]
+if max(dom_errs) > 1e-5:
+    findings.append(f"dominant_cancellation:max={{max(dom_errs):.2e}}")
+
 # Non-monotonic seq_idx (reused doc ID 0 after doc 1) must match split-on-change recurrence.
 torch.manual_seed(99)
 x_nm = torch.randn(1, 64, 4, 16, requires_grad=True)
@@ -196,33 +224,79 @@ def test_interpreted_mamba2_ssd_and_norm_match_fp64():
     assert not findings, "\n".join(findings)
 
 
+_WGMMA_WAIT_RE = re.compile(r"warp_group_dot_wait[^\n]*pendings\s*=\s*(\d+)")
+_SPILL_RE = re.compile(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads")
+
+
+def _compile_and_check_ptxas(fn, const: dict, opts: dict, cc: int) -> tuple[list[int], tuple[int, int, int]]:
+    sig = {name: _arg_type(name, const) for name in fn.arg_names}
+    attrs = {
+        (i,): [["tt.divisibility", 16]]
+        for i, name in enumerate(fn.arg_names)
+        if name not in const and sig[name].startswith("*")
+    }
+    src = ASTSource(fn, signature=sig, constexprs=const, attrs=attrs)
+    comp = triton.compile(src, target=GPUTarget("cuda", cc, 32), options=opts)
+    pendings = [int(m) for m in _WGMMA_WAIT_RE.findall(comp.asm.get("ttgir", ""))]
+    ptxas_bin = get_ptxas(cc).path
+    with tempfile.NamedTemporaryFile("w", suffix=".ptx", delete=False) as f:
+        f.write(comp.asm["ptx"])
+        ptx_path = f.name
+    out_path = ptx_path + ".cubin"
+    try:
+        res = subprocess.run(
+            [ptxas_bin, "-v", f"--gpu-name=sm_{cc}a", ptx_path, "-o", out_path],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    finally:
+        for p in (ptx_path, out_path):
+            if os.path.exists(p):
+                os.unlink(p)
+    m = _SPILL_RE.search(res.stderr)
+    assert m is not None, f"{fn.__name__} sm_{cc}a ptxas stderr missing stack/spill summary:\n{res.stderr}"
+    return pendings, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
 def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
     base = {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
     specs = (
-        (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}, 4, 3),
-        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "HAS_D": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128, "N_Q": 4, "BM_DCB": 32, "N_N": 4, "N_PN": 32, "BPN_PART": 32}, 4, 3),
-        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 2),
-        (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}, 4, 3),
-        (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}, 4, 3),
-        (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}, 4, 3),
-        (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 4, 2),
-        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}, 4, 1),
-        (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}, 4, 2),
-        (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}, 4, 3),
-        (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}, 4, 2),
-        (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}, 4, 1),
-        (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "OUT_FP32": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}, 4, 3),
-        (mamba2_ssd._grouped_gated_rmsnorm_bwd_kernel, {"HAS_GATE": True, "COMPUTE_DW": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}, 4, 3),
+        (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}),
+        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "HAS_D": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128, "N_Q": 4, "BM_DCB": 32, "N_N": 4, "N_PN": 32, "BPN_PART": 32}),
+        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}),
+        (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}),
+        (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}),
+        (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}),
+        (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
+        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}),
+        (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}),
+        (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}),
+        (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}),
+        (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
+        (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "OUT_FP32": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
+        (mamba2_ssd._grouped_gated_rmsnorm_bwd_kernel, {"HAS_GATE": True, "COMPUTE_DW": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
     )  # fmt: skip
-    assert {fn for fn, *_ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS)
-    for fn, const, nw, ns in specs:
-        sig = {name: _arg_type(name, const) for name in fn.arg_names}
-        src = ASTSource(fn, signature=sig, constexprs=const)
+    assert {fn for fn, _ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS) == set(mamba2_ssd._LAUNCH_CFGS)
+    for fn, const in specs:
+        opts = mamba2_ssd._LAUNCH_CFGS[fn]
         for cc in (90, 103):
-            ptx = triton.compile(
-                src, target=GPUTarget("cuda", cc, 32), options={"num_warps": nw, "num_stages": ns}
-            ).asm["ptx"]
-            assert ptx and ".local" not in ptx, f"{fn.__name__} sm_{cc} emitted .local in PTX"
+            pendings, (stack_bytes, spill_st, spill_ld) = _compile_and_check_ptxas(fn, const, opts, cc)
+            assert (stack_bytes, spill_st, spill_ld) == (0, 0, 0), (
+                f"{fn.__name__} sm_{cc}a spilled with opts={opts}: "
+                f"stack={stack_bytes}B spill_st={spill_st}B spill_ld={spill_ld}B"
+            )
+            if cc == 90:
+                assert all(p == 0 for p in pendings), (
+                    f"{fn.__name__} sm_90 TTGIR has non-zero warp_group_dot_wait pendings={pendings} with opts={opts}"
+                )
+
+    # Negative control: verify the SM90 TTGIR pendings check catches the pipelined wgmma register-A UB on (8, 2).
+    scan_const = base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}
+    bad_pendings, _ = _compile_and_check_ptxas(
+        mamba2_ssd._chunk_scan_fwd_kernel, scan_const, {"num_warps": 8, "num_stages": 2}, 90
+    )
+    assert any(p > 0 for p in bad_pendings), f"expected non-zero SM90 wgmma pendings at (8,2), got {bad_pendings}"
 
 
 def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):

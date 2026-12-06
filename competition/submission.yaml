@@ -34,7 +34,7 @@ partner_tracks: ["modal"]
 title: "Fused Triton Mamba-2 SSD chunk scan and strided grouped gated RMSNorm for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free Triton kernels (zero spills on B300 SM103 and H200 SM90) in halo/kernels/mamba2_ssd.py using exact native-dtype C@B^T and TF32 fp32-operand intermediate contractions, memoized canonical seq_idx document isolation (zero host sync on training rows), double-float fp32 decay differences, folded subtraction-free dA backward reductions, recomputed intra-chunk CB to cut activation memory, and strided input/gate reads, warmed at load with forked RNG."
+description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free zero-spill Triton kernels (verified on H200 SM90 device and offline sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2) in halo/kernels/mamba2_ssd.py using exact native-dtype C@B^T and TF32 fp32-operand intermediate contractions (num_stages=1 on scan_fwd and bwd_db for SM90 pendings=0), canonical seq_idx document isolation (zero host sync on training rows), double-float fp32 decay differences, folded subtraction-free dA backward reductions, recomputed intra-chunk CB to cut activation memory, and strided input/gate reads, warmed at load with forked RNG."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -161,7 +161,23 @@ agents:
   - {name: "Claude Code", model: "Claude Opus 5.5"}
   - {name: "Claude Code", model: "Claude Sonnet 5.5"}
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Disclosed precision differences vs eager fp32 base: (1) on CUDA bf16/fp16 inputs, raw C@B^T uses exact input dtype (bf16/fp16) with fp32 accumulation, while the 11 fp32-intermediate/gradient contractions (states, CB*L, decay-scaled x, dout, dCB, dcs) run in TF32 (input_precision='tf32', fp32 accumulation, preserving fp32 dynamic range so fp16 states cannot overflow); (2) _chunk_cumsum_bwd_kernel folds backward intra/off/state/D reductions in fp32, rounds ddt once at output, and accumulates dt_bias and dD in fp32 across chunks/documents (where base's packed path sums per-batch bf16 dD). On identical 4096-token release-shape bf16 inputs (H=64 and H=128, unpacked and packed, B300+H200), fused-vs-base relative L2 distance is 3.74e-4 to 5.52e-4 (out), 2.45e-4 to 7.48e-4 (dA), 1.11e-3 to 2.02e-3 (dx/dB/dC), and <= 3.93e-3 (ddt/dD/dbias). Zero register spills verified on B300 (SM103) and H200 (SM90); on 1x H200 (not a kit result: custom 14-layer script, one run per side), a 14-layer real-weights 25-step LoRA SFT loss gate at seq=4096 passed all three compare.py bars (step1 0.022%, max band 0.365%, mean 0.042%, 1.440x, 174.48 ms to 121.21 ms; seq=1024 unpacked: step1 0.008%, max band 2.07%, mean 0.419%, 1.127x, 78.50 ms to 69.63 ms). Pending 8x H200 compare.py sweep."
+notes: >-
+  Disclosed precision differences vs eager fp32 base: (1) on CUDA bf16/fp16 inputs, raw C@B^T uses exact input dtype
+  with fp32 accumulation while the 11 fp32-intermediate/gradient contractions run in TF32 (input_precision='tf32', fp32
+  accumulation, preserving fp32 dynamic range so fp16 states cannot overflow; _chunk_scan_fwd_kernel and _bwd_db_kernel
+  use num_stages=1 so SM90 TTGIR emits warp_group_dot_wait {pendings = 0}); (2) _chunk_cumsum_bwd_kernel folds backward
+  intra/off/state/D reductions in fp32 without subtraction, rounds ddt once at output, and accumulates dt_bias and dD
+  in fp32 across chunks and documents (where base's packed path sums per-batch bf16 dD). On identical 4096-token
+  release-shape bf16 inputs (H=64 and H=128, unpacked and packed) on H200, fused-vs-base relative L2 distance is
+  3.74e-4 to 5.52e-4 (out), 2.45e-4 to 6.14e-4 (dA; 7.48e-4 on B300 at 2825fee2), 1.11e-3 to 2.02e-3 (dx/dB/dC), and
+  <= 3.92e-3 (ddt/dD/dbias). Zero register spills verified across all 14 kernels on H200 SM90 device, offline
+  sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2; H200 replay stress passed 3.15e9 CTAs each on
+  _chunk_scan_fwd_kernel and _bwd_db_kernel with 0 mismatches (positive control at (4,2) failed with 148,715 bad
+  elements). On 1x H200 (not a kit result: custom 14-layer unpacked script against kernels-off path), a 25-step LoRA
+  SFT gate at seq=4096 passed all three compare.py bars (step1 0.022%, max band 0.358%, mean 0.022%, 1.440x, 173.69 ms
+  to 120.64 ms); at seq=1024 (two repeats per side), step1 is 0.008% at 1.14x to 1.32x while unmodified base-vs-base
+  repeat spread reaches 0.591% on loss_mean and 4.15% max band from stock FA3/MoE backward atomics (fused-vs-fused
+  0.190% / 2.23%). Pending 8x H200 compare.py sweep.
 limitations: "Scoped to Nemotron-H Mamba-2 mixers on CUDA bf16/fp16 (fp32 scan calls stay on the eager per-group path and log once on rank 0; causal_conv1d and MoE/attention layers are unchanged)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
