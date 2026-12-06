@@ -2,12 +2,13 @@
 """Single-GPU CUDA tests for Inkling 2 short-sequence CUDA graph capture:
 10-step bit-exact (0.0 diff) loss & LoRA grad parity vs eager at 1024x1 (position_ids=None and packed), 2048x1,
 4096x1, gradient_accumulation_steps=2, and two overlapping forwards before one backward under unmodified Halo
-reentrant gradient checkpointing + LigerRMSNorm + grouped-GEMM EP1, plus varying-shape non-capture and bounded
-peak memory (<= 15% + 64 MiB over eager on tiny models) for single and two-graph LRU caches."""
+reentrant gradient checkpointing + LigerRMSNorm + grouped-GEMM EP1, plus Warmup-2 sync-debug capture refusal,
+varying-shape non-capture, and bounded peak memory (<= 15% + 64 MiB single-graph, <= 50% + 128 MiB two-graph)."""
 
 from __future__ import annotations
 
 import copy
+import logging
 import os
 from unittest.mock import patch
 
@@ -180,7 +181,7 @@ def check_two_forwards_before_one_backward() -> None:
     assert state is not None and len(state.cache) == 1
     entry = next(iter(state.cache.values()))
     # Step 0 eager, step 1 capture+replay (1), step 2 first fwd replay (2) + second fwd eager, step 3 replay (3).
-    assert entry.replays == 3 and not entry.in_flight, f"unexpected state after overlapping fwd: {entry}"
+    assert entry.replays == 3 and not state.pending, f"unexpected state after overlapping fwd: {state}"
     _assert_bit_exact(
         f"two_fwds_one_bwd replays={entry.replays}",
         results["eager"][0],
@@ -188,6 +189,47 @@ def check_two_forwards_before_one_backward() -> None:
         results["eager"][1],
         results["graph"][1],
     )
+
+
+def check_sync_debug_capture_refusal() -> None:
+    """A host sync inside the model refuses cleanly on Warmup 2 before torch.cuda.graph, leaving RNG and pool intact."""
+    eager_model = _build_lora_loop_model(seed=55)
+    graph_model = copy.deepcopy(eager_model)
+    e_losses, e_grads = _run_training(eager_model, 1024, steps=3, grad_accum=1, packed=True, use_graph=False)
+
+    layer0 = graph_model.base_model.model.model.language_model.layers[0]
+    orig_forward = layer0.forward
+
+    def syncing_forward(hidden_states, *args, **kwargs):
+        _ = hidden_states.detach().sum().item()
+        return orig_forward(hidden_states, *args, **kwargs)
+
+    records: list[logging.LogRecord] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _ListHandler(level=logging.WARNING)
+    ig.logger.addHandler(handler)
+    try:
+        with patch.object(layer0, "forward", side_effect=syncing_forward):
+            g_losses, g_grads = _run_training(graph_model, 1024, steps=3, grad_accum=1, packed=True, use_graph=True)
+    finally:
+        ig.logger.removeHandler(handler)
+
+    state = getattr(graph_model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
+    assert state is not None and len(state.cache) == 0 and len(state.failed_keys) == 1 and state.captures == 1, (
+        f"expected clean refusal on Warmup 2, got {state}"
+    )
+    assert not state.pending and torch.cuda.get_sync_debug_mode() == 0
+    assert any(f"{ig.INKLING2_CUDA_GRAPH_ENV}=0" in r.getMessage() for r in records), (
+        f"expected refusal warning naming {ig.INKLING2_CUDA_GRAPH_ENV}=0"
+    )
+    # Confirm neither the default CUDA RNG generator nor the caching allocator was left in capture state.
+    _ = torch.randn(64, device=DEV).sum().item()
+    torch.cuda.empty_cache()
+    _assert_bit_exact("sync_debug_capture_refusal", e_losses, g_losses, e_grads, g_grads)
 
 
 def check_varying_shapes_never_capture() -> None:
@@ -232,7 +274,7 @@ def check_peak_memory_bounded() -> None:
         log(f"  seq={seq} peak alloc: eager={peaks['eager']:.1f} MiB, graph={peaks['graph']:.1f} MiB")
         assert peaks["graph"] <= peaks["eager"] * 1.15 + 64.0, f"seq={seq} unexpected graph memory spike: {peaks}"
 
-    # Two resident cached graphs (2048 + 4096 under MAX_CACHED_GRAPHS=2) stay bounded too.
+    # Two resident cached graphs (2048 + 4096 under MAX_CAPTURES_PER_BACKBONE=2) stay bounded too.
     torch.cuda.empty_cache()
     model = _build_lora_loop_model(seed=12)
     vocab = model.get_output_embeddings().weight.shape[0]
@@ -247,8 +289,8 @@ def check_peak_memory_bounded() -> None:
     state = getattr(model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
     assert state is not None and len(state.cache) == 2 and state.captures == 2
     two_peak = torch.cuda.max_memory_allocated() / 2**20
-    log(f"  two-graph LRU (2048+4096) peak alloc: {two_peak:.1f} MiB")
-    assert two_peak <= peaks["eager"] * 1.5 + 128.0, f"two-graph LRU memory spike: {two_peak:.1f} MiB"
+    log(f"  two-graph (2048+4096) peak alloc: {two_peak:.1f} MiB")
+    assert two_peak <= peaks["eager"] * 1.5 + 128.0, f"two-graph memory spike: {two_peak:.1f} MiB"
     del model
     torch.cuda.empty_cache()
 
@@ -282,6 +324,7 @@ def run(ctx) -> dict:
         checks, "parity_1024_grad_accum2", lambda: check_parity_over_steps(1024, steps=6, grad_accum=2, packed=True)
     )
     record_check(checks, "parity_two_forwards_one_backward", check_two_forwards_before_one_backward)
+    record_check(checks, "sync_debug_capture_refusal", check_sync_debug_capture_refusal)
     record_check(checks, "varying_shapes_never_capture", check_varying_shapes_never_capture)
     record_check(checks, "peak_memory_bounded", check_peak_memory_bounded)
     return {"checks": checks}

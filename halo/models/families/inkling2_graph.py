@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections import OrderedDict
 
 import torch
 import torch.nn as nn
@@ -14,47 +13,37 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, clear_row_masks
-from halo.models.moe.balancing import BALANCING_BIASES_ATTR, NATIVE_BALANCING_BIAS_ADOPTED_ATTR
-from halo.models.segment_markers import cached_positions_restart, set_positions_restart
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
+from halo.models.segment_markers import cached_positions_restart
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
 INKLING2_CUDA_GRAPH_ENV = "HALO_INKLING2_CUDA_GRAPH"
 MAX_GRAPH_TOKENS = 4096
-MAX_CACHED_GRAPHS = 2
-MAX_CAPTURES_PER_BACKBONE = 4
+# Each graph pins a private pool sized to its shape; later shapes and recaptures past this stay eager.
+MAX_CAPTURES_PER_BACKBONE = 2
 _GRAPH_STATE_ATTR = "_halo_inkling2_graph_state"
 
-_TEXT_CLASSES = (
-    inkling2_modeling.Inkling2TextModel,
-    inkling2_loop_modeling.Inkling2LoopTextModel,
-)
+_TEXT_CLASSES = (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)
 _COMPOSITE_OUT = {
     inkling2_modeling.Inkling2Model: inkling2_modeling.Inkling2ModelOutputWithPast,
     inkling2_loop_modeling.Inkling2LoopModel: inkling2_loop_modeling.Inkling2LoopModelOutputWithPast,
 }
-_FORBIDDEN_INPUTS = (
-    "inputs_embeds",
-    "cache",
-    "use_cache",
-    "pixel_values",
-    "image_grid_thw",
-    "mm_encoder_outputs",
-)
-_ALLOWED_NAMED = frozenset({"input_ids", "attention_mask", "position_ids", *_FORBIDDEN_INPUTS})
-_OUTPUT_CONTRACT = (
-    ("output_attentions", "output_attentions", False),
-    ("output_hidden_states", "output_hidden_states", False),
-    ("output_router_logits", "output_router_logits", False),
-    ("return_dict", "return_dict", True),
-)
-_OUTPUT_KEYS = frozenset(name for name, _, _ in _OUTPUT_CONTRACT)
+_FORBIDDEN_INPUTS = ("inputs_embeds", "cache", "pixel_values", "image_grid_thw", "mm_encoder_outputs")
+_ALLOWED_NAMED = frozenset({"input_ids", "attention_mask", "position_ids", "use_cache", *_FORBIDDEN_INPUTS})
+# The value each flag must take, from its argument or, when that is None, from the config.
+_REQUIRED_OUTPUT_FLAGS = {
+    "output_attentions": False,
+    "output_hidden_states": False,
+    "output_router_logits": False,
+    "return_dict": True,
+    "use_cache": False,
+}
 
 
 @dataclasses.dataclass(frozen=True)
 class _PreparedGraphCall:
-    composite: nn.Module | None
     text: nn.Module
     output_cls: type
     input_ids: torch.Tensor
@@ -63,46 +52,11 @@ class _PreparedGraphCall:
     restarts: bool
 
 
-@dataclasses.dataclass(frozen=True)
-class _ModuleSnapshot:
-    module: nn.Module
-    allow_input_req_grad: bool
-    num_children: int
-
-
-@dataclasses.dataclass(frozen=True)
-class _ParamSlot:
-    module: nn.Module
-    name: str
-    param: nn.Parameter
-    data_ptr: int
-    requires_grad: bool
-    frozen_version: int
-
-
-@dataclasses.dataclass(frozen=True)
-class _BufferSlot:
-    module: nn.Module
-    name: str
-    tensor: torch.Tensor
-    data_ptr: int
-
-
-@dataclasses.dataclass(frozen=True)
-class _BackbonePlan:
-    trainable: tuple[nn.Parameter, ...]
-    modules: tuple[_ModuleSnapshot, ...]
-    param_slots: tuple[_ParamSlot, ...]
-    buffer_slots: tuple[_BufferSlot, ...]
-
-
 @dataclasses.dataclass
 class _GraphEntry:
-    composite: nn.Module | None
+    modules: tuple[nn.Module, ...]
+    fingerprint: tuple
     trainable: tuple[nn.Parameter, ...]
-    modules: tuple[_ModuleSnapshot, ...]
-    param_slots: tuple[_ParamSlot, ...]
-    buffer_slots: tuple[_BufferSlot, ...]
     static_ids: torch.Tensor
     static_pos: torch.Tensor
     static_out: torch.Tensor
@@ -110,35 +64,32 @@ class _GraphEntry:
     static_grads: tuple[torch.Tensor, ...]
     fwd_graph: torch.cuda.CUDAGraph
     bwd_graph: torch.cuda.CUDAGraph
-    in_flight: bool = False
     replays: int = 0
 
 
 @dataclasses.dataclass
 class _GraphState:
     last_key: tuple | None = None
-    cache: OrderedDict[tuple, _GraphEntry] = dataclasses.field(default_factory=OrderedDict)
+    cache: dict[tuple, _GraphEntry] = dataclasses.field(default_factory=dict)
     failed_keys: set[tuple] = dataclasses.field(default_factory=set)
     captures: int = 0
+    pending: bool = False
 
 
-class _InFlightToken:
-    """Tracks one forward awaiting its backward; also releases on GC if the loss is discarded."""
+class _PendingBackward:
+    """Marks a replayed forward whose backward has not run; released by that backward or when autograd frees it."""
 
-    __slots__ = ("_active", "_entry")
-
-    def __init__(self, entry: _GraphEntry) -> None:
-        self._entry = entry
-        self._active = True
-        entry.in_flight = True
+    def __init__(self, state: _GraphState) -> None:
+        self.state = state
+        self.active = True
+        state.pending = True
 
     def release(self) -> None:
-        if self._active:
-            self._active = False
-            self._entry.in_flight = False
+        if self.active:
+            self.active = False
+            self.state.pending = False
 
-    def __del__(self) -> None:
-        self.release()
+    __del__ = release
 
 
 def uses_inkling2_cuda_graph() -> bool:
@@ -150,56 +101,69 @@ def _is_present(value: object) -> bool:
 
 
 def _is_plain_cuda_tensor(tensor: torch.Tensor | None, device: torch.device | None = None) -> bool:
-    if tensor is None or not tensor.is_cuda:
-        return False
-    if device is not None and tensor.device != device:
+    if tensor is None or not tensor.is_cuda or (device is not None and tensor.device != device):
         return False
     raw = tensor.data if type(tensor) is nn.Parameter else tensor
     return type(raw) is torch.Tensor
 
 
-def _has_module_hooks(module: nn.Module, *, allow_input_req_grad: bool = False) -> bool:
-    fwd_hooks = module._forward_hooks.values()
-    if allow_input_req_grad:
-        # PEFT + gradient checkpointing installs ``make_inputs_require_grads`` on embed_tokens; it only flips
-        # requires_grad on the embedding output and captures cleanly, while arbitrary hooks may carry host side effects.
-        has_fwd = any(getattr(hook, "__name__", "") != "make_inputs_require_grads" for hook in fwd_hooks)
-    else:
-        has_fwd = bool(fwd_hooks)
-    return bool(has_fwd or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks)
+def _has_module_hooks(module: nn.Module) -> bool:
+    # PEFT's make_inputs_require_grads only flips requires_grad on the embedding output, which the graphed output
+    # already carries; any other hook may have host side effects the replay would skip.
+    forward_hooks = module._forward_hooks
+    if forward_hooks and any(
+        getattr(h, "__name__", "") != "make_inputs_require_grads" for h in forward_hooks.values()
+    ):
+        return True
+    return bool(module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks)
 
 
-def _has_param_hooks(param: nn.Parameter) -> bool:
-    # Parameter hooks run on AccumulateGrad during capture warmup and replay, which would execute them twice.
-    return bool(param._backward_hooks or getattr(param, "_post_accumulate_grad_hooks", None))
+def _fingerprint(modules: tuple[nn.Module, ...]) -> tuple | None:
+    """What a graph bakes in: child identities, every parameter's and buffer's identity and address, and each frozen
+    parameter's version; returns ``None`` under any hook."""
+    parts: list = []
+    for module in modules:
+        if _has_module_hooks(module):
+            return None
+        # Child counts and identities catch both added/removed adapters and a child swapped for a new module.
+        parts.append(tuple(id(child) for child in module._modules.values()) if module._modules else ())
+        for param in module._parameters.values():
+            if param is None:
+                continue
+            # Parameter hooks would run once inside the captured backward and again on the outer AccumulateGrad.
+            if param._backward_hooks or param._post_accumulate_grad_hooks:
+                return None
+            # Optimizer steps bump trainable _version every step; frozen _version tracks host caches like _halo_proj_flipped.
+            frozen_version = None if param.requires_grad else param._version
+            parts.append((id(param), param.data_ptr(), param.requires_grad, frozen_version))
+        # Buffers check identity and address, not _version: in-place buffer updates (e.g. balancing bias) are read live.
+        for buf in module._buffers.values():
+            if buf is not None:
+                parts.append((id(buf), buf.data_ptr()))
+    return tuple(parts)
 
 
-def _outputs_match_graph_contract(backbone: nn.Module, text: nn.Module, kwargs: dict) -> bool:
-    if any(key not in _OUTPUT_KEYS for key in kwargs):
-        return False
-    configs = [cfg for cfg in (getattr(text, "config", None), getattr(backbone, "config", None)) if cfg is not None]
-    for key, config_attr, required in _OUTPUT_CONTRACT:
-        value = kwargs.get(key)
-        if value is None:
-            if any(bool(getattr(cfg, config_attr, required)) != required for cfg in configs):
-                return False
-        elif bool(value) != required:
-            return False
-    return True
-
-
-def _resolve_text_backbone(backbone: nn.Module) -> tuple[nn.Module | None, nn.Module, type] | None:
+def _find_text_backbone(backbone: nn.Module) -> tuple[nn.Module, type] | None:
     if isinstance(backbone, _TEXT_CLASSES):
-        return None, backbone, MoeModelOutputWithPast
+        return backbone, MoeModelOutputWithPast
     output_cls = _COMPOSITE_OUT.get(type(backbone))
-    if output_cls is None or _has_module_hooks(backbone):
-        return None
     text = getattr(backbone, "language_model", None)
-    if not isinstance(text, _TEXT_CLASSES):
+    if output_cls is None or _has_module_hooks(backbone) or not isinstance(text, _TEXT_CLASSES):
         return None
     if text.get_input_embeddings() is not backbone.get_input_embeddings():
         return None
-    return backbone, text, output_cls
+    return text, output_cls
+
+
+def _outputs_match_graph(configs: list, named: dict, kwargs: dict) -> bool:
+    if not set(kwargs).issubset(_REQUIRED_OUTPUT_FLAGS):
+        return False
+    for name, required in _REQUIRED_OUTPUT_FLAGS.items():
+        value = kwargs.get(name) if name in kwargs else named.get(name)
+        values = [getattr(cfg, name, required) for cfg in configs] if value is None else [value]
+        if any(bool(v) != required for v in values):
+            return False
+    return True
 
 
 def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict) -> _PreparedGraphCall | None:
@@ -209,35 +173,29 @@ def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict)
         return None
     autocast_enabled = torch.is_autocast_enabled("cuda")
     if autocast_enabled and torch.is_autocast_cache_enabled():
-        # PyTorch's autocast cast-cache tensors are freed on autocast exit and would dangle inside a captured graph.
+        # Autocast's cast cache is freed on autocast exit, so a graph would read freed casts.
         return None
-    if not set(named).issubset(_ALLOWED_NAMED):
+    if not set(named).issubset(_ALLOWED_NAMED) or any(_is_present(named.get(n)) for n in _FORBIDDEN_INPUTS):
         return None
-    if any(_is_present(named.get(name)) for name in _FORBIDDEN_INPUTS):
+    found = _find_text_backbone(backbone)
+    if found is None:
         return None
-    resolved = _resolve_text_backbone(backbone)
-    if resolved is None:
-        return None
-    composite, text, output_cls = resolved
-    if not _outputs_match_graph_contract(backbone, text, backbone_kwargs):
+    text, output_cls = found
+    configs = [cfg for cfg in (getattr(text, "config", None), getattr(backbone, "config", None)) if cfg is not None]
+    if not _outputs_match_graph(configs, named, backbone_kwargs):
         return None
     input_ids = named.get("input_ids")
-    if not _is_plain_cuda_tensor(input_ids) or input_ids.ndim != 2:
-        return None
-    if not (0 < input_ids.numel() <= MAX_GRAPH_TOKENS):
+    if not _is_plain_cuda_tensor(input_ids) or input_ids.ndim != 2 or not 0 < input_ids.numel() <= MAX_GRAPH_TOKENS:
         return None
     batch_size, seq_len = input_ids.shape
     attention_mask = named.get("attention_mask")
     if attention_mask is not None:
-        if not _is_plain_cuda_tensor(attention_mask, input_ids.device) or attention_mask.shape != (
-            batch_size,
-            seq_len,
-        ):
+        if not _is_plain_cuda_tensor(attention_mask, input_ids.device) or attention_mask.shape != input_ids.shape:
             return None
         if not bool(attention_mask.bool().all().item()):
             return None
     position_ids = named.get("position_ids")
-    pos_key: tuple[tuple[int, ...] | None, torch.dtype | None, bool] = (None, None, False)
+    pos_key: tuple = (None, None, False)
     restarts = False
     if position_ids is not None:
         if not _is_plain_cuda_tensor(position_ids, input_ids.device) or position_ids.ndim != 2:
@@ -250,226 +208,175 @@ def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict)
         pos_key = (tuple(position_ids.shape), position_ids.dtype, restarts)
     autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
     key = ((batch_size, seq_len), input_ids.dtype, pos_key, (autocast_enabled, autocast_dtype))
-    return _PreparedGraphCall(
-        composite=composite,
-        text=text,
-        output_cls=output_cls,
-        input_ids=input_ids,
-        position_ids=position_ids,
-        key=key,
-        restarts=restarts,
-    )
+    return _PreparedGraphCall(text, output_cls, input_ids, position_ids, key, restarts)
 
 
-def _find_backbone_plan(text: nn.Module, device: torch.device) -> _BackbonePlan | None:
+def _find_capture_plan(
+    text: nn.Module, device: torch.device
+) -> tuple[tuple[nn.Module, ...], tuple, tuple[nn.Parameter, ...]] | None:
     if getattr(getattr(text, "config", None), "_attn_implementation", None) != INKLING2_RELATIVE_FLEX:
         return None
-    embed = text.get_input_embeddings()
-    modules: list[_ModuleSnapshot] = []
-    param_slots: list[_ParamSlot] = []
-    buffer_slots: list[_BufferSlot] = []
-    trainable: list[nn.Parameter] = []
-    seen_params: set[int] = set()
-    for module in text.modules():
-        allow_input_req_grad = module is embed
-        if _has_module_hooks(module, allow_input_req_grad=allow_input_req_grad):
-            return None
+    modules = tuple(text.modules())
+    for module in modules:
         if isinstance(module, nn.Dropout) and module.p > 0.0:
             return None
-        if getattr(module, "ep_size", 1) != 1:
+        if getattr(module, "ep_size", 1) != 1 or (hasattr(module, "_use_grouped_mm") and not module._use_grouped_mm):
             return None
-        if hasattr(module, "_use_grouped_mm") and not module._use_grouped_mm:
-            return None
+        # Bias-update balancing counts expert loads inside forward, so the warm-up passes would count them again.
         if getattr(module, BALANCING_BIASES_ATTR, None) is not None:
-            # Bias-update balancing records expert counts inside forward; warmup passes would double-count them.
             return None
-        modules.append(_ModuleSnapshot(module, allow_input_req_grad, len(module._modules)))
-        for name, param in module._parameters.items():
-            if param is None:
-                continue
-            if not _is_plain_cuda_tensor(param, device) or not param.is_leaf or _has_param_hooks(param):
-                return None
-            param_slots.append(
-                _ParamSlot(
-                    module=module,
-                    name=name,
-                    param=param,
-                    data_ptr=param.data_ptr(),
-                    requires_grad=param.requires_grad,
-                    frozen_version=0 if param.requires_grad else param._version,
-                )
-            )
-            param_id = id(param)
-            if param.requires_grad and param_id not in seen_params:
-                seen_params.add(param_id)
-                trainable.append(param)
-        for name, buf in module._buffers.items():
-            if buf is None:
-                continue
-            if not _is_plain_cuda_tensor(buf, device):
-                return None
-            buffer_slots.append(_BufferSlot(module=module, name=name, tensor=buf, data_ptr=buf.data_ptr()))
-    if not trainable:
+        # Low-precision expert caches key on trainable weight _version, which replay would bake at step 0.
+        if getattr(module, "_lowp", None) is not None:
+            return None
+    params = tuple(text.parameters())
+    if not all(_is_plain_cuda_tensor(p, device) and p.is_leaf for p in params):
         return None
-    return _BackbonePlan(
-        trainable=tuple(trainable),
-        modules=tuple(modules),
-        param_slots=tuple(param_slots),
-        buffer_slots=tuple(buffer_slots),
-    )
+    if not all(_is_plain_cuda_tensor(b, device) for b in text.buffers()):
+        return None
+    trainable = tuple(p for p in params if p.requires_grad)
+    fingerprint = _fingerprint(modules)
+    if not trainable or fingerprint is None:
+        return None
+    return modules, fingerprint, trainable
 
 
-def _entry_valid(entry: _GraphEntry) -> bool:
-    if entry.composite is not None and _has_module_hooks(entry.composite):
-        return False
-    for snap in entry.modules:
-        mod = snap.module
-        if _has_module_hooks(mod, allow_input_req_grad=snap.allow_input_req_grad):
-            return False
-        if len(mod._modules) != snap.num_children:
-            return False
-        if BALANCING_BIASES_ATTR in mod.__dict__ or NATIVE_BALANCING_BIAS_ADOPTED_ATTR in mod.__dict__:
-            return False
-    for slot in entry.param_slots:
-        param = slot.param
-        if slot.module._parameters.get(slot.name) is not param:
-            return False
-        if param.data_ptr() != slot.data_ptr or param.requires_grad != slot.requires_grad:
-            return False
-        if not slot.requires_grad and param._version != slot.frozen_version:
-            return False
-        if _has_param_hooks(param):
-            return False
-    for bslot in entry.buffer_slots:
-        if bslot.module._buffers.get(bslot.name) is not bslot.tensor or bslot.tensor.data_ptr() != bslot.data_ptr:
-            return False
-    return True
-
-
-def _reset_entry(entry: _GraphEntry) -> None:
-    entry.fwd_graph.reset()
-    entry.bwd_graph.reset()
-
-
-def _build_static_pos(input_ids: torch.Tensor, position_ids: torch.Tensor | None, restarts: bool) -> torch.Tensor:
+def _build_static_pos(input_ids: torch.Tensor, position_ids: torch.Tensor | None) -> torch.Tensor:
     if position_ids is not None:
         static_pos = position_ids.clone()
     else:
         static_pos = torch.arange(input_ids.shape[1], device=input_ids.device, dtype=torch.long).unsqueeze(0)
-    # Pre-seed the restart cache so short convolutions never run positions_restart()'s host sync during capture.
-    set_positions_restart(static_pos, restarts)
+    # Warm the restart cache before capture so short convolutions never run positions_restart()'s host sync inside it.
+    cached_positions_restart(static_pos)
     return static_pos
 
 
 class _GraphedBackbone(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, entry: _GraphEntry, input_ids: torch.Tensor, position_ids: torch.Tensor | None, *trainable):
-        # ``*trainable`` is passed solely so autograd marks the output requires_grad and routes backward here.
+    def forward(ctx, state: _GraphState, entry: _GraphEntry, input_ids, position_ids, *trainable):
+        # ``*trainable`` only makes the output require grad so autograd calls backward; gradients reach p.grad there.
         entry.static_ids.copy_(input_ids)
         if position_ids is not None:
             entry.static_pos.copy_(position_ids)
-        token = _InFlightToken(entry)
-        try:
-            entry.fwd_graph.replay()
-        except BaseException:
-            token.release()
-            raise
+        entry.fwd_graph.replay()
         entry.replays += 1
         ctx.entry = entry
-        ctx.token = token
-        # Clone because the next forward replay overwrites entry.static_out in place.
+        ctx.pending = _PendingBackward(state)
+        # The next replay overwrites static_out in place.
         return entry.static_out.clone()
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.pending.active:
+            raise RuntimeError(
+                "Inkling 2 CUDA graph backward cannot run more than once per forward (retain_graph=True is "
+                f"unsupported); rerun with {INKLING2_CUDA_GRAPH_ENV}=0."
+            )
+        if torch.is_grad_enabled():
+            ctx.pending.release()
+            raise RuntimeError(
+                "Inkling 2 CUDA graph backward does not support higher-order gradients (create_graph=True); "
+                f"rerun with {INKLING2_CUDA_GRAPH_ENV}=0."
+            )
         entry: _GraphEntry = ctx.entry
         try:
             entry.static_grad_out.copy_(grad_out)
-            # Seed static_grads with live p.grad before replay so AccumulateGrad inside bwd_graph
-            # accumulates each looped-layer contribution in the exact same order as eager.
-            dst_existing: list[torch.Tensor] = []
-            src_existing: list[torch.Tensor] = []
-            zero_targets: list[torch.Tensor] = []
-            none_pairs: list[tuple[nn.Parameter, torch.Tensor]] = []
-            for param, static_grad in zip(entry.trainable, entry.static_grads, strict=True):
-                if param.grad is None:
-                    zero_targets.append(static_grad)
-                    none_pairs.append((param, static_grad))
-                else:
-                    dst_existing.append(static_grad)
-                    src_existing.append(param.grad)
-            if src_existing:
-                torch._foreach_copy_(dst_existing, src_existing)
-            if zero_targets:
-                torch._foreach_zero_(zero_targets)
+            # Seed the static grads with the live p.grad so the captured AccumulateGrad adds each looped-layer
+            # contribution in eager's order, then write the sums back.
+            pairs = list(zip(entry.trainable, entry.static_grads, strict=True))
+            held = [(static, param.grad) for param, static in pairs if param.grad is not None]
+            fresh = [(param, static) for param, static in pairs if param.grad is None]
+            if held:
+                torch._foreach_copy_([static for static, _ in held], [grad for _, grad in held])
+            if fresh:
+                torch._foreach_zero_([static for _, static in fresh])
             entry.bwd_graph.replay()
-            if src_existing:
-                torch._foreach_copy_(src_existing, dst_existing)
-            for param, static_grad in none_pairs:
-                # Clone because the next backward replay overwrites static_grad in place.
-                param.grad = static_grad.clone()
+            if held:
+                torch._foreach_copy_([grad for _, grad in held], [static for static, _ in held])
+            for param, static in fresh:
+                param.grad = static.clone()  # the next replay overwrites static
         finally:
-            ctx.token.release()
-        return (None, None, None, *(None for _ in entry.trainable))
+            ctx.pending.release()
+        return (None,) * (4 + len(entry.trainable))
 
 
-def _capture_entry(prepared: _PreparedGraphCall, plan: _BackbonePlan) -> _GraphEntry:
+def _capture_entry(
+    prepared: _PreparedGraphCall, modules: tuple, fingerprint: tuple, trainable: tuple[nn.Parameter, ...]
+) -> _GraphEntry | None:
     device = prepared.input_ids.device
     orig_stream = torch.cuda.current_stream(device)
-    saved_grads = [param.grad for param in plan.trainable]
+    saved_grads = [param.grad for param in trainable]
     static_ids = prepared.input_ids.clone()
-    static_pos = _build_static_pos(prepared.input_ids, prepared.position_ids, prepared.restarts)
-    static_grads = tuple(torch.zeros_like(param) for param in plan.trainable)
+    static_pos = _build_static_pos(prepared.input_ids, prepared.position_ids)
+    static_grads = tuple(torch.zeros_like(param) for param in trainable)
     side_stream = torch.cuda.Stream(device=device)
-    static_grad_out: torch.Tensor | None = None
+
+    def forward_text() -> torch.Tensor:
+        # A cached row mask would freeze one document layout; clearing it keeps build_row_mask on the GPU in the graph.
+        clear_row_masks(static_pos)
+        out = prepared.text(input_ids=static_ids, attention_mask=None, position_ids=static_pos, use_cache=False)
+        return out.last_hidden_state
+
     try:
         side_stream.wait_stream(orig_stream)
-        with torch.cuda.stream(side_stream):
-            # Point p.grad at static_grads so captured AccumulateGrad kernels add directly into graph-owned buffers.
-            for param, static_grad in zip(plan.trainable, static_grads, strict=True):
-                param.grad = static_grad
-            for _ in range(2):
-                # Clear cached row masks before every forward so build_row_mask runs on GPU inside the graph.
-                clear_row_masks(static_pos)
-                warm_out = prepared.text(
-                    input_ids=static_ids,
-                    attention_mask=None,
-                    position_ids=static_pos,
-                    use_cache=False,
-                ).last_hidden_state
-                if static_grad_out is None:
-                    static_grad_out = torch.zeros_like(warm_out)
-                torch._foreach_zero_(static_grads)
+        try:
+            with torch.cuda.stream(side_stream):
+                # The captured AccumulateGrad kernels then add into graph-owned buffers.
+                for param, static_grad in zip(trainable, static_grads, strict=True):
+                    param.grad = static_grad
+                warm_out = forward_text()
+                static_grad_out = torch.zeros_like(warm_out)
                 warm_out.backward(static_grad_out)
                 del warm_out
-        orig_stream.wait_stream(side_stream)
-        assert static_grad_out is not None
-        clear_row_masks(static_pos)
+                # Probe the second warm-up under sync errors so any host sync refuses cleanly before capture starts:
+                # catching a failure inside torch.cuda.graph in torch 2.11 leaks the pool and wedges the CUDA RNG.
+                prev_sync_mode = torch.cuda.get_sync_debug_mode()
+                try:
+                    torch.cuda.set_sync_debug_mode("error")
+                    warm_out = forward_text()
+                    warm_out.backward(static_grad_out)
+                    del warm_out
+                except torch.OutOfMemoryError:
+                    raise
+                except RuntimeError as exc:
+                    logger.warning(
+                        "Inkling 2 CUDA graph capture refused for shape=%s restarts=%s: %s. "
+                        "Staying eager; set %s=0 to disable graph capture.",
+                        tuple(prepared.input_ids.shape),
+                        prepared.restarts,
+                        exc,
+                        INKLING2_CUDA_GRAPH_ENV,
+                    )
+                    return None
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_sync_mode)
+        finally:
+            # Drain side_stream before an early exit can free static buffers while warm-up kernels still run.
+            orig_stream.wait_stream(side_stream)
         pool = torch.cuda.graphs.graph_pool_handle()
         fwd_graph = torch.cuda.CUDAGraph()
         bwd_graph = torch.cuda.CUDAGraph()
-        # thread_local keeps DataLoader pin-memory host allocations on background threads from invalidating capture.
-        with torch.cuda.graph(fwd_graph, pool=pool, stream=side_stream, capture_error_mode="thread_local"):
-            static_out = prepared.text(
-                input_ids=static_ids,
-                attention_mask=None,
-                position_ids=static_pos,
-                use_cache=False,
-            ).last_hidden_state
-        with torch.cuda.graph(bwd_graph, pool=pool, stream=side_stream, capture_error_mode="thread_local"):
-            static_out.backward(static_grad_out)
+        # thread_local: the DataLoader pin-memory thread's host allocations must not invalidate the capture.
+        try:
+            with torch.cuda.graph(fwd_graph, pool=pool, stream=side_stream, capture_error_mode="thread_local"):
+                static_out = forward_text()
+            with torch.cuda.graph(bwd_graph, pool=pool, stream=side_stream, capture_error_mode="thread_local"):
+                static_out.backward(static_grad_out)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Inkling 2 CUDA graph capture failed for shape={tuple(prepared.input_ids.shape)} "
+                f"restarts={prepared.restarts}; continuing eager is unsafe after an aborted capture. "
+                f"Rerun with {INKLING2_CUDA_GRAPH_ENV}=0 to disable graph capture."
+            ) from exc
         clear_row_masks(static_pos)
     finally:
-        # torch.cuda.graph.__exit__ may leave side_stream current if capture_end raises on an invalid capture.
+        # graph.__exit__ leaves side_stream current when capture_end raises on an invalidated capture.
         torch.cuda.set_stream(orig_stream)
-        for param, saved_grad in zip(plan.trainable, saved_grads, strict=True):
+        for param, saved_grad in zip(trainable, saved_grads, strict=True):
             param.grad = saved_grad
     return _GraphEntry(
-        composite=prepared.composite,
-        trainable=plan.trainable,
-        modules=plan.modules,
-        param_slots=plan.param_slots,
-        buffer_slots=plan.buffer_slots,
+        modules=modules,
+        fingerprint=fingerprint,
+        trainable=trainable,
         static_ids=static_ids,
         static_pos=static_pos,
         static_out=static_out,
@@ -478,14 +385,6 @@ def _capture_entry(prepared: _PreparedGraphCall, plan: _BackbonePlan) -> _GraphE
         fwd_graph=fwd_graph,
         bwd_graph=bwd_graph,
     )
-
-
-def _evict_oldest_idle(cache: OrderedDict[tuple, _GraphEntry]) -> bool:
-    for key, entry in list(cache.items()):
-        if not entry.in_flight:
-            _reset_entry(cache.pop(key))
-            return True
-    return False
 
 
 def run_graphed_backbone(backbone: nn.Module, named: dict, backbone_kwargs: dict):
@@ -499,52 +398,34 @@ def run_graphed_backbone(backbone: nn.Module, named: dict, backbone_kwargs: dict
     if state is None:
         state = _GraphState()
         setattr(backbone, _GRAPH_STATE_ATTR, state)
+    if state.pending:
+        # A replay or capture would overwrite activations a pending backward still reads.
+        return None
     key = prepared.key
     entry = state.cache.get(key)
-    if entry is not None:
-        if entry.in_flight:
-            # Never overwrite saved activations or evict an entry whose backward has not run yet.
+    if entry is None or _fingerprint(entry.modules) != entry.fingerprint:
+        # A stale entry's graphs free with it (CUDAGraph's destructor resets).
+        state.cache.pop(key, None)
+        repeated = state.last_key == key
+        state.last_key = key
+        if not repeated or key in state.failed_keys or state.captures >= MAX_CAPTURES_PER_BACKBONE:
             return None
-        if _entry_valid(entry):
-            state.cache.move_to_end(key)
-            state.last_key = key
-            hidden = _GraphedBackbone.apply(entry, prepared.input_ids, prepared.position_ids, *entry.trainable)
-            return prepared.output_cls(last_hidden_state=hidden)
-        _reset_entry(state.cache.pop(key))
-    if key in state.failed_keys or state.captures >= MAX_CAPTURES_PER_BACKBONE:
-        state.last_key = key
-        return None
-    if state.last_key != key:
-        state.last_key = key
-        return None
-    if len(state.cache) >= MAX_CACHED_GRAPHS and all(cached.in_flight for cached in state.cache.values()):
-        return None
-    plan = _find_backbone_plan(prepared.text, prepared.input_ids.device)
-    if plan is None:
-        state.last_key = None
-        return None
-    if len(state.cache) >= MAX_CACHED_GRAPHS and not _evict_oldest_idle(state.cache):
-        return None
-    state.captures += 1
-    try:
-        entry = _capture_entry(prepared, plan)
-    except RuntimeError as exc:
-        logger.warning(
-            "Inkling 2 CUDA graph capture failed for shape=%s restarts=%s: %s. "
-            "Falling back to eager; set %s=0 to disable graph capture.",
+        plan = _find_capture_plan(prepared.text, prepared.input_ids.device)
+        if plan is None:
+            state.failed_keys.add(key)
+            return None
+        state.captures += 1
+        entry = _capture_entry(prepared, *plan)
+        if entry is None:
+            state.failed_keys.add(key)
+            return None
+        state.cache[key] = entry
+        logger.info(
+            "Captured Inkling 2 CUDA graph for shape=%s restarts=%s (%d trainable tensors)",
             tuple(prepared.input_ids.shape),
             prepared.restarts,
-            exc,
-            INKLING2_CUDA_GRAPH_ENV,
+            len(entry.trainable),
         )
-        state.failed_keys.add(key)
-        return None
-    state.cache[key] = entry
-    logger.info(
-        "Captured Inkling 2 CUDA graph for shape=%s restarts=%s (%d trainable tensors)",
-        tuple(prepared.input_ids.shape),
-        prepared.restarts,
-        len(entry.trainable),
-    )
-    hidden = _GraphedBackbone.apply(entry, prepared.input_ids, prepared.position_ids, *entry.trainable)
+    state.last_key = key
+    hidden = _GraphedBackbone.apply(state, entry, prepared.input_ids, prepared.position_ids, *entry.trainable)
     return prepared.output_cls(last_hidden_state=hidden)

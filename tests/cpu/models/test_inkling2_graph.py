@@ -1,8 +1,10 @@
 #!/usr/bin/env python
-"""CPU tests for Inkling 2 short-sequence CUDA graph gating, invalidation, in-flight guard, and fallback."""
+"""CPU tests for Inkling 2 short-sequence CUDA graph gating, invalidation, pending guard, autograd raises, and refusal."""
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import logging
 
 import pytest
@@ -23,7 +25,6 @@ from tests.common.inkling2 import tiny_inkling2_loop_config
 class _FakeGraph:
     def __init__(self, on_replay=None) -> None:
         self.replays = 0
-        self.reset_calls = 0
         self._on_replay = on_replay
 
     def replay(self) -> None:
@@ -31,26 +32,23 @@ class _FakeGraph:
         if self._on_replay is not None:
             self._on_replay()
 
-    def reset(self) -> None:
-        self.reset_calls += 1
 
-
-def _fake_entry(prepared: ig._PreparedGraphCall, plan: ig._BackbonePlan) -> ig._GraphEntry:
+def _fake_entry(
+    prepared: ig._PreparedGraphCall, modules: tuple, fingerprint: tuple, trainable: tuple[nn.Parameter, ...]
+) -> ig._GraphEntry:
     batch_size, seq_len = prepared.input_ids.shape
-    static_grads = tuple(torch.zeros_like(param) for param in plan.trainable)
+    static_grads = tuple(torch.zeros_like(param) for param in trainable)
 
     def _fake_bwd() -> None:
         for static_grad in static_grads:
             static_grad.add_(1.0)
 
     return ig._GraphEntry(
-        composite=prepared.composite,
-        trainable=plan.trainable,
-        modules=plan.modules,
-        param_slots=plan.param_slots,
-        buffer_slots=plan.buffer_slots,
+        modules=modules,
+        fingerprint=fingerprint,
+        trainable=trainable,
         static_ids=prepared.input_ids.clone(),
-        static_pos=ig._build_static_pos(prepared.input_ids, prepared.position_ids, prepared.restarts),
+        static_pos=ig._build_static_pos(prepared.input_ids, prepared.position_ids),
         static_out=torch.zeros(batch_size, seq_len, 8),
         static_grad_out=torch.zeros(batch_size, seq_len, 8),
         static_grads=static_grads,
@@ -84,6 +82,13 @@ def _named(batch_size: int, seq_len: int, **overrides) -> dict:
     }
     base.update(overrides)
     return base
+
+
+def _step(backbone: nn.Module, seq: int = 64):
+    out = ig.run_graphed_backbone(backbone, _named(1, seq), {})
+    if out is not None:
+        out.last_hidden_state.sum().backward()
+    return out
 
 
 def test_env_toggle_and_call_gates(monkeypatch):
@@ -135,7 +140,7 @@ def test_env_toggle_and_call_gates(monkeypatch):
     assert prepared is not None and prepared.key[-1] == (True, torch.bfloat16)
     monkeypatch.setattr(torch, "is_autocast_enabled", lambda *_a, **_kw: False)
 
-    # Config-level output flags when kwargs are None or omitted must be refused.
+    # Config-level output flags (including use_cache) when kwargs are None or omitted must be refused.
     text_cfg = backbone.language_model.config
     text_cfg.output_hidden_states = True
     assert ig._prepare_graph_call(backbone, _named(1, 64), {}) is None
@@ -149,6 +154,14 @@ def test_env_toggle_and_call_gates(monkeypatch):
     assert ig._prepare_graph_call(backbone, _named(1, 64), {}) is None
     text_cfg.return_dict = True
 
+    text_cfg.use_cache = True
+    backbone.config.use_cache = False
+    assert ig._prepare_graph_call(backbone, _named(1, 64, use_cache=True), {}) is None
+    assert ig._prepare_graph_call(backbone, _named(1, 64, use_cache=None), {}) is None
+    assert ig._prepare_graph_call(backbone, _named(1, 64, use_cache=False), {}) is not None
+    text_cfg.use_cache = False
+    assert ig._prepare_graph_call(backbone, _named(1, 64, use_cache=None), {}) is not None
+
     # Composite-wrapper hooks and mismatched input embeddings are refused.
     hook = backbone.register_forward_hook(lambda _m, _i, out: out)
     assert ig._prepare_graph_call(backbone, _named(1, 64), {}) is None
@@ -157,236 +170,327 @@ def test_env_toggle_and_call_gates(monkeypatch):
     assert ig._prepare_graph_call(backbone, _named(1, 64), {}) is None
 
 
-def test_backbone_plan_gates(monkeypatch):
+def test_capture_plan_gates(monkeypatch):
     model = _tiny_composite()
-    backbone = model.model
-    text = backbone.language_model
+    text = model.model.language_model
     dev = torch.device("cpu")
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
 
-    assert ig._find_backbone_plan(text, dev) is not None
+    assert ig._find_capture_plan(text, dev) is not None
 
-    # Dropout p > 0, ep_size != 1, non-grouped-mm, and live bias-update balancing are refused.
+    # Dropout p > 0, ep_size != 1, non-grouped-mm, live balancing, and low-precision expert compute are refused.
     text.add_module("_test_drop", nn.Dropout(p=0.1))
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     del text._modules["_test_drop"]
 
     text.layers[0].ep_size = 2
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     del text.layers[0].ep_size
 
     text.layers[0]._use_grouped_mm = False
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     del text.layers[0]._use_grouped_mm
 
     setattr(text.layers[0], BALANCING_BIASES_ATTR, torch.zeros(4))
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     delattr(text.layers[0], BALANCING_BIASES_ATTR)
 
-    # PEFT/GC's make_inputs_require_grads hook on embed_tokens is allowed; any other module or param hook is refused.
+    text.layers[0]._lowp = object()
+    assert ig._find_capture_plan(text, dev) is None
+    del text.layers[0]._lowp
+
+    # PEFT/GC's make_inputs_require_grads hook is allowed; any other module or param hook is refused.
     model.enable_input_require_grads()
-    assert ig._find_backbone_plan(text, dev) is not None
+    assert ig._find_capture_plan(text, dev) is not None
 
     h_emb = text.get_input_embeddings().register_forward_hook(lambda _m, _i, out: out)
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     h_emb.remove()
 
     h_layer = text.layers[0].register_forward_hook(lambda _m, _i, out: out)
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     h_layer.remove()
 
     trainable = text.layers[0].self_attn.q_proj.linear.weight
     h_param = trainable.register_hook(lambda grad: grad * 0.5)
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     h_param.remove()
 
     h_post = trainable.register_post_accumulate_grad_hook(lambda _p: None)
-    assert ig._find_backbone_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) is None
     h_post.remove()
-    assert ig._find_backbone_plan(text, dev) is not None
+    assert ig._find_capture_plan(text, dev) is not None
 
 
-def test_in_flight_two_forwards_before_backward_and_grad_accum(monkeypatch):
+def test_pending_guard_gc_release_grad_accum_and_autograd_raises(monkeypatch):
     model = _tiny_composite()
     backbone = model.model
     trainable = backbone.language_model.layers[0].self_attn.q_proj.linear.weight
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     monkeypatch.setattr(ig, "get_global_world_size", lambda: 1)
-    monkeypatch.setattr(ig, "_capture_entry", _fake_entry)
+    captures: list[tuple[int, int]] = []
 
-    # Capture shape (1, 64) on 2nd consecutive forward and finish its backward.
+    def fake_capture(prepared, *plan):
+        captures.append(tuple(prepared.input_ids.shape))
+        return _fake_entry(prepared, *plan)
+
+    monkeypatch.setattr(ig, "_capture_entry", fake_capture)
+
     assert ig.run_graphed_backbone(backbone, _named(1, 64), {}) is None
     out1 = ig.run_graphed_backbone(backbone, _named(1, 64), {})
     assert isinstance(out1, Inkling2LoopModelOutputWithPast)
     state = getattr(backbone, ig._GRAPH_STATE_ATTR)
     entry = next(iter(state.cache.values()))
-    assert entry.in_flight is True
-    assert entry.replays == 1
+    assert state.pending is True and entry.replays == 1
 
-    # Second forward of the same shape before backward must fall back to eager without replaying or resetting.
+    # Any forward (same or other shape) while backward is pending stays eager and neither replays nor captures.
     assert ig.run_graphed_backbone(backbone, _named(1, 64), {}) is None
-    assert entry.replays == 1
-    assert entry.fwd_graph.reset_calls == 0
-
-    # Capturing 2 other shapes while (1, 64) is in flight must never evict or reset (1, 64).
     assert ig.run_graphed_backbone(backbone, _named(1, 128), {}) is None
-    out_128 = ig.run_graphed_backbone(backbone, _named(1, 128), {})
-    assert out_128 is not None
-    assert len(state.cache) == 2
-    assert ig.run_graphed_backbone(backbone, _named(1, 192), {}) is None
-    # Both cached entries (64 and 128) are in flight, so (1, 192) stays eager and neither is evicted.
-    assert ig.run_graphed_backbone(backbone, _named(1, 192), {}) is None
-    assert entry.fwd_graph.reset_calls == 0
+    assert ig.run_graphed_backbone(backbone, _named(1, 128), {}) is None
+    assert entry.replays == 1 and captures == [(1, 64)]
 
-    # Running backward on out1 populates trainable.grad and clears in_flight.
+    # First backward populates trainable.grad and clears pending; next step accumulates through static_grads.
     trainable.grad = None
     out1.last_hidden_state.sum().backward()
-    assert entry.in_flight is False
-    assert entry.bwd_graph.replays == 1
+    assert state.pending is False and entry.bwd_graph.replays == 1
     assert trainable.grad is not None and torch.all(trainable.grad == 1.0)
-    out_128.last_hidden_state.sum().backward()
+    assert _step(backbone) is not None
+    assert torch.all(trainable.grad == 2.0) and entry.replays == 2 and entry.bwd_graph.replays == 2
 
-    # Gradient accumulation into an existing p.grad adds in-place via static_grads without overwriting prior grad.
-    out2 = ig.run_graphed_backbone(backbone, _named(1, 64), {})
-    assert out2 is not None and entry.replays == 2
-    out2.last_hidden_state.sum().backward()
-    assert torch.all(trainable.grad == 3.0)
+    # Dropping a graphed output without running backward releases pending on GC.
+    dropped = ig.run_graphed_backbone(backbone, _named(1, 64), {})
+    assert dropped is not None and state.pending is True
+    del dropped
+    assert state.pending is False
+
+    # retain_graph=True: second backward through one forward raises naming HALO_INKLING2_CUDA_GRAPH=0 without replay.
+    retained = ig.run_graphed_backbone(backbone, _named(1, 64), {})
+    assert retained is not None
+    loss_retained = retained.last_hidden_state.sum()
+    loss_retained.backward(retain_graph=True)
+    bwd_before = entry.bwd_graph.replays
+    with pytest.raises(RuntimeError, match=f"{ig.INKLING2_CUDA_GRAPH_ENV}=0"):
+        loss_retained.backward()
+    assert entry.bwd_graph.replays == bwd_before and state.pending is False
+
+    # create_graph=True raises naming HALO_INKLING2_CUDA_GRAPH=0 without replay and releases pending.
+    higher_order = ig.run_graphed_backbone(backbone, _named(1, 64), {})
+    assert higher_order is not None and state.pending is True
+    with pytest.raises(RuntimeError, match=f"{ig.INKLING2_CUDA_GRAPH_ENV}=0"):
+        higher_order.last_hidden_state.sum().backward(create_graph=True)
+    assert entry.bwd_graph.replays == bwd_before and state.pending is False
 
 
-def test_invalidation_for_param_swaps_frozen_writes_and_param_hooks(monkeypatch):
+def test_invalidation_for_mutations_child_swap_and_hooks(monkeypatch):
     model = _tiny_composite()
     backbone = model.model
     text = backbone.language_model
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     monkeypatch.setattr(ig, "get_global_world_size", lambda: 1)
-
-    captures: list[int] = []
-
-    def fake_capture(prepared, plan):
-        captures.append(len(plan.trainable))
-        return _fake_entry(prepared, plan)
-
-    monkeypatch.setattr(ig, "_capture_entry", fake_capture)
     monkeypatch.setattr(ig, "MAX_CAPTURES_PER_BACKBONE", 10)
+    captures: list[int] = []
+    walks = 0
+    real_plan = ig._find_capture_plan
 
-    def step():
-        out = ig.run_graphed_backbone(backbone, _named(1, 64), {})
-        if out is not None:
-            out.last_hidden_state.sum().backward()
-        return out
+    def counting_plan(mod, dev):
+        nonlocal walks
+        walks += 1
+        return real_plan(mod, dev)
 
-    assert step() is None
-    assert step() is not None and len(captures) == 1
-    assert step() is not None and len(captures) == 1  # cache hit
+    def fake_capture(prepared, *plan):
+        captures.append(len(plan[2]))
+        return _fake_entry(prepared, *plan)
 
-    # 1) Same-length trainable swap (PEFT set_adapter): must recapture instead of crashing in Tensor.__eq__.
+    monkeypatch.setattr(ig, "_find_capture_plan", counting_plan)
+    monkeypatch.setattr(ig, "_capture_entry", fake_capture)
+
+    assert _step(backbone) is None
+    assert _step(backbone) is not None and len(captures) == 1
+    assert _step(backbone) is not None and len(captures) == 1
+
+    # 1) Same-length trainable swap (PEFT set_adapter): recaptures without Tensor.__eq__.
     q_w = text.layers[0].self_attn.q_proj.linear.weight
     k_w = text.layers[0].self_attn.k_proj.linear.weight
     q_w.requires_grad_(False)
     k_w.requires_grad_(True)
-    assert step() is not None and len(captures) == 2
+    assert _step(backbone) is not None and len(captures) == 2
 
-    # 2) Rebinding a frozen parameter's storage (p.data = ...) must trigger recapture.
+    # 2) Storage rebind (p.data = ...), frozen in-place write, and Parameter replacement.
     q_w.data = q_w.data.clone()
-    assert step() is not None and len(captures) == 3
-
-    # 3) In-place mutation of a frozen parameter (bumps _version, e.g. load_state_dict) must trigger recapture.
+    assert _step(backbone) is not None and len(captures) == 3
     q_w.add_(0.0)
-    assert step() is not None and len(captures) == 4
-
-    # 4) Replacing a Parameter object on a module (load_state_dict(assign=True)) must trigger recapture.
+    assert _step(backbone) is not None and len(captures) == 4
     text.layers[0].self_attn.q_proj.linear._parameters["weight"] = nn.Parameter(
         q_w.detach().clone(), requires_grad=False
     )
-    assert step() is not None and len(captures) == 5
+    assert _step(backbone) is not None and len(captures) == 5
 
-    # 5) Adding a parameter hook after capture invalidates the entry and refuses recapture.
+    # 3) Added/removed child module AND replacing a child module with one of the same count.
+    text.layers[0].add_module("_extra", nn.Linear(2, 2).requires_grad_(False))
+    assert _step(backbone) is not None and len(captures) == 6
+    del text.layers[0]._modules["_extra"]
+    assert _step(backbone) is not None and len(captures) == 7
+    text.layers[1] = copy.deepcopy(text.layers[1])
+    assert _step(backbone) is not None and len(captures) == 8
+
+    # 4) Allowed PEFT/GC hook keeps hitting the cache.
+    model.enable_input_require_grads()
+    assert _step(backbone) is not None and len(captures) == 8
+
+    # 5) Post-capture param hook invalidates and marks the key failed so later calls stop walking the tree.
+    walks_before_hook = walks
     hook = k_w.register_hook(lambda grad: grad * 0.5)
-    assert step() is None and len(captures) == 5
+    assert _step(backbone) is None and len(captures) == 8 and walks == walks_before_hook + 1
+    assert _step(backbone) is None and walks == walks_before_hook + 1
     hook.remove()
 
 
-def test_consecutive_repeat_lru_capture_cap_and_error_fallback(monkeypatch, caplog):
+def test_miss_path_cap_refusal_and_fatal_capture_error(monkeypatch, caplog):
     model = _tiny_composite()
     backbone = model.model
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     monkeypatch.setattr(ig, "get_global_world_size", lambda: 1)
 
     captured: list[tuple[int, int]] = []
-    plan_walks = 0
-    real_find_plan = ig._find_backbone_plan
+    walks = 0
+    real_plan = ig._find_capture_plan
 
-    def counting_plan(text, device):
-        nonlocal plan_walks
-        plan_walks += 1
-        return real_find_plan(text, device)
+    def counting_plan(mod, dev):
+        nonlocal walks
+        walks += 1
+        return real_plan(mod, dev)
 
-    def fake_capture(prepared, plan):
+    def fake_capture(prepared, *plan):
         captured.append(tuple(prepared.input_ids.shape))
-        return _fake_entry(prepared, plan)
+        return _fake_entry(prepared, *plan)
 
-    monkeypatch.setattr(ig, "_find_backbone_plan", counting_plan)
+    monkeypatch.setattr(ig, "_find_capture_plan", counting_plan)
     monkeypatch.setattr(ig, "_capture_entry", fake_capture)
     caplog.set_level(logging.INFO, logger=ig.logger.name)
 
-    # Varying lengths never capture and never pay the module/param eligibility walk.
-    for seq in (32, 48, 64, 32, 80, 48):
-        assert ig.run_graphed_backbone(backbone, _named(1, seq), {}) is None
-    assert captured == []
-    assert plan_walks == 0
+    # Varying shapes never capture and never walk the module tree.
+    for seq in (32, 48, 64, 32, 80):
+        assert _step(backbone, seq) is None
+    assert captured == [] and walks == 0
 
-    def step(seq: int):
-        out = ig.run_graphed_backbone(backbone, _named(1, seq), {})
-        if out is not None:
-            out.last_hidden_state.sum().backward()
-        return out
-
-    # Two consecutive (1, 64) calls with position_ids=None capture on 2nd (arange static_pos, restarts=False).
-    assert step(64) is None
-    out2 = step(64)
-    assert isinstance(out2, Inkling2LoopModelOutputWithPast)
-    assert captured == [(1, 64)]
-    assert plan_walks == 1
+    # Two consecutive (1, 64) calls capture with arange static_pos (restarts=False); cap of 2 keeps 64 & 128 resident.
+    assert _step(backbone, 64) is None and _step(backbone, 64) is not None
     state = getattr(backbone, ig._GRAPH_STATE_ATTR)
     entry_64 = next(iter(state.cache.values()))
     assert torch.equal(entry_64.static_pos, torch.arange(64, dtype=torch.long).unsqueeze(0))
     assert cached_positions_restart(entry_64.static_pos) is False
     assert any("Captured Inkling 2 CUDA graph" in r.message for r in caplog.records)
+    assert _step(backbone, 128) is None and _step(backbone, 128) is not None
+    assert _step(backbone, 192) is None and _step(backbone, 192) is None
+    assert _step(backbone, 64) is not None and _step(backbone, 128) is not None
+    assert captured == [(1, 64), (1, 128)] and walks == 2 and len(state.cache) == ig.MAX_CAPTURES_PER_BACKBONE
 
-    # Cache hit does not walk the backbone again.
-    assert step(64) is not None
-    assert plan_walks == 1
-    assert entry_64.replays == 2
+    # Static plan refusal records the key in failed_keys so repeated calls walk once, not every other step.
+    model_ineligible = _tiny_composite()
+    model_ineligible.model.language_model.add_module("_drop", nn.Dropout(0.1))
+    walks_before = walks
+    for _ in range(5):
+        assert _step(model_ineligible.model, 64) is None
+    assert walks == walks_before + 1
 
-    # Capture 2nd shape (1, 128), then 3rd shape (1, 192) -> LRU evicts (1, 64) and resets its graphs.
-    assert step(128) is None and step(128) is not None
-    assert len(state.cache) == 2
-    assert step(192) is None and step(192) is not None
-    assert len(state.cache) == ig.MAX_CACHED_GRAPHS
-    assert entry_64.fwd_graph.reset_calls == 1 and entry_64.bwd_graph.reset_calls == 1
+    # Capture refusal (_capture_entry returns None) records failed_keys and stays eager without retrying.
+    model_refused = _tiny_composite()
+    refusal_calls = 0
 
-    # Capture thrash cap: after MAX_CAPTURES_PER_BACKBONE (4), new shapes stay eager.
-    assert step(256) is None and step(256) is not None
-    assert state.captures == ig.MAX_CAPTURES_PER_BACKBONE
-    assert step(320) is None and step(320) is None
-    assert len(captured) == ig.MAX_CAPTURES_PER_BACKBONE
+    def refuse_capture(*_a):
+        nonlocal refusal_calls
+        refusal_calls += 1
+        return None
 
-    # Capture RuntimeError warns once naming the env-var remedy, marks key failed, and stays eager.
-    model2 = _tiny_composite()
-    backbone2 = model2.model
+    monkeypatch.setattr(ig, "_capture_entry", refuse_capture)
+    for _ in range(4):
+        assert _step(model_refused.model, 256) is None
+    assert refusal_calls == 1
 
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("synthetic capture failure")
+    # Fatal capture error inside _capture_entry propagates out of run_graphed_backbone rather than falling back.
+    model_fatal = _tiny_composite()
 
-    monkeypatch.setattr(ig, "_capture_entry", boom)
-    caplog.clear()
+    def fatal_capture(*_a):
+        raise RuntimeError(f"aborted capture; {ig.INKLING2_CUDA_GRAPH_ENV}=0")
+
+    monkeypatch.setattr(ig, "_capture_entry", fatal_capture)
+    assert _step(model_fatal.model, 256) is None
+    with pytest.raises(RuntimeError, match=f"{ig.INKLING2_CUDA_GRAPH_ENV}=0"):
+        _step(model_fatal.model, 256)
+
+
+def test_capture_entry_sync_debug_refusal_and_fatal_graph_error(monkeypatch, caplog):
+    """Exercise _capture_entry's Warmup-2 sync-debug refusal and fatal torch.cuda.graph error on CPU with mocks."""
+
+    class _FakeStream:
+        def __init__(self, device=None) -> None:
+            self.waited: list[_FakeStream] = []
+
+        def wait_stream(self, other) -> None:
+            self.waited.append(other)
+
+    class _DummyText(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4, 4))
+            self.calls = 0
+
+        def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+            self.calls += 1
+            if sync_state["mode"] == "error" and fail_mode["on_sync"]:
+                raise RuntimeError("called a synchronizing CUDA operation")
+            hidden = input_ids.float().unsqueeze(-1).expand(-1, -1, 4) @ self.w
+            return type("Out", (), {"last_hidden_state": hidden})()
+
+    orig_stream = _FakeStream()
+    set_streams: list[_FakeStream] = []
+    sync_state = {"mode": 0, "history": []}
+    fail_mode = {"on_sync": True, "graph_entered": False}
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: orig_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: _FakeStream(device))
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda s: set_streams.append(s))
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: sync_state["mode"])
+
+    def _set_sync(mode):
+        sync_state["mode"] = mode
+        sync_state["history"].append(mode)
+
+    monkeypatch.setattr(torch.cuda, "set_sync_debug_mode", _set_sync)
+
+    @contextlib.contextmanager
+    def _fake_graph_ctx(*_a, **_kw):
+        fail_mode["graph_entered"] = True
+        raise RuntimeError("cudaErrorStreamCaptureInvalidated")
+        yield
+
+    monkeypatch.setattr(torch.cuda, "graph", _fake_graph_ctx)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda.graphs, "graph_pool_handle", lambda: (0, 1))
+
+    # 1) Warmup 2 sync raises under sync_debug_mode("error") -> refuses cleanly before torch.cuda.graph, drains stream.
+    text = _DummyText()
+    saved_grad = torch.full_like(text.w, 7.0)
+    text.w.grad = saved_grad
+    ids = torch.zeros(1, 8, dtype=torch.long)
+    prepared = ig._PreparedGraphCall(text, Inkling2LoopModelOutputWithPast, ids, None, ("k",), False)
     caplog.set_level(logging.WARNING, logger=ig.logger.name)
-    assert ig.run_graphed_backbone(backbone2, _named(1, 256), {}) is None
-    assert ig.run_graphed_backbone(backbone2, _named(1, 256), {}) is None
-    assert ig.run_graphed_backbone(backbone2, _named(1, 256), {}) is None
-    warnings = [r.message for r in caplog.records if "CUDA graph capture failed" in r.message]
-    assert len(warnings) == 1
-    assert f"{ig.INKLING2_CUDA_GRAPH_ENV}=0" in warnings[0]
+    entry = ig._capture_entry(prepared, (text,), ("fp",), (text.w,))
+    assert entry is None
+    assert fail_mode["graph_entered"] is False
+    assert sync_state["mode"] == 0 and sync_state["history"] == ["error", 0]
+    assert len(orig_stream.waited) == 1 and set_streams == [orig_stream]
+    assert text.w.grad is saved_grad
+    assert any(f"{ig.INKLING2_CUDA_GRAPH_ENV}=0" in r.message for r in caplog.records)
+
+    # 2) Sync-clean warmups enter torch.cuda.graph; error there is fatal and restores stream + grad.
+    fail_mode["on_sync"] = False
+    set_streams.clear()
+    with pytest.raises(RuntimeError, match=f"{ig.INKLING2_CUDA_GRAPH_ENV}=0"):
+        ig._capture_entry(prepared, (text,), ("fp",), (text.w,))
+    assert fail_mode["graph_entered"] is True
+    assert set_streams == [orig_stream] and text.w.grad is saved_grad
 
 
 if __name__ == "__main__":

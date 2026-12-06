@@ -61,6 +61,9 @@ GDN_SEGMENT_AWARE_BACKENDS = (
     ("fla>=0.2.2", is_flash_linear_attention_available),
 )
 
+# Set on a forward's ``position_ids`` so repeated checks across layers reuse one host sync.
+_POSITIONS_RESTART_ATTR = "_halo_positions_restart"
+
 
 @dataclass(frozen=True)
 class SegmentMarkers:
@@ -223,18 +226,9 @@ def flattened_document_positions(attention_mask: torch.Tensor) -> torch.Tensor:
     return (attention_mask.cumsum(dim=1) - 1)[attention_mask.bool()].unsqueeze(0)
 
 
-# Set on a forward's ``position_ids`` so repeated checks across layers reuse one host sync.
-_POSITIONS_RESTART_ATTR = "_halo_positions_restart"
-
-
 def positions_restart(position_ids: torch.Tensor) -> bool:
     """transformers' own test for a packed row (``_is_packed_sequence``), where its flash path goes varlen."""
     return bool((position_ids[..., 1:] == 0).any())
-
-
-def set_positions_restart(position_ids: torch.Tensor, restarts: bool) -> None:
-    """Record whether ``position_ids`` restarts so later layers skip ``positions_restart``'s host sync."""
-    setattr(position_ids, _POSITIONS_RESTART_ATTR, restarts)
 
 
 def cached_positions_restart(position_ids: torch.Tensor) -> bool:
@@ -242,7 +236,7 @@ def cached_positions_restart(position_ids: torch.Tensor) -> bool:
     restarts = getattr(position_ids, _POSITIONS_RESTART_ATTR, None)
     if restarts is None:
         restarts = positions_restart(position_ids)
-        set_positions_restart(position_ids, restarts)
+        setattr(position_ids, _POSITIONS_RESTART_ATTR, restarts)
     return restarts
 
 
