@@ -56,11 +56,12 @@ def test_the_launch_key_check_fails_its_negative_control():
     assert findings and all(finding.startswith("_forward_kernel: ['S']") for finding in findings), findings
 
 
-def _inputs(heads=16, kv_heads=2, seq=8, head_dim=512, dtype=torch.bfloat16, kv_seq=None):
+def _inputs(batch=1, heads=16, kv_heads=2, seq=8, head_dim=512, dtype=torch.bfloat16, kv_seq=None):
+    k_seq = seq if kv_seq is None else kv_seq
     return (
-        torch.zeros(1, heads, seq, head_dim, dtype=dtype),
-        torch.zeros(1, kv_heads, kv_seq or seq, head_dim, dtype=dtype),
-        torch.zeros(1, kv_heads, kv_seq or seq, head_dim, dtype=dtype),
+        torch.zeros(batch, heads, seq, head_dim, dtype=dtype),
+        torch.zeros(batch, kv_heads, k_seq, head_dim, dtype=dtype),
+        torch.zeros(batch, kv_heads, k_seq, head_dim, dtype=dtype),
     )
 
 
@@ -84,8 +85,23 @@ def on_cuda(monkeypatch):
         (_inputs(head_dim=384), False),
         (_inputs(heads=6, kv_heads=4), False),
         (_inputs(kv_seq=4), False),
+        (_inputs(batch=0), False),
+        (_inputs(kv_heads=0), False),
+        (_inputs(seq=0), False),
     ],
-    ids=["gemma4", "one_kv_head", "fp16", "fp32", "head_dim_256", "head_dim_384", "ungrouped", "unequal_lengths"],
+    ids=[
+        "gemma4",
+        "one_kv_head",
+        "fp16",
+        "fp32",
+        "head_dim_256",
+        "head_dim_384",
+        "ungrouped",
+        "unequal_lengths",
+        "empty_batch",
+        "empty_kv",
+        "empty_seq",
+    ],
 )
 def test_supports_names_what_the_kernel_runs(on_cuda, inputs, supported):
     assert supports_wide_head_attention(*inputs) is supported
@@ -119,8 +135,11 @@ def test_supports_refuses_cpu_tensors():
         (_inputs(kv_seq=4), "one length"),
         (_inputs(head_dim=256), "head width 512"),
         (_inputs(heads=6, kv_heads=4), "6 query heads do not group over 4 KV heads"),
+        (_inputs(batch=0), "non-empty"),
+        (_inputs(kv_heads=0), "non-empty"),
+        (_inputs(seq=0), "non-empty"),
     ],
-    ids=["unequal_lengths", "head_dim_256", "ungrouped"],
+    ids=["unequal_lengths", "head_dim_256", "ungrouped", "empty_batch", "empty_kv", "empty_seq"],
 )
 def test_shapes_the_kernel_does_not_take_raise(inputs, message):
     with pytest.raises(ValueError, match=message):

@@ -200,9 +200,10 @@ def test_sm103_kernels_fit_shared_memory_tmem_and_zero_spills_at_gemma4_width():
 
 
 def _inputs(batch=1, heads=16, kv_heads=8, seq=32, head_dim=256, dtype=torch.bfloat16, kv_seq=None):
+    k_seq = seq if kv_seq is None else kv_seq
     return tuple(
         torch.zeros(batch, nh, s, head_dim, dtype=dtype)
-        for nh, s in ((heads, seq), (kv_heads, kv_seq or seq), (kv_heads, kv_seq or seq))
+        for nh, s in ((heads, seq), (kv_heads, k_seq), (kv_heads, k_seq))
     )
 
 
@@ -228,8 +229,26 @@ def on_cuda(monkeypatch):
         (_inputs(heads=6, kv_heads=4), 1024, False),
         (_inputs(kv_seq=16), 1024, False),
         (_inputs(), 0, False),
+        (_inputs(batch=0), 1024, False),
+        (_inputs(kv_heads=0), 1024, False),
+        (_inputs(seq=0), 1024, False),
     ],
-    ids=["gemma4_256", "d128", "d64", "batch4", "fp16", "fp32", "d512", "d96", "ungrouped", "unequal", "zero_window"],
+    ids=[
+        "gemma4_256",
+        "d128",
+        "d64",
+        "batch4",
+        "fp16",
+        "fp32",
+        "d512",
+        "d96",
+        "ungrouped",
+        "unequal",
+        "zero_window",
+        "empty_batch",
+        "empty_kv",
+        "empty_seq",
+    ],
 )
 def test_supports_names_what_sliding_window_runs(on_cuda, inputs, window, supported):
     assert supports_sliding_window_attention(*inputs, window) is supported
@@ -253,6 +272,9 @@ def test_supports_refuses_non_sm100_subclasses_and_cpu(monkeypatch):
         (_inputs(head_dim=512), 1024, "head width"),
         (_inputs(kv_seq=16), 1024, "one length"),
         (_inputs(heads=6, kv_heads=4), 1024, "do not group"),
+        (_inputs(batch=0), 1024, "non-empty"),
+        (_inputs(kv_heads=0), 1024, "non-empty"),
+        (_inputs(seq=0), 1024, "non-empty"),
     ],
 )
 def test_unsupported_shapes_raise(inputs, window, message):

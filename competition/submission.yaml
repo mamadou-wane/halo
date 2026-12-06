@@ -34,7 +34,7 @@ partner_tracks: []
 title: "SM100/103 TMA head_dim-512 global & sliding attention, fused proportional RoPE, atomic-free router, and chunked Liger FLCE for Gemma 4"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Gemma 4 26B-A4B's sdpa_flex_sliding attention path on Blackwell (SM100/103) — where base runs sliding layers on FlexAttention past the 1,024-token window and dense-masked mem-efficient SDPA at it, and head_dim=512 global layers on fp32-softmax matmul attention while saved scores fit 2 GiB per layer and SM80 Cutlass mem-efficient SDPA past 2 GiB — with transposed-TMEM warp-specialized TMA Triton kernels, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables chunked Liger FusedLinearCrossEntropy."
+description: "Replaces Gemma 4 26B-A4B's sdpa_flex_sliding attention path on Blackwell SM100/103 (where base runs sliding layers on FlexAttention past the 1,024-token window and dense-masked mem-efficient SDPA at it, and head_dim=512 global layers on fp32-softmax matmul attention while saved scores fit 2 GiB per layer and SM80 Cutlass mem-efficient SDPA past 2 GiB) with transposed-TMEM warp-specialized TMA Triton kernels, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables chunked Liger FusedLinearCrossEntropy."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

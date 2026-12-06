@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-At base (`db5cca3f`), Gemma 4 26B-A4B's `sdpa_flex_sliding` path ran sliding layers with `head_dim=256` on compiled FlexAttention past the 1,024-token window and on memory-efficient SDPA with a dense mask at it. Its `head_dim=512` global layers ran matmul attention with an fp32 softmax while saved scores fit 2 GiB per layer (`1024x16`, `2048x1`, `4096x1`). Past 2 GiB (`2048x8`, `4096x5`, `8192`, `16384x1`), global layers fell back to PyTorch's SM80 Cutlass memory-efficient SDPA. QK-norm/proportional-RoPE, the MoE router, and the logit head also ran unfused or unchunked paths. On Blackwell (`SM100`/`SM103`), we replaced global and sliding attention with TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`). We also added CUDA Triton kernels for QK-norm/proportional-RoPE and atomic-free MoE routing (`gemma4_rope.py`, `gemma4_router.py`) and enabled chunked Liger fused linear cross-entropy.
+At base (`db5cca3f`), Gemma 4 26B-A4B's `sdpa_flex_sliding` path ran sliding layers with `head_dim=256` on compiled FlexAttention past the 1,024-token window and on memory-efficient SDPA with a dense mask at it. Its `head_dim=512` global layers ran matmul attention with an fp32 softmax while saved scores fit 2 GiB per layer (`1024x1`, `1024x16`, `2048x1`, `4096x1`). Past 2 GiB (`2048x8`, `4096x5`, `8192`, `16384x1`), global layers fell back to PyTorch's SM80 Cutlass memory-efficient SDPA. QK-norm/proportional-RoPE, the MoE router, and the logit head also ran unfused or unchunked paths. On Blackwell (`SM100`/`SM103`), we replaced global and sliding attention with TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`). We also added CUDA Triton kernels for QK-norm/proportional-RoPE and atomic-free MoE routing (`gemma4_rope.py`, `gemma4_router.py`) and enabled chunked Liger fused linear cross-entropy.
 
 ### Differences from base
 
@@ -41,7 +41,7 @@ python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --
 
 ## Limits
 
-Wide-head `head_dim=512` and sliding-window TMA attention target Blackwell `SM100`/`SM103` bf16 causal training. They fall back to base's `sdpa_flex_sliding` dispatch — matmul attention, FlexAttention, or memory-efficient SDPA — on Hopper `SM90`, on masked or packed global rows, on sliding rows that are not one unpadded causal window, under `use_deterministic_algorithms` for wide-head only, or with `HALO_WIDE_HEAD_ATTN=0` or `HALO_SLIDING_WINDOW_ATTN=0`. Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA. At `1024x16`, stochastic rounding in base's `AdamWBF16` causes any bf16 rounding change to move step-2 loss and can trip step-2 `loss_band` alone.
+Wide-head `head_dim=512` and sliding-window TMA attention target Blackwell `SM100`/`SM103` bf16 causal training. They fall back to base's `sdpa_flex_sliding` dispatch (matmul attention, FlexAttention, or memory-efficient SDPA) on Hopper `SM90`, on masked or packed global rows, on sliding rows that are not one unpadded causal window, under `use_deterministic_algorithms` for wide-head only, or with `HALO_WIDE_HEAD_ATTN=0` or `HALO_SLIDING_WINDOW_ATTN=0`. Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA. At `1024x16`, stochastic rounding in base's `AdamWBF16` causes any bf16 rounding change to move step-2 loss and can trip step-2 `loss_band` alone.
 
 ## Acknowledgment
 

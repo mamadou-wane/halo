@@ -18,6 +18,7 @@ from halo.kernels.sliding_window_attention import (
     warm_sliding_window_attention,
 )
 from halo.models.attention import sdpa_flex_sliding
+from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG
@@ -28,7 +29,7 @@ HEADS, KV_HEADS, HEAD_DIM, WINDOW, SEQ, SCALE = 16, 8, 256, 1024, 2048, 1.0
 FP64_REL_TOL, SDPA_ERROR_RATIO, MODEL_ERROR_RATIO, MODEL_ERROR_FLOOR = 2e-2, 2.0, 2.0, 1e-3
 LAUNCH_LENGTHS = (1, 37, 333, 1024, 2048, 2049)
 LAUNCH_VARIANTS = ((2, 1024, SCALE), (1, 32, HEAD_DIM**-0.5), (1, 1024, 1))
-TIMED_POINTS = ((1024, 1), (1024, 16), (2048, 1), (2048, 8), (4096, 1), (4096, 4), (8192, 1), (8192, 2), (16384, 1))
+TIMED_POINTS = ((1024, 1), (1024, 16), (2048, 1), (2048, 8), (4096, 1), (4096, 5), (8192, 1), (8192, 2), (16384, 1))
 KERNELS = (
     kernels._sliding_forward_kernel, kernels._sliding_delta_kernel,
     kernels._sliding_dv_kernel, kernels._sliding_dk_kernel, kernels._sliding_dq_kernel,
@@ -243,6 +244,7 @@ def _milliseconds(step, repeats: int = 5) -> float:
 
 
 def report_timings():
+    patch_sdpa_for_wide_heads()
     module = causal_attention(HEADS, KV_HEADS, HEAD_DIM, scaling=SCALE, sliding_window=WINDOW)
     for seq, batch in TIMED_POINTS:
         try:

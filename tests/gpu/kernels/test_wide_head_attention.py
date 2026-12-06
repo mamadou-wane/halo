@@ -19,6 +19,7 @@ from halo.kernels.wide_head_attention import (
     wide_head_attention,
 )
 from halo.models.attention import sdpa_flex_sliding
+from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG
@@ -29,7 +30,7 @@ HEADS, KV_HEADS, HEAD_DIM, SEQ, SCALE = 16, 2, 512, 2048, 1.0
 FP64_REL_TOL, SDPA_ERROR_RATIO, MODEL_ERROR_RATIO, MODEL_ERROR_FLOOR = 2e-2, 2.0, 2.0, 1e-3
 LAUNCH_LENGTHS = (1, 37, 333, 2048, 2049, 4100)
 LAUNCH_VARIANTS = ((2, SCALE), (1, HEAD_DIM**-0.5), (1, 1))
-TIMED_LENGTHS = (2048, 8192, 16384)
+TIMED_POINTS = ((1024, 1), (1024, 16), (2048, 1), (2048, 8), (4096, 1), (4096, 5), (8192, 1), (8192, 2), (16384, 1))
 KERNELS = (kernels._forward_kernel, kernels._delta_kernel, kernels._dv_kernel, kernels._dkdq_kernel)
 
 _probe = [torch.zeros(1, h, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) for h in (HEADS, KV_HEADS, KV_HEADS)]
@@ -213,10 +214,11 @@ def _milliseconds(step, repeats: int = 5) -> float:
 
 
 def _print_timings() -> None:
+    patch_sdpa_for_wide_heads()
     module = causal_attention(HEADS, KV_HEADS, HEAD_DIM, scaling=SCALE)
-    for seq in TIMED_LENGTHS:
+    for seq, batch in TIMED_POINTS:
         try:
-            q, k, v, upstream = _gemma4_inputs(seq)
+            q, k, v, upstream = _gemma4_inputs(seq, batch=batch)
             ins = [t.detach().clone().requires_grad_() for t in (q, k, v)]
             row = []
             for knob in ("1", "0"):
@@ -228,9 +230,11 @@ def _print_timings() -> None:
                             ].backward(upstream.transpose(1, 2))
                         )
                     )
-            log(f"  timing {seq} tokens: forward + backward {row[0]:.2f} ms on the kernel, {row[1]:.2f} ms before")
+            log(
+                f"  timing {seq:5d}x{batch:<2d}: forward + backward {row[0]:.2f} ms on the kernel, {row[1]:.2f} ms before ({row[1] / row[0]:.2f}x)"
+            )
         except Exception as error:
-            log(f"  timing {seq} tokens: not measured ({type(error).__name__}: {error})")
+            log(f"  timing {seq:5d}x{batch:<2d}: not measured ({type(error).__name__}: {error})")
         finally:
             torch.cuda.empty_cache()
 
