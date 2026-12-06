@@ -117,6 +117,9 @@ def test_env_toggle_and_call_gates(monkeypatch):
     pad_mask = torch.ones(1, 64, dtype=torch.long)
     pad_mask[0, -1] = 0
     assert ig._prepare_graph_call(backbone, _named(1, 64, attention_mask=pad_mask), {}) is None
+    nonbinary_mask = torch.ones(1, 64, dtype=torch.long)
+    nonbinary_mask[0, 32:] = 2
+    assert ig._prepare_graph_call(backbone, _named(1, 64, attention_mask=nonbinary_mask), {}) is None
     assert (
         ig._prepare_graph_call(backbone, _named(1, 64, attention_mask=torch.ones(1, 64, dtype=torch.long)), {})
         is not None
@@ -288,7 +291,7 @@ def test_invalidation_for_mutations_child_swap_and_hooks(monkeypatch):
     text = backbone.language_model
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     monkeypatch.setattr(ig, "get_global_world_size", lambda: 1)
-    monkeypatch.setattr(ig, "MAX_CAPTURES_PER_BACKBONE", 10)
+    monkeypatch.setattr(ig, "MAX_CAPTURES_PER_BACKBONE", 12)
     captures: list[int] = []
     walks = 0
     real_plan = ig._find_capture_plan
@@ -305,18 +308,29 @@ def test_invalidation_for_mutations_child_swap_and_hooks(monkeypatch):
     monkeypatch.setattr(ig, "_find_capture_plan", counting_plan)
     monkeypatch.setattr(ig, "_capture_entry", fake_capture)
 
+    sync_events: list[tuple[str, int]] = []
+
+    class _SyncStream:
+        def synchronize(self) -> None:
+            state = getattr(backbone, ig._GRAPH_STATE_ATTR)
+            sync_events.append(("sync", len(state.cache)))
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: _SyncStream())
+
     assert _step(backbone) is None
     assert _step(backbone) is not None and len(captures) == 1
     assert _step(backbone) is not None and len(captures) == 1
+    assert sync_events == []
 
-    # 1) Same-length trainable swap (PEFT set_adapter): recaptures without Tensor.__eq__.
+    # 1) Same-length trainable swap (PEFT set_adapter): syncs caller stream before popping stale entry, then recaptures.
     q_w = text.layers[0].self_attn.q_proj.linear.weight
     k_w = text.layers[0].self_attn.k_proj.linear.weight
     q_w.requires_grad_(False)
     k_w.requires_grad_(True)
     assert _step(backbone) is not None and len(captures) == 2
+    assert sync_events == [("sync", 1)]
 
-    # 2) Storage rebind (p.data = ...), frozen in-place write, and Parameter replacement.
+    # 2) Storage rebind (p.data = ...), frozen in-place write, Parameter replacement, and PEFT merge_adapter().
     q_w.data = q_w.data.clone()
     assert _step(backbone) is not None and len(captures) == 3
     q_w.add_(0.0)
@@ -325,23 +339,29 @@ def test_invalidation_for_mutations_child_swap_and_hooks(monkeypatch):
         q_w.detach().clone(), requires_grad=False
     )
     assert _step(backbone) is not None and len(captures) == 5
+    text.layers[0].self_attn.q_proj.merged_adapters = ["default"]
+    assert _step(backbone) is not None and len(captures) == 6
+    text.layers[0].self_attn.q_proj.merged_adapters = []
+    assert _step(backbone) is not None and len(captures) == 7
 
     # 3) Added/removed child module AND replacing a child module with one of the same count.
     text.layers[0].add_module("_extra", nn.Linear(2, 2).requires_grad_(False))
-    assert _step(backbone) is not None and len(captures) == 6
+    assert _step(backbone) is not None and len(captures) == 8
     del text.layers[0]._modules["_extra"]
-    assert _step(backbone) is not None and len(captures) == 7
+    assert _step(backbone) is not None and len(captures) == 9
     text.layers[1] = copy.deepcopy(text.layers[1])
-    assert _step(backbone) is not None and len(captures) == 8
+    assert _step(backbone) is not None and len(captures) == 10
 
-    # 4) Allowed PEFT/GC hook keeps hitting the cache.
+    # 4) Allowed PEFT/GC hook keeps hitting the cache without syncing.
+    syncs_before_allowed = len(sync_events)
     model.enable_input_require_grads()
-    assert _step(backbone) is not None and len(captures) == 8
+    assert _step(backbone) is not None and len(captures) == 10 and len(sync_events) == syncs_before_allowed
 
-    # 5) Post-capture param hook invalidates and marks the key failed so later calls stop walking the tree.
+    # 5) Post-capture param hook invalidates (syncing before pop) and marks key failed so later calls stop walking.
     walks_before_hook = walks
     hook = k_w.register_hook(lambda grad: grad * 0.5)
-    assert _step(backbone) is None and len(captures) == 8 and walks == walks_before_hook + 1
+    assert _step(backbone) is None and len(captures) == 10 and walks == walks_before_hook + 1
+    assert len(sync_events) == syncs_before_allowed + 1
     assert _step(backbone) is None and walks == walks_before_hook + 1
     hook.remove()
 

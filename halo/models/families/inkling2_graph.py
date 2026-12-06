@@ -125,8 +125,8 @@ def _fingerprint(modules: tuple[nn.Module, ...]) -> tuple | None:
     for module in modules:
         if _has_module_hooks(module):
             return None
-        # Child counts and identities catch both added/removed adapters and a child swapped for a new module.
-        parts.append(tuple(module._modules.values()))
+        # Child counts/identities catch added/removed/swapped modules; merged_adapters catches PEFT merge() via .data.
+        parts.append((tuple(module._modules.values()), tuple(getattr(module, "merged_adapters", ()))))
         for param in module._parameters.values():
             if param is None:
                 continue
@@ -192,7 +192,7 @@ def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict)
     if attention_mask is not None:
         if not _is_plain_cuda_tensor(attention_mask, input_ids.device) or attention_mask.shape != input_ids.shape:
             return None
-        if not bool(attention_mask.bool().all().item()):
+        if not bool((attention_mask == 1).all().item()):
             return None
     position_ids = named.get("position_ids")
     pos_key: tuple = (None, None, False)
@@ -421,6 +421,9 @@ def run_graphed_backbone(backbone: nn.Module, named: dict, backbone_kwargs: dict
     key = prepared.key
     entry = state.cache.get(key)
     if entry is None or _fingerprint(entry.modules) != entry.fingerprint:
+        if entry is not None:
+            # Wait for any async replay on the caller's stream before dropping a cached entry's private graph pool.
+            torch.cuda.current_stream(entry.static_ids.device).synchronize()
         # A stale entry's graphs free with it (CUDAGraph's destructor resets).
         state.cache.pop(key, None)
         repeated = state.last_key == key
