@@ -92,9 +92,9 @@ the default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
-- **An Inkling 2 single-GPU run fails during graph capture or uses unsupported custom autograd calls:**
-  set `HALO_INKLING2_CUDA_GRAPH=0` to keep short-sequence (`B*S <= 4096`) Inkling 2
-  text backbones on eager execution ([Inkling 2](../agent-docs/models/inkling2.md#inkling-2-mini) ↗).
+- **An Inkling 2 single-GPU run that raises naming `HALO_INKLING2_CUDA_GRAPH`:**
+  set `HALO_INKLING2_CUDA_GRAPH=0` to keep short-sequence Inkling 2 text backbones
+  on eager execution ([Inkling 2](../agent-docs/models/inkling2.md#inkling-2-mini) ↗).
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

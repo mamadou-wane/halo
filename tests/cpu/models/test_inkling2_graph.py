@@ -40,8 +40,9 @@ def _fake_entry(
     static_grads = tuple(torch.zeros_like(param) for param in trainable)
 
     def _fake_bwd() -> None:
+        # Non-commutative mul_(2).add_(1) proves static_grads are seeded from live p.grad before replay.
         for static_grad in static_grads:
-            static_grad.add_(1.0)
+            static_grad.mul_(2.0).add_(1.0)
 
     return ig._GraphEntry(
         modules=modules,
@@ -176,50 +177,50 @@ def test_capture_plan_gates(monkeypatch):
     dev = torch.device("cpu")
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
 
-    assert ig._find_capture_plan(text, dev) is not None
+    assert isinstance(ig._find_capture_plan(text, dev), tuple)
 
     # Dropout p > 0, ep_size != 1, non-grouped-mm, live balancing, and low-precision expert compute are refused.
     text.add_module("_test_drop", nn.Dropout(p=0.1))
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "dropout p > 0"
     del text._modules["_test_drop"]
 
     text.layers[0].ep_size = 2
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "ep_size != 1"
     del text.layers[0].ep_size
 
     text.layers[0]._use_grouped_mm = False
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "non-grouped-mm experts"
     del text.layers[0]._use_grouped_mm
 
     setattr(text.layers[0], BALANCING_BIASES_ATTR, torch.zeros(4))
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "bias-update balancing active"
     delattr(text.layers[0], BALANCING_BIASES_ATTR)
 
     text.layers[0]._lowp = object()
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "low-precision expert cache active"
     del text.layers[0]._lowp
 
     # PEFT/GC's make_inputs_require_grads hook is allowed; any other module or param hook is refused.
     model.enable_input_require_grads()
-    assert ig._find_capture_plan(text, dev) is not None
+    assert isinstance(ig._find_capture_plan(text, dev), tuple)
 
     h_emb = text.get_input_embeddings().register_forward_hook(lambda _m, _i, out: out)
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "module or parameter hooks active"
     h_emb.remove()
 
     h_layer = text.layers[0].register_forward_hook(lambda _m, _i, out: out)
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "module or parameter hooks active"
     h_layer.remove()
 
     trainable = text.layers[0].self_attn.q_proj.linear.weight
     h_param = trainable.register_hook(lambda grad: grad * 0.5)
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "module or parameter hooks active"
     h_param.remove()
 
     h_post = trainable.register_post_accumulate_grad_hook(lambda _p: None)
-    assert ig._find_capture_plan(text, dev) is None
+    assert ig._find_capture_plan(text, dev) == "module or parameter hooks active"
     h_post.remove()
-    assert ig._find_capture_plan(text, dev) is not None
+    assert isinstance(ig._find_capture_plan(text, dev), tuple)
 
 
 def test_pending_guard_gc_release_grad_accum_and_autograd_raises(monkeypatch):
@@ -249,13 +250,13 @@ def test_pending_guard_gc_release_grad_accum_and_autograd_raises(monkeypatch):
     assert ig.run_graphed_backbone(backbone, _named(1, 128), {}) is None
     assert entry.replays == 1 and captures == [(1, 64)]
 
-    # First backward populates trainable.grad and clears pending; next step accumulates through static_grads.
+    # First backward populates trainable.grad (= 0*2+1 = 1); next step seeds live grad (= 1*2+1 = 3).
     trainable.grad = None
     out1.last_hidden_state.sum().backward()
     assert state.pending is False and entry.bwd_graph.replays == 1
     assert trainable.grad is not None and torch.all(trainable.grad == 1.0)
     assert _step(backbone) is not None
-    assert torch.all(trainable.grad == 2.0) and entry.replays == 2 and entry.bwd_graph.replays == 2
+    assert torch.all(trainable.grad == 3.0) and entry.replays == 2 and entry.bwd_graph.replays == 2
 
     # Dropping a graphed output without running backward releases pending on GC.
     dropped = ig.run_graphed_backbone(backbone, _named(1, 64), {})
@@ -385,13 +386,16 @@ def test_miss_path_cap_refusal_and_fatal_capture_error(monkeypatch, caplog):
     assert _step(backbone, 64) is not None and _step(backbone, 128) is not None
     assert captured == [(1, 64), (1, 128)] and walks == 2 and len(state.cache) == ig.MAX_CAPTURES_PER_BACKBONE
 
-    # Static plan refusal records the key in failed_keys so repeated calls walk once, not every other step.
+    # Static plan refusal logs the reason once per shape and records failed_keys so later calls stop walking.
     model_ineligible = _tiny_composite()
     model_ineligible.model.language_model.add_module("_drop", nn.Dropout(0.1))
+    caplog.clear()
     walks_before = walks
     for _ in range(5):
         assert _step(model_ineligible.model, 64) is None
     assert walks == walks_before + 1
+    skip_logs = [r.message for r in caplog.records if "Skipping Inkling 2 CUDA graph capture" in r.message]
+    assert len(skip_logs) == 1 and "dropout p > 0" in skip_logs[0]
 
     # Capture refusal (_capture_entry returns None) records failed_keys and stays eager without retrying.
     model_refused = _tiny_composite()
@@ -435,8 +439,23 @@ def test_capture_entry_sync_debug_refusal_and_fatal_graph_error(monkeypatch, cap
             self.w = nn.Parameter(torch.ones(4, 4))
             self.calls = 0
 
-        def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            output_attentions=None,
+            output_hidden_states=None,
+            output_router_logits=None,
+            return_dict=None,
+        ):
             self.calls += 1
+            assert use_cache is False
+            assert output_attentions is False
+            assert output_hidden_states is False
+            assert output_router_logits is False
+            assert return_dict is True
             if sync_state["mode"] == "error" and fail_mode["on_sync"]:
                 raise RuntimeError("called a synchronizing CUDA operation")
             hidden = input_ids.float().unsqueeze(-1).expand(-1, -1, 4) @ self.w
@@ -491,6 +510,34 @@ def test_capture_entry_sync_debug_refusal_and_fatal_graph_error(monkeypatch, cap
         ig._capture_entry(prepared, (text,), ("fp",), (text.w,))
     assert fail_mode["graph_entered"] is True
     assert set_streams == [orig_stream] and text.w.grad is saved_grad
+
+    # 3) Real Inkling2LoopTextModel with config.return_dict=False + output flags True still succeeds in forward_text
+    # when caller kwargs override them to the graph-required values (regression test for tuple crash on warmup 1).
+    real_model = _tiny_composite()
+    real_text = real_model.model.language_model
+    real_text.config.return_dict = False
+    real_text.config.output_hidden_states = True
+    real_text.config.output_router_logits = True
+    overrides = {
+        "return_dict": True,
+        "output_attentions": False,
+        "output_hidden_states": False,
+        "output_router_logits": False,
+    }
+    with monkeypatch.context() as prep_mp:
+        prep_mp.setattr(torch.Tensor, "is_cuda", True)
+        prep_mp.setattr(ig, "get_global_world_size", lambda: 1)
+        real_prepared = ig._prepare_graph_call(real_model.model, _named(1, 16), overrides)
+    assert real_prepared is not None
+    real_trainable = tuple(p for p in real_text.parameters() if p.requires_grad)
+
+    @contextlib.contextmanager
+    def _ok_graph_ctx(*_a, **_kw):
+        yield
+
+    monkeypatch.setattr(torch.cuda, "graph", _ok_graph_ctx)
+    entry_real = ig._capture_entry(real_prepared, tuple(real_text.modules()), ("fp",), real_trainable)
+    assert entry_real is not None and entry_real.static_out.shape[:2] == (1, 16)
 
 
 if __name__ == "__main__":

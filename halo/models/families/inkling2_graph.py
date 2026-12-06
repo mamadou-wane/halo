@@ -126,7 +126,7 @@ def _fingerprint(modules: tuple[nn.Module, ...]) -> tuple | None:
         if _has_module_hooks(module):
             return None
         # Child counts and identities catch both added/removed adapters and a child swapped for a new module.
-        parts.append(tuple(id(child) for child in module._modules.values()) if module._modules else ())
+        parts.append(tuple(module._modules.values()))
         for param in module._parameters.values():
             if param is None:
                 continue
@@ -213,33 +213,35 @@ def _prepare_graph_call(backbone: nn.Module, named: dict, backbone_kwargs: dict)
 
 def _find_capture_plan(
     text: nn.Module, device: torch.device
-) -> tuple[tuple[nn.Module, ...], tuple, tuple[nn.Parameter, ...]] | None:
-    text_cfg = getattr(text, "config", None)
-    if getattr(text_cfg, "_attn_implementation", None) != INKLING2_RELATIVE_FLEX or not getattr(
-        text_cfg, "is_causal", True
-    ):
-        return None
+) -> tuple[tuple[nn.Module, ...], tuple, tuple[nn.Parameter, ...]] | str:
+    attn_impl = getattr(getattr(text, "config", None), "_attn_implementation", None)
+    if attn_impl != INKLING2_RELATIVE_FLEX:
+        return f"attn_implementation={attn_impl!r}"
     modules = tuple(text.modules())
     for module in modules:
         if isinstance(module, nn.Dropout) and module.p > 0.0:
-            return None
-        if getattr(module, "ep_size", 1) != 1 or (hasattr(module, "_use_grouped_mm") and not module._use_grouped_mm):
-            return None
+            return "dropout p > 0"
+        if getattr(module, "ep_size", 1) != 1:
+            return "ep_size != 1"
+        if hasattr(module, "_use_grouped_mm") and not module._use_grouped_mm:
+            return "non-grouped-mm experts"
         # Bias-update balancing counts expert loads inside forward, so the warm-up passes would count them again.
         if getattr(module, BALANCING_BIASES_ATTR, None) is not None:
-            return None
+            return "bias-update balancing active"
         # Low-precision expert caches key on trainable weight _version, which replay would bake at step 0.
         if getattr(module, "_lowp", None) is not None:
-            return None
+            return "low-precision expert cache active"
     params = tuple(text.parameters())
     if not all(_is_plain_cuda_tensor(p, device) and p.is_leaf for p in params):
-        return None
+        return "non-plain or non-leaf CUDA parameter"
     if not all(_is_plain_cuda_tensor(b, device) for b in text.buffers()):
-        return None
+        return "non-plain CUDA buffer"
     trainable = tuple(p for p in params if p.requires_grad)
+    if not trainable:
+        return "no trainable text parameters"
     fingerprint = _fingerprint(modules)
-    if not trainable or fingerprint is None:
-        return None
+    if fingerprint is None:
+        return "module or parameter hooks active"
     return modules, fingerprint, trainable
 
 
@@ -319,7 +321,16 @@ def _capture_entry(
         # Pre-built all-None mask dict skips transformers' find_packed_sequence_indices() host sync outside capture
         # while matching what create_*_mask returns for unpadded inkling2_relative_flex.
         masks = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
-        out = prepared.text(input_ids=static_ids, attention_mask=masks, position_ids=static_pos, use_cache=False)
+        out = prepared.text(
+            input_ids=static_ids,
+            attention_mask=masks,
+            position_ids=static_pos,
+            use_cache=False,
+            output_attentions=False,
+            output_hidden_states=False,
+            output_router_logits=False,
+            return_dict=True,
+        )
         return out.last_hidden_state
 
     try:
@@ -417,7 +428,13 @@ def run_graphed_backbone(backbone: nn.Module, named: dict, backbone_kwargs: dict
         if not repeated or key in state.failed_keys or state.captures >= MAX_CAPTURES_PER_BACKBONE:
             return None
         plan = _find_capture_plan(prepared.text, prepared.input_ids.device)
-        if plan is None:
+        if isinstance(plan, str):
+            logger.info(
+                "Skipping Inkling 2 CUDA graph capture for shape=%s restarts=%s: %s",
+                tuple(prepared.input_ids.shape),
+                prepared.restarts,
+                plan,
+            )
             state.failed_keys.add(key)
             return None
         state.captures += 1
