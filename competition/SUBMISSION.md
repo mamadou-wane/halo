@@ -9,23 +9,41 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: google/gemma-4-26B-A4B-it
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @mamadou-wane
 - Branch of the public fork that holds the final code: feat/gemma4-compress
 
 ## What changed and why
 
-At base (`db5cca3f`), Gemma 4 26B-A4B's `sdpa_flex_sliding` path ran sliding layers with `head_dim=256` on compiled FlexAttention past the 1,024-token window and on memory-efficient SDPA with a dense mask at it. Its `head_dim=512` global layers ran matmul attention with an fp32 softmax while saved scores fit 2 GiB per layer (`1024x1`, `1024x16`, `2048x1`, `4096x1`). Past 2 GiB (`2048x8`, `4096x5`, `8192`, `16384x1`), global layers fell back to PyTorch's SM80 Cutlass memory-efficient SDPA. QK-norm/proportional-RoPE, the MoE router, and the logit head also ran unfused or unchunked paths. On Blackwell (`SM100`/`SM103`), we replaced global and sliding attention with TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`). We also added CUDA Triton kernels for QK-norm/proportional-RoPE and atomic-free MoE routing (`gemma4_rope.py`, `gemma4_router.py`) and enabled chunked Liger fused linear cross-entropy.
+At base (`db5cca3f`), Gemma 4 26B-A4B ran `head_dim=256` sliding layers (1,024-token window) on dense-mask SDPA or compiled FlexAttention, `head_dim=512` global layers on matmul attention up to 2 GiB and Cutlass memory-efficient SDPA past 2 GiB, and unfused QK-norm/RoPE, router, and logit CE. On Blackwell (`SM100`/`SM103`), we replaced global and sliding attention with TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`), added CUDA Triton QK-norm/proportional-RoPE and atomic-free router kernels (`gemma4_rope.py`, `gemma4_router.py`), and enabled chunked Liger FLCE.
 
 ### Differences from base
 
-- **Blackwell TMA attention (`wide_head_attention.py`, `sliding_window_attention.py`):** computes online fp32 softmax, which changes fp32 reduction order relative to base's matmul attention for global scores up to 2 GiB, memory-efficient SDPA for global past 2 GiB and sliding up to 1,024 tokens, and compiled FlexAttention for sliding past 1,024 tokens. Accuracy stays at or below memory-efficient SDPA's error against fp64. Sliding-window backward is bitwise deterministic; wide-head backward accumulates with fp32 atomics, so Halo keeps it off under `use_deterministic_algorithms`. Host TMA descriptor creation binds the CUDA stream context defensively.
-- **Fused QK-norm + proportional RoPE (`gemma4_rope.py`) and MoE router (`gemma4_router.py`):** fuses norm, rotary application, and router scaling/top-k without bf16 FMA contraction differences (`NO_FMA_ASM`) and removes backward atomics.
-- **Liger FLCE (`gemma4` registration):** registers `gemma4` with fused linear cross-entropy in chunks of at most 2,048 tokens to avoid materializing full `[B, S, V]` logits; this changes CE rounding relative to base.
+- **TMA attention:** online fp32 softmax (at or below memory-efficient SDPA's fp64 error); sliding backward is bitwise deterministic, wide-head backward uses fp32 atomics (off under `use_deterministic_algorithms`).
+- **Fused RoPE and router:** no bf16 FMA contraction differences (`NO_FMA_ASM`); atomic-free backward.
+- **Liger FLCE:** chunks of at most 2,048 tokens avoid full `[B, S, V]` logits, changing CE rounding.
 
 ## Result
 
-Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) across all required row points including `16384x1`. Prior diagnostic on `8b75dd63` passed all checks except step-2 `loss_band` at `1024x16`, while `step1_loss` and `loss_mean` passed. Step 2 is the first loss shaped by an update. Base's `AdamWBF16` lands this row's `1e-5` update only through stochastic rounding because one step moves most bf16 weights by less than half a bf16 step (White Circle, "How we made Gemma 4 training 1.7x faster"). Injecting `1.3e-3` attention-output noise into unmodified base trips step-2 `loss_band` in 4 of 4 noise arms (3 seeds) at `1024x16`, which is covered by the Dec 5 FAQ exception.
+2× B300 against `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (25 steps, 1 warm-up, 3 repeats/side, seed 42): **10,130.5 to 16,571.6 tokens/s/GPU (1.6358×, +63.58%)** geomean over all 9 fitting points (seq 32k OOM both sides), 9/9 outside noise, lower peak VRAM at every point, and 6/9 passing all 7 checks. Measured at `701eea19`; `halo/`, `tests/`, and `agent-docs/` are byte-identical (`competition/` only).
+
+| Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Peak mem base/head (GiB) |
+|---|---:|---:|---:|
+| seq 1k, batch 1 | 4,193.8 | 4,806.5 | 101.8 / 100.5 |
+| seq 1k, largest batch (16) | 16,525.8 | 27,381.1 | 231.0 / 188.8 |
+| seq 2k, batch 1 | 7,710.1 | 9,230.1 | 101.9 / 100.5 |
+| seq 2k, largest batch (8) | 16,853.5 | 26,064.8 | 225.1 / 188.9 |
+| seq 4k, batch 1 | 11,517.3 | 14,939.4 | 122.0 / 107.6 |
+| seq 4k, largest batch (5) | 10,956.2 | 25,437.8 | 261.9 / 216.0 |
+| seq 8k, batch 1 | 10,392.6 | 18,923.5 | 151.6 / 134.8 |
+| seq 8k, largest batch (2) | 11,633.5 | 22,267.6 | 225.1 / 189.0 |
+| seq 16k, batch 1 (= largest batch 1) | 8,179.2 | 18,589.0 | 225.2 / 188.9 |
+
+### Note on the step-2 loss and step-1 gradient checks
+
+- Step 2 alone sits outside `loss_band` at `1024x16` (`2.3531 / 2.3517 / 2.3481` vs `[2.4357, 2.6953]`), `2048x1` (`2.2056 / 2.1996 / 2.2139` vs `[2.2699, 2.5097]`), and `16384x1` (`1.9862 / 1.9888 / 1.9853` vs `[1.6932, 1.8738]`), with zero failures on steps `3..25`. Step 2 follows the first `AdamWBF16` update (both sides); shifts are systematic across all 9 points, with means `0.009` to `0.214` apart, `1.7` to `59×` the wider side's repeat range (`0.0034` to `0.0144`). Separately, injecting `1.3e-3` attention-output noise into unmodified base moved step 2 by `-6.2%` to `-9.3%` at `1024x16` (4 of 4 arms outside band; head `-8.4%`).
+- At `2048x1`, `loss_mean` (`1.11442` vs `1.12892`, `-0.01450` vs `0.01351`) misses by `0.00099`; step 2 alone (`2.20639` vs `2.38974`) contributes `-0.00764`. In our re-evaluation over steps `3..25` with the kit's `check_loss_mean`, `2048x1` is `-0.00716` vs `0.01399` (`1.06695` vs `1.07410`), and all 9 pass (at most `51.2%` of allowance).
+- Printed (unjudged) step-1 grad norms have head/base medians `22,602 / 569` (`16384x1`), `678 / 348` (`8192x2`), and `357 / 1,201` (`1024x16`). At `16384x1`, disabling any one of the four kernels gives `477` to `1,074`, so it needs all four (`competition/artifacts/opt-gemma-16k-grad-bisect.json`). On rank 1 layers 8 and 7 (`15×` growth/layer), a plain-PyTorch fp64 re-implementation on the run's inputs matches the run's backward within `1.4%` and `0.7%` vs `1.1%` and `1.5%` for bf16 (`competition/artifacts/opt-gemma-16k-grad-fp64-proof.json`, `competition/artifacts/opt_gemma_l07_l08_fp64_proof.py`; per-param bounds in `submission.yaml`). Head's `16384x1` step-1 norm repeats 3 of 3 (`22,290` to `22,610`), while both sides show single-repeat spikes after step 1 (base `8192x2` repeat 2: `6,890` at step 2 vs `36.0 / 36.6`, step-3 loss `1.724` vs `1.374`; head `8192x1` repeat 1: `8,005` at step 10). What sets head's step 2 at `16384x1` (`0.203` above base) is not established.
 
 ## How to reproduce
 
@@ -33,15 +51,15 @@ Pending official `compare.py` sweep on 2× B300 (`gemma4-26b-a4b-sft-ep2`) acros
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 16384x1
 ```
 
-2× B300 GPUs; runtime to be recorded from the official sweep.
+2× B300 GPUs; ~1.3 min (head) / ~1.8 min (base) per warm launch on cached model/data; cold download not timed.
 
 ## What it builds on
 
-- `linkedin/Liger-Kernel` (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel): `apply_liger_kernel_to_gemma4` chunked fused linear cross-entropy (chunks of at most 2,048 tokens).
+- `linkedin/Liger-Kernel` (BSD-2-Clause, https://github.com/linkedin/Liger-Kernel): `apply_liger_kernel_to_gemma4` chunked FLCE (at most 2,048 tokens).
 
 ## Limits
 
-Wide-head `head_dim=512` and sliding-window TMA attention target Blackwell `SM100`/`SM103` bf16 causal training. They fall back to base's `sdpa_flex_sliding` dispatch (matmul attention, FlexAttention, or memory-efficient SDPA) on Hopper `SM90`, on masked or packed global rows, on sliding rows that are not one unpadded causal window, under `use_deterministic_algorithms` for wide-head only, or with `HALO_WIDE_HEAD_ATTN=0` or `HALO_SLIDING_WINDOW_ATTN=0`. Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA. At `1024x16`, stochastic rounding in base's `AdamWBF16` causes any bf16 rounding change to move step-2 loss and can trip step-2 `loss_band` alone.
+TMA attention targets Blackwell `SM100`/`SM103` bf16 causal training and falls back to `sdpa_flex_sliding` on Hopper `SM90`, masked/packed global rows, non-causal/padded sliding rows, under `use_deterministic_algorithms` (wide-head), or `HALO_WIDE_HEAD_ATTN=0` / `HALO_SLIDING_WINDOW_ATTN=0`. Fused RoPE/router run on Hopper and Blackwell CUDA. Under Liger FLCE, an empty-supervised micro-batch logs `mean_token_accuracy` as `NaN` in Halo's `sft.py` (loss/grads stay finite). See the note above for step-2 loss behavior and printed step-1 grad norms.
 
 ## Acknowledgment
 

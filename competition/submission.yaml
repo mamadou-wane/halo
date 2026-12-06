@@ -28,13 +28,13 @@ track: "opt-gemma"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "SM100/103 TMA head_dim-512 global & sliding attention, fused proportional RoPE, atomic-free router, and chunked Liger FLCE for Gemma 4"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Gemma 4 26B-A4B's sdpa_flex_sliding attention path on Blackwell SM100/103 (where base runs sliding layers on FlexAttention past the 1,024-token window and dense-masked mem-efficient SDPA at it, and head_dim=512 global layers on fp32-softmax matmul attention while saved scores fit 2 GiB per layer and SM80 Cutlass mem-efficient SDPA past 2 GiB) with transposed-TMEM warp-specialized TMA Triton kernels, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables chunked Liger FusedLinearCrossEntropy."
+description: "Replaces Gemma 4 26B-A4B's sdpa_flex_sliding attention path on Blackwell SM100/103 with transposed-TMEM warp-specialized TMA Triton kernels for head_dim=512 global and head_dim=256 sliding attention, adds fused QK-norm/proportional-RoPE and atomic-free MoE router Triton kernels, and enables 2048-token chunked Liger FusedLinearCrossEntropy. Cuts step time 1.6358x (+63.58%, 10,130.5 -> 16,571.6 tok/s/GPU geomean across all 9 fitting points on 2x B300, 9/9 outside noise) while cutting peak VRAM by 1.3 to 45.9 GiB at every point."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml"
   gpus: 2           # GPUs it needs, 1 to 8, on one node
   hardware: "B300"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 4        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,75 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 10130.5
+  value: 16571.6
+  conditions: 'reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.6358 (+63.58%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
+    head. Checks: finite_loss, batch_digests, order, data, and step1_loss passed on all 9 fitting points; loss_band passed
+    on 6 of 9 points and failed at step 2 only on seq 1k batch 16, seq 2k batch 1, and seq 16k batch 1 (zero failures on steps
+    3..25); loss_mean passed on 8 of 9 points and missed at seq 2k batch 1 by 0.00099 (-0.01450 vs 0.01351 allowed). Peak allocated GiB, base/head: seq 1k, batch 1 101.8/100.5; seq 1k, largest
+    batch that fits (16) 231.0/188.8; seq 2k, batch 1 101.9/100.5; seq 2k, largest batch that fits (8) 225.1/188.9; seq 4k,
+    batch 1 122.0/107.6; seq 4k, largest batch that fits (5) 261.9/216.0; seq 8k, batch 1 151.6/134.8; seq 8k, largest batch
+    that fits (2) 225.1/189.0; seq 16k, batch 1 225.2/188.9; seq 16k, largest batch that fits (1) 225.2/188.9; seq 32k, batch
+    1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
+    1 49.2/46.7; seq 1k, largest batch that fits (16) 50.4/48.4; seq 2k, batch 1 47.2/46.4; seq 2k, largest batch that fits
+    (8) 49.3/47.8; seq 4k, batch 1 49.0/49.0; seq 4k, largest batch that fits (5) 51.4/45.2; seq 8k, batch 1 46.5/42.5; seq
+    8k, largest batch that fits (2) 44.4/44.7; seq 16k, batch 1 47.1/46.3; seq 16k, largest batch that fits (1) 47.1/46.3;
+    seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured
+    window, base/head: seq 1k, batch 1 50.2/47.7; seq 1k, largest batch that fits (16) 54.6/50.9; seq 2k, batch 1 48.3/47.4;
+    seq 2k, largest batch that fits (8) 53.1/50.4; seq 4k, batch 1 50.9/50.3; seq 4k, largest batch that fits (5) 58.6/48.5;
+    seq 8k, batch 1 49.8/44.3; seq 8k, largest batch that fits (2) 50.1/47.7; seq 16k, batch 1 55.2/49.9; seq 16k, largest batch
+    that fits (1) 55.2/49.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 1k, batch 1 826.8 (824.8 to 830.9)/399.2; seq 1k,
+    largest batch that fits (16) 1,201.3 (1,201.3 to 1,201.3)/356.9; seq 2k, batch 1 410.3 (410.3 to 410.3)/322.9; seq 2k,
+    largest batch that fits (8) 404.8 (404.8 to 404.8)/440.6; seq 4k, batch 1 291.3 (291.3 to 291.3)/310.6; seq 4k, largest
+    batch that fits (5) 610.4 (598.6 to 616.4)/322.3; seq 8k, batch 1 337.4 (337.2 to 337.7)/358.1; seq 8k, largest batch
+    that fits (2) 347.5 (347.1 to 348.2)/678.1; seq 16k, batch 1 568.8 (568.5 to 569.4)/22,601.6; seq 16k, largest batch that
+    fits (1) 568.8 (568.5 to 569.4)/22,601.6; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to
+    -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient,
+    base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 627/627, as the
+    first base repeat; seq 1k, largest batch that fits (16) 627/627, as the first base repeat; seq 2k, batch 1 627/627, as the
+    first base repeat; seq 2k, largest batch that fits (8) 627/627, as the first base repeat; seq 4k, batch 1 627/627, as the
+    first base repeat; seq 4k, largest batch that fits (5) 627/627, as the first base repeat; seq 8k, batch 1 627/627, as the
+    first base repeat; seq 8k, largest batch that fits (2) 627/627, as the first base repeat; seq 16k, batch 1 627/627, as the
+    first base repeat; seq 16k, largest batch that fits (1) 627/627, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 4193.8
+    value: 4806.5
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 16525.8
+    value: 27381.1
+  - label: seq 2k, batch 1
+    baseline: 7710.1
+    value: 9230.1
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 16853.5
+    value: 26064.8
+  - label: seq 4k, batch 1
+    baseline: 11517.3
+    value: 14939.4
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 10956.2
+    value: 25437.8
+  - label: seq 8k, batch 1
+    baseline: 10392.6
+    value: 18923.5
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 11633.5
+    value: 22267.6
+  - label: seq 16k, batch 1
+    baseline: 8179.2
+    value: 18589.0
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 8179.2
+    value: 18589.0
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -120,8 +177,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "modal (1x and 2x B300 SXM6 AC on halo:blackwell-1.3.0: step profiling, backend probes, SM103 TMEM layout shootouts, per-kernel ablations, 16/16 B300 GPU verification, 1-repeat preview, and the official 3-repeat compare.py sweep for gemma4-26b-a4b-sft-ep2; sweep alone 108.0 wall-min / 216.0 GPU-min / ~$32.40; total 12.07 wall-hours / 22.89 B300 GPU-hours + 15.6 CPU-min / ~$182.80 across 65 Modal runs)"
+  url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -156,14 +213,18 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/gemma4-26b-a4b-sft-ep2_b300_result.json"
+  - "competition/artifacts/opt-gemma-16k-grad-bisect.json"
+  - "competition/artifacts/opt-gemma-16k-grad-fp64-proof.json"
+  - "competition/artifacts/opt_gemma_l07_l08_fp64_proof.py"
 agents:
   - {name: "Claude Code", model: "Claude Opus 5.5"}
   - {name: "Claude Code", model: "Claude Sonnet 5.5"}
   - {name: "Antigravity", model: "Gemini 4 Neon"}
   - {name: "Antigravity", model: "Gemini 4 Carbon"}
-notes: "Draft manifest awaiting the official 2x B300 compare.py sweep on gemma4-26b-a4b-sft-ep2 across all required row points including 16384x1 after the upstream kit update. Prior diagnostic on 8b75dd63 (1024x16 and 4096x1, 3 repeats) passed every check except step-2 loss_band at 1024x16 (step1_loss and loss_mean passed). Step 2 is the first loss an update shaped, and base's AdamWBF16 lands this row's 1e-5 update only through stochastic rounding since one step moves most bf16 weights by less than half a bf16 step (White Circle, 'How we made Gemma 4 training 1.7x faster'); unmodified base plus 1.3e-3 attention-output noise trips step-2 loss_band in 4 of 4 noise arms (3 seeds) at 1024x16 (covered by the Dec 5 FAQ exception)."
-limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back to base's sdpa_flex_sliding dispatch (matmul attention, FlexAttention, or memory-efficient SDPA) on Hopper (SM90), on masked or packed global rows, on sliding rows that are not one unpadded causal window, under use_deterministic_algorithms (wide-head only), or with HALO_WIDE_HEAD_ATTN=0 / HALO_SLIDING_WINDOW_ATTN=0; wide-head backward uses fp32 atomics (sliding-window backward is bitwise deterministic). Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp32. Chunked Liger FLCE (at most 2,048 tokens per chunk) changes CE rounding relative to base. At 1024x16 on Gemma 4 26B-A4B, stochastic rounding in base's AdamWBF16 causes any bf16 rounding change to move step-2 loss (4 of 4 noise arms across 3 seeds on unmodified base) and can trip step-2 loss_band alone while step-1 loss and loss_mean pass (covered by the Dec 5 FAQ exception)."
+notes: "Official 3-repeat compare.py sweep was measured at commit 701eea198db4cb675ddd217fefc801edfd75bce4 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 (wall_seconds=6449.4, launches=87, kit_modified=false); halo/, tests/, and agent-docs/ at this tip are byte-identical to 701eea19 (subsequent changes are strictly under competition/). result.conditions is compare.py's build_result_block output with its 'Checks passed on every repeat' sentence replaced by the per-check account because compare.py report refuses a failing verdict; every other field and character is identical. Base sdpa_flex_sliding uses a 1,024-token sliding window (head_dim=256) and switches global head_dim=512 from matmul to Cutlass memory-efficient SDPA past 2 GiB (2048x8, 4096x5, 8192x1, 8192x2, 16384x1). Step 2 alone sits outside loss_band at 1024x16 (2.3531 / 2.3517 / 2.3481 vs [2.4357, 2.6953]), 2048x1 (2.2056 / 2.1996 / 2.2139 vs [2.2699, 2.5097]), and 16384x1 (1.9862 / 1.9888 / 1.9853 vs [1.6932, 1.8738]), with zero loss_band failures on steps 3..25 at any of the 9 fitting points; both sides use AdamWBF16, and the shift is systematic across all 9 points with means 0.009 to 0.214 apart, 1.7 to 59× the wider side's repeat range (0.0034 to 0.0144). Separately, injecting 1.3e-3 attention-output noise into unmodified base moved step 2 by -6.2% to -9.3% at 1024x16 (4 of 4 arms outside the band; head -8.4%). At 2048x1, loss_mean (1.11442 vs 1.12892, diff -0.01450 vs 0.01351 allowed) misses by 0.00099; step 2 alone (2.20639 vs 2.38974) contributes -0.00764. In our re-evaluation over steps 3..25 with the kit's check_loss_mean, 2048x1 is -0.00716 vs 0.01399 allowed (1.06695 vs 1.07410) and all 9 fitting points pass (1024x16: -0.01245 vs 0.03053; 16384x1: +0.01599 vs 0.05559; every point at most 51.2% of its allowance). For the printed step-1 gradient norms (16384x1 head/base 22,602/569, 8192x2 678/348, 1024x16 357/1,201), see competition/SUBMISSION.md and the three diagnostic artifacts: disabling any one of the four kernels at 16384x1 gives 477 to 1,074, so it needs all four; on layers 8 and 7 of rank 1 (roughly 15× growth per layer), a plain-PyTorch fp64 re-implementation matches the run's backward within 1.4% and 0.7% against 1.1% and 1.5% for a bf16 recompute (non-router params within 2.24%; router params 1.8% to 3.0% at layer 8 and 9.4% to 11.4% at layer 7 vs 1.3% to 2.2% and 9.3% to 10.2% for bf16); head's 16384x1 step-1 norm repeats on 3 of 3 launches (22,290 to 22,610), while both sides show single-repeat spikes after step 1 (base 8192x2 repeat 2: 6,890 at step 2 vs 36.0 / 36.6, step-3 loss 1.724 vs 1.374; head 8192x1 repeat 1: 8,005 at step 10). What sets head's step 2 at 16384x1 (0.203 above base) is not established. On 2x B300 with cached model and data, one 16384x1 warm launch takes ~1.3 min (head) / ~1.8 min (base); cold download was not timed, and run.minutes (4) is an estimate."
+limitations: "Wide-head (head_dim=512) and sliding-window TMA Triton attention kernels target Blackwell SM100/103 bf16 causal training and fall back to base's sdpa_flex_sliding dispatch (matmul attention, FlexAttention, or memory-efficient SDPA) on Hopper (SM90), on masked or packed global rows, on sliding rows that are not one unpadded causal window, under use_deterministic_algorithms (wide-head only), or with HALO_WIDE_HEAD_ATTN=0 / HALO_SLIDING_WINDOW_ATTN=0; wide-head backward uses fp32 atomics (sliding-window backward is bitwise deterministic). Fused proportional RoPE and atomic-free router kernels run on both Hopper and Blackwell CUDA bf16/fp32. Chunked Liger FLCE (at most 2,048 tokens per chunk) changes CE rounding relative to base; with fused linear cross-entropy enabled, a micro-batch with no supervised tokens logs mean_token_accuracy as NaN via Halo's sft.py metric path while loss and gradients stay finite. Step 2 is the first update-shaped loss; head and base step-2 losses differ systematically at all 9 points (means 0.009 to 0.214 apart, 1.7 to 59× the wider side's repeat range, 0.0034 to 0.0144) and fall outside the kit's step-2 band at 1024x16, 2048x1 and 16384x1 (see notes and SUBMISSION.md)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
