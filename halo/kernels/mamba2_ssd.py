@@ -140,22 +140,22 @@ def _chunk_cumsum_bwd_kernel(
     if N_Q > 1:
         bhc_nq_base = ((b * H + h) * n_chunks + c) * (N_Q * Q)
         blk_id = offs // BM_DCB
+        blk_ids = tl.arange(0, N_Q)
         in_blk_shift = in_q & ((offs % BM_DCB) != 0)
-        col_sum = tl.zeros((BQ,), dtype=tl.float32)
+        col_prev_sum = tl.zeros((BQ,), dtype=tl.float32)
         row_sum = tl.zeros((BQ,), dtype=tl.float32)
         cross_blk = tl.zeros((N_Q,), dtype=tl.float32)
         for r in tl.static_range(N_Q):
-            col_sum = col_sum + tl.load(
+            col_prev_sum = col_prev_sum + tl.load(
                 off_col_ptr + bhc_nq_base + r * Q + (offs - 1), mask=in_blk_shift & (r > blk_id), other=0.0
             )
             row_r = tl.load(off_row_ptr + bhc_nq_base + r * Q + offs, mask=in_q & (r < blk_id), other=0.0)
             row_sum = row_sum + row_r
             if N_Q > 2:
-                blk_ids = tl.arange(0, N_Q)
                 blk_tots = tl.sum(tl.reshape(row_r, (N_Q, BM_DCB)), axis=1)
                 suf = tl.sum(tl.where(blk_ids[None, :] > blk_ids[:, None], blk_tots[None, :], 0.0), axis=1)
                 cross_blk = cross_blk + tl.where(blk_ids > r, suf, 0.0)
-        col_2d = tl.reshape(col_sum, (N_Q, BM_DCB))
+        col_2d = tl.reshape(col_prev_sum, (N_Q, BM_DCB))
         row_2d = tl.reshape(row_sum, (N_Q, BM_DCB))
         dda_i = (
             dda_i
@@ -901,6 +901,103 @@ def _bwd_dx_ddt_dda_dd_kernel(
         tl.store(dd_part_ptr + da_base + m_off, tl.where(mm, dd_acc, 0.0), mask=in_q)
 
 
+@triton.jit(do_not_specialize=["M", "sx_m", "sg_m", "eps"])
+def _grouped_gated_rmsnorm_fwd_kernel(
+    x_ptr, g_ptr, w_ptr, y_ptr, rstd_ptr, M, sx_m, sg_m, eps,
+    HAS_GATE: tl.constexpr, OUT_FP32: tl.constexpr, N_GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // N_GROUPS
+    grp = pid - row * N_GROUPS
+    cols = tl.arange(0, BLOCK)
+    m = cols < GROUP_SIZE
+    w_off = grp * GROUP_SIZE + cols
+    x_raw = tl.load(x_ptr + row * sx_m + w_off, mask=m, other=0.0)
+    z = x_raw.to(tl.float32)
+    if HAS_GATE:
+        gf = tl.load(g_ptr + row * sg_m + w_off, mask=m, other=0.0).to(tl.float32)
+        z = z * (gf * tl.sigmoid(gf))
+    rstd = tl.rsqrt(tl.sum(z * z, axis=0) / GROUP_SIZE + eps)
+    tl.store(rstd_ptr + pid, rstd)
+    w = tl.load(w_ptr + w_off, mask=m, other=0.0)
+    # Match upstream: self.weight * hidden_states.to(input_dtype)
+    y_norm = (z * rstd).to(x_raw.dtype)
+    y_out = w.to(tl.float32) * y_norm.to(tl.float32)
+    y_off = row * (N_GROUPS * GROUP_SIZE) + w_off
+    tl.store(y_ptr + y_off, y_out if OUT_FP32 else y_out.to(x_raw.dtype), mask=m)
+
+
+@triton.jit(do_not_specialize=["M", "sx_m", "sg_m", "sdy_m"])
+def _grouped_gated_rmsnorm_bwd_kernel(
+    x_ptr, g_ptr, w_ptr, rstd_ptr, dy_ptr, dx_ptr, dg_ptr, dw_ptr, M, sx_m, sg_m, sdy_m,
+    HAS_GATE: tl.constexpr, COMPUTE_DW: tl.constexpr,
+    N_GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    pid_g = tl.program_id(0).to(tl.int64)
+    grp = pid_g % N_GROUPS
+    pid_r = pid_g // N_GROUPS
+    n_rb = tl.num_programs(0) // N_GROUPS
+    cols = tl.arange(0, BLOCK)
+    m = cols < GROUP_SIZE
+    w_off = grp * GROUP_SIZE + cols
+    w = tl.load(w_ptr + w_off, mask=m, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for row in tl.range(pid_r, M, n_rb):
+        row64 = tl.cast(row, tl.int64)
+        out_off = row64 * (N_GROUPS * GROUP_SIZE) + w_off
+        x_raw = tl.load(x_ptr + row64 * sx_m + w_off, mask=m, other=0.0)
+        xf = x_raw.to(tl.float32)
+        dy = tl.load(dy_ptr + row64 * sdy_m + w_off, mask=m, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row64 * N_GROUPS + grp)
+        if HAS_GATE:
+            g_raw = tl.load(g_ptr + row64 * sg_m + w_off, mask=m, other=0.0)
+            gf = g_raw.to(tl.float32)
+            sg = tl.sigmoid(gf)
+            silu_g = gf * sg
+            z = xf * silu_g
+        else:
+            g_raw = x_raw
+            silu_g = 1.0
+            sg = 0.0
+            gf = 0.0
+            z = xf
+        y_hat = z * rstd
+        if COMPUTE_DW:
+            dw_acc = dw_acc + dy * y_hat
+        dy_w = dy * w
+        dot = tl.sum(dy_w * z, axis=0) / GROUP_SIZE
+        dz = rstd * (dy_w - z * (rstd * rstd * dot))
+        if HAS_GATE:
+            tl.store(dx_ptr + out_off, (dz * silu_g).to(x_raw.dtype), mask=m)
+            dsilu = sg * (1.0 + gf * (1.0 - sg))
+            tl.store(dg_ptr + out_off, (dz * xf * dsilu).to(g_raw.dtype), mask=m)
+        else:
+            tl.store(dx_ptr + out_off, dz.to(x_raw.dtype), mask=m)
+    if COMPUTE_DW:
+        tl.store(dw_ptr + pid_r * (N_GROUPS * GROUP_SIZE) + w_off, dw_acc, mask=m)
+
+
+_LAUNCH_CFGS: dict[object, dict[str, int]] = {
+    _chunk_cumsum_fwd_kernel: {"num_warps": 4, "num_stages": 3},
+    _chunk_cumsum_bwd_kernel: {"num_warps": 4, "num_stages": 3},
+    _chunk_state_fwd_kernel: {"num_warps": 4, "num_stages": 2},
+    _state_passing_fwd_kernel: {"num_warps": 4, "num_stages": 3},
+    _state_passing_bwd_kernel: {"num_warps": 4, "num_stages": 3},
+    _bmm_cb_fwd_kernel: {"num_warps": 4, "num_stages": 3},
+    # num_stages=1 avoids SM90 TF32 wgmma pendings=7 reg-A overwrite UB; maxnreg=255 avoids SM103 2-CTA spill.
+    _chunk_scan_fwd_kernel: {"num_warps": 8, "num_stages": 1, "maxnreg": 255},
+    _chunk_scan_bwd_dstates_kernel: {"num_warps": 4, "num_stages": 1},
+    _bwd_dcb_kernel: {"num_warps": 4, "num_stages": 2},
+    _bwd_dc_kernel: {"num_warps": 4, "num_stages": 3},
+    # num_stages=1 avoids SM90 TF32 wgmma pendings=7 reg-A overwrite UB in the r-loop.
+    _bwd_db_kernel: {"num_warps": 8, "num_stages": 1},
+    _bwd_dx_ddt_dda_dd_kernel: {"num_warps": 4, "num_stages": 1},
+    _grouped_gated_rmsnorm_fwd_kernel: {"num_warps": 4, "num_stages": 3},
+    _grouped_gated_rmsnorm_bwd_kernel: {"num_warps": 4, "num_stages": 3},
+}
+_ALL_TRITON_KERNELS = tuple(_LAUNCH_CFGS)
+
+
 class _FusedMamba2ChunkScan(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1193,82 +1290,6 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         )  # fmt: skip
 
 
-@triton.jit(do_not_specialize=["M", "sx_m", "sg_m", "eps"])
-def _grouped_gated_rmsnorm_fwd_kernel(
-    x_ptr, g_ptr, w_ptr, y_ptr, rstd_ptr, M, sx_m, sg_m, eps,
-    HAS_GATE: tl.constexpr, OUT_FP32: tl.constexpr, N_GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK: tl.constexpr,
-):  # fmt: skip
-    pid = tl.program_id(0).to(tl.int64)
-    row = pid // N_GROUPS
-    grp = pid - row * N_GROUPS
-    cols = tl.arange(0, BLOCK)
-    m = cols < GROUP_SIZE
-    w_off = grp * GROUP_SIZE + cols
-    x_raw = tl.load(x_ptr + row * sx_m + w_off, mask=m, other=0.0)
-    z = x_raw.to(tl.float32)
-    if HAS_GATE:
-        gf = tl.load(g_ptr + row * sg_m + w_off, mask=m, other=0.0).to(tl.float32)
-        z = z * (gf * tl.sigmoid(gf))
-    rstd = tl.rsqrt(tl.sum(z * z, axis=0) / GROUP_SIZE + eps)
-    tl.store(rstd_ptr + pid, rstd)
-    w = tl.load(w_ptr + w_off, mask=m, other=0.0)
-    # Match upstream: self.weight * hidden_states.to(input_dtype)
-    y_norm = (z * rstd).to(x_raw.dtype)
-    y_out = w.to(tl.float32) * y_norm.to(tl.float32)
-    y_off = row * (N_GROUPS * GROUP_SIZE) + w_off
-    tl.store(y_ptr + y_off, y_out if OUT_FP32 else y_out.to(x_raw.dtype), mask=m)
-
-
-@triton.jit(do_not_specialize=["M", "sx_m", "sg_m", "sdy_m"])
-def _grouped_gated_rmsnorm_bwd_kernel(
-    x_ptr, g_ptr, w_ptr, rstd_ptr, dy_ptr, dx_ptr, dg_ptr, dw_ptr, M, sx_m, sg_m, sdy_m,
-    HAS_GATE: tl.constexpr, COMPUTE_DW: tl.constexpr,
-    N_GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK: tl.constexpr,
-):  # fmt: skip
-    pid_g = tl.program_id(0).to(tl.int64)
-    grp = pid_g % N_GROUPS
-    pid_r = pid_g // N_GROUPS
-    n_rb = tl.num_programs(0) // N_GROUPS
-    cols = tl.arange(0, BLOCK)
-    m = cols < GROUP_SIZE
-    w_off = grp * GROUP_SIZE + cols
-    w = tl.load(w_ptr + w_off, mask=m, other=0.0).to(tl.float32)
-    dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for row in tl.range(pid_r, M, n_rb):
-        row64 = tl.cast(row, tl.int64)
-        out_off = row64 * (N_GROUPS * GROUP_SIZE) + w_off
-        x_raw = tl.load(x_ptr + row64 * sx_m + w_off, mask=m, other=0.0)
-        xf = x_raw.to(tl.float32)
-        dy = tl.load(dy_ptr + row64 * sdy_m + w_off, mask=m, other=0.0).to(tl.float32)
-        rstd = tl.load(rstd_ptr + row64 * N_GROUPS + grp)
-        if HAS_GATE:
-            g_raw = tl.load(g_ptr + row64 * sg_m + w_off, mask=m, other=0.0)
-            gf = g_raw.to(tl.float32)
-            sg = tl.sigmoid(gf)
-            silu_g = gf * sg
-            z = xf * silu_g
-        else:
-            g_raw = x_raw
-            silu_g = 1.0
-            sg = 0.0
-            gf = 0.0
-            z = xf
-        y_hat = z * rstd
-        if COMPUTE_DW:
-            dw_acc = dw_acc + dy * y_hat
-        dy_w = dy * w
-        dot = tl.sum(dy_w * z, axis=0) / GROUP_SIZE
-        dz = rstd * (dy_w - z * (rstd * rstd * dot))
-        if HAS_GATE:
-            tl.store(dx_ptr + out_off, (dz * silu_g).to(x_raw.dtype), mask=m)
-            dsilu = sg * (1.0 + gf * (1.0 - sg))
-            tl.store(dg_ptr + out_off, (dz * xf * dsilu).to(g_raw.dtype), mask=m)
-        else:
-            tl.store(dx_ptr + out_off, dz.to(x_raw.dtype), mask=m)
-    if COMPUTE_DW:
-        tl.store(dw_ptr + pid_r * (N_GROUPS * GROUP_SIZE) + w_off, dw_acc, mask=m)
-
-
 def _as_2d_rows(t: torch.Tensor, M: int, D: int) -> torch.Tensor:
     if t.stride(-1) == 1:
         try:
@@ -1323,30 +1344,6 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
             )  # fmt: skip
         dw = dw_buf.sum(dim=0).to(w_c.dtype) if (c_dw and M > 0) else (torch.zeros_like(w_c) if c_dw else None)
         return dx.view(shape), (dg.view(shape) if g2 is not None else None), dw, None, None
-
-
-# bf16/fp16 (TF32 intermediate) launch configs, imported by CPU SM90/SM103 compile & TTGIR tests.
-# _chunk_scan_fwd_kernel and _bwd_db_kernel require num_stages=1 under DOT_PREC=3: with num_stages > 1 on SM90,
-# Triton 3.6 emits async TF32 wgmma reading register operand A with warp_group_dot_wait {pendings = 7} across the
-# loop back-edge, letting the next iteration overwrite live A registers (PTX ISA UB). maxnreg=255 on
-# _chunk_scan_fwd_kernel prevents SM103's 2-CTA 128-reg occupancy cap from spilling 24 B to local stack.
-_LAUNCH_CFGS: dict[object, dict[str, int]] = {
-    _chunk_cumsum_fwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _chunk_cumsum_bwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _chunk_state_fwd_kernel: {"num_warps": 4, "num_stages": 2},
-    _state_passing_fwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _state_passing_bwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _bmm_cb_fwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _chunk_scan_fwd_kernel: {"num_warps": 8, "num_stages": 1, "maxnreg": 255},
-    _chunk_scan_bwd_dstates_kernel: {"num_warps": 4, "num_stages": 1},
-    _bwd_dcb_kernel: {"num_warps": 4, "num_stages": 2},
-    _bwd_dc_kernel: {"num_warps": 4, "num_stages": 3},
-    _bwd_db_kernel: {"num_warps": 8, "num_stages": 1},
-    _bwd_dx_ddt_dda_dd_kernel: {"num_warps": 4, "num_stages": 1},
-    _grouped_gated_rmsnorm_fwd_kernel: {"num_warps": 4, "num_stages": 3},
-    _grouped_gated_rmsnorm_bwd_kernel: {"num_warps": 4, "num_stages": 3},
-}
-_ALL_TRITON_KERNELS = tuple(_LAUNCH_CFGS)
 
 
 def mamba2_chunk_scan_fallback_reason(

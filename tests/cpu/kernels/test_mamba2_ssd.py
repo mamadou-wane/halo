@@ -110,29 +110,74 @@ _check_scan("Q256_nq8", S=300, Q=256)
 _check_scan("init_final_strided_clamp", B=2, S=150, Q=64, use_init=True, ret_fin=True, dt_limit=(0.1, 1.5), strided=True)
 _check_scan("noD_noBias_noSoftplus", S=96, Q=32, has_d=False, has_bias=False, dt_softplus=False)
 
-# Dominant-element cancellation check: 5e3x spike in off-diagonal dL exercises both in-block col_sum and cross-block
-# suf in _chunk_cumsum_bwd_kernel; subtraction-based exclusive cumsum degrades to ~1e-4 relative error on dA/ddt.
-torch.manual_seed(123)
-x_dom = torch.randn(1, 128, 4, 16)
-x_dom[:, 15] *= 5000.0
-x_dom[:, 110] *= 5000.0
-x_dom = x_dom.detach().requires_grad_(True)
-dt_dom = (torch.randn(1, 128, 4) * 0.2 - 1.5).detach().requires_grad_(True)
-A_dom = (-torch.linspace(0.05, 0.2, 4)).detach().requires_grad_(True)
-B_dom = torch.randn(1, 128, 2, 16, requires_grad=True)
-C_dom = torch.randn(1, 128, 2, 16, requires_grad=True)
-D_dom = torch.randn(4, requires_grad=True)
-db_dom = torch.randn(4, requires_grad=True)
-go_dom = torch.randn(1, 128, 4, 16)
-go_dom[:, 110] *= 5000.0
-xr_d, dtr_d, Ar_d, Br_d, Cr_d, Dr_d, dbr_d = (t.detach().double().requires_grad_(True) for t in (x_dom, dt_dom, A_dom, B_dom, C_dom, D_dom, db_dom))
-yr_d, _ = _ref_fp64(xr_d, dtr_d, Ar_d, Br_d, Cr_d, Dr_d, dbr_d)
-(yr_d * go_dom.double()).sum().backward()
-yf_d = fused_mamba2_chunk_scan(x_dom, dt_dom, A_dom, B_dom, C_dom, 128, D=D_dom, dt_bias=db_dom, dt_softplus=True)
-(yf_d * go_dom).sum().backward()
-dom_errs = [_rel(A_dom.grad, Ar_d.grad), _rel(dt_dom.grad, dtr_d.grad), _rel(db_dom.grad, dbr_d.grad)]
-if max(dom_errs) > 1e-5:
-    findings.append(f"dominant_cancellation:max={{max(dom_errs):.2e}}")
+# Direct _chunk_cumsum_bwd_kernel check: NaN-poison unwritten off_row/off_col slots and plant 1e6 dominant elements
+# (both per-block and single-block J == r + 1 to isolate suf), asserting per-element |err| / sum|included terms| < 2e-6.
+from halo.kernels import mamba2_ssd as _m
+_cbwd = _m._chunk_cumsum_bwd_kernel
+def _check_direct_dda(Q, S, single_row_dom, seed):
+    g = torch.Generator().manual_seed(seed)
+    BM, NQ, N_N, N_PN, H, B = 32, Q // 32, 4, 3, 2, 1
+    nc = (S + Q - 1) // Q
+    dt = torch.full((B, S, H), 0.5)
+    a = torch.ones(H)
+    dt_out = torch.full((B, H, nc, Q), 0.5)
+    ddt_out = torch.zeros((B, H, nc, Q))
+    intra = torch.randn((B, H, nc, Q), generator=g)
+    off_row = torch.full((B, H, nc, NQ, Q), float("nan"))
+    off_col = torch.full((B, H, nc, NQ, Q), float("nan"))
+    blk = torch.arange(Q) // BM
+    for r in range(NQ):
+        row_ok, col_ok = r < blk, r > blk
+        off_row[:, :, :, r, row_ok] = torch.randn((B, H, nc, int(row_ok.sum())), generator=g)
+        off_col[:, :, :, r, col_ok] = torch.randn((B, H, nc, int(col_ok.sum())), generator=g)
+    for r in range(NQ):
+        for J in range(NQ):
+            if r > J:
+                off_col[:, :, :, r, J * BM + int(torch.randint(0, BM, (1,), generator=g))] *= 1e6
+            if r < J and (not single_row_dom or J == r + 1):
+                off_row[:, :, :, r, J * BM + int(torch.randint(0, BM, (1,), generator=g))] *= 1e6
+    u_st = torch.randn((B, H, nc, Q), generator=g)
+    dda_off = torch.randn((B, H, nc, N_N, Q), generator=g)
+    dda_part = torch.randn((B, H, nc, N_PN), generator=g)
+    dd_part = torch.zeros((B, H, nc, Q))
+    ddt_raw = torch.full((B, S, H), float("nan"))
+    param = torch.empty((3, B * nc, H))
+    _cbwd[(B * nc, H)](
+        dt, a, a, dt_out, ddt_out, intra, off_row, off_col, u_st, dda_off, dda_part, dd_part, ddt_raw, param,
+        S, nc, dt.stride(0), dt.stride(1), 0.0, 1e30,
+        HAS_BIAS=False, HAS_D=False, DT_SOFTPLUS=False, H=H, Q=Q, BQ=Q,
+        N_Q=NQ, BM_DCB=BM, N_N=N_N, N_PN=N_PN, BPN_PART=4,
+        **_m._LAUNCH_CFGS[_cbwd],
+    )
+    ref = torch.zeros((B, H, nc, Q), dtype=torch.float64)
+    mag = torch.zeros_like(ref)
+    orow, ocol = torch.nan_to_num(off_row.double()), torch.nan_to_num(off_col.double())
+    for l in range(Q):
+        I = l // BM
+        terms = [intra.double()[..., l : l + 1], u_st.double()[..., :l], dda_off.double().sum(3)[..., l:], dda_part.double().sum(-1, keepdim=True)]
+        for r in range(NQ):
+            if r < I:
+                terms.append(orow[..., r, l : (I + 1) * BM])
+                if I + 1 < NQ:
+                    terms.append(orow[..., r, (I + 1) * BM :])
+            if r > I and l > I * BM:
+                terms.append(ocol[..., r, I * BM : l])
+        cat = torch.cat(terms, dim=-1)
+        ref[..., l], mag[..., l] = cat.sum(-1), cat.abs().sum(-1)
+    got_bhcq = torch.zeros_like(ref)
+    for c in range(nc):
+        n = min(Q, S - c * Q)
+        got_bhcq[:, :, c, :n] = ddt_raw.double()[:, c * Q : c * Q + n, :].permute(0, 2, 1)
+        ref[:, :, c, n:], mag[:, :, c, n:] = 0.0, 1.0
+    if torch.isnan(got_bhcq).any():
+        findings.append(f"direct_dda(Q={{Q}},single={{single_row_dom}}):nan")
+    cond = ((got_bhcq - ref).abs() / mag).max().item()
+    if cond >= 2e-6:
+        findings.append(f"direct_dda(Q={{Q}},single={{single_row_dom}}):cond={{cond:.2e}}")
+
+for _q, _s in ((128, 128), (128, 293), (256, 256), (256, 549)):
+    _check_direct_dda(_q, _s, False, _q + _s)
+    _check_direct_dda(_q, _s, True, _q + _s + 1000)
 
 # Non-monotonic seq_idx (reused doc ID 0 after doc 1) must match split-on-change recurrence.
 torch.manual_seed(99)

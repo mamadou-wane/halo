@@ -170,14 +170,16 @@ notes: >-
   in fp32 across chunks and documents (where base's packed path sums per-batch bf16 dD). On identical 4096-token
   release-shape bf16 inputs (H=64 and H=128, unpacked and packed) on H200, fused-vs-base relative L2 distance is
   3.74e-4 to 5.52e-4 (out), 2.45e-4 to 6.14e-4 (dA; 7.48e-4 on B300 at 2825fee2), 1.11e-3 to 2.02e-3 (dx/dB/dC), and
-  <= 3.92e-3 (ddt/dD/dbias). Zero register spills verified across all 14 kernels on H200 SM90 device, offline
-  sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2; H200 replay stress passed 3.15e9 CTAs each on
-  _chunk_scan_fwd_kernel and _bwd_db_kernel with 0 mismatches (positive control at (4,2) failed with 148,715 bad
-  elements). On 1x H200 (not a kit result: custom 14-layer unpacked script against kernels-off path), a 25-step LoRA
-  SFT gate at seq=4096 passed all three compare.py bars (step1 0.022%, max band 0.358%, mean 0.022%, 1.440x, 173.69 ms
-  to 120.64 ms); at seq=1024 (two repeats per side), step1 is 0.008% at 1.14x to 1.32x while unmodified base-vs-base
-  repeat spread reaches 0.591% on loss_mean and 4.15% max band from stock FA3/MoE backward atomics (fused-vs-fused
-  0.190% / 2.23%). Pending 8x H200 compare.py sweep.
+  <= 3.93e-3 (ddt/dD/dbias). Zero register spills verified across all 14 kernels on H200 SM90 device, offline
+  sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2. On H200 replay stress, _chunk_scan_fwd_kernel passed
+  3.15e9 CTAs with 0 mismatches while its (4,2) positive control failed with 148,715 bad elements; _bwd_db_kernel's
+  num_stages=1 fix is pinned by the SM90 TTGIR pendings=0 test (and passed 3.15e9 replay CTAs with 0 mismatches, while
+  its (4,2) config showed 0 bad in 6.55e7 CTAs). On 1x H200 (not a kit result: custom 14-layer unpacked script against
+  kernels-off path), a 25-step LoRA SFT gate at seq=4096 passed all three compare.py bars (step1 0.022%, max band
+  0.358%, mean 0.022%, 1.440x, 173.69 ms to 120.64 ms). At seq=1024, step1 is 0.008% at 1.14x to 1.32x (base 70.6 to
+  95.4 ms vs fused 61.6 to 72.6 ms), while fused-vs-base loss_mean differs 0.013% to 1.12% (max band 1.10% to 6.50%)
+  across five pairings in two jobs; two unmodified base runs differ by 0.591% / 4.15%, so this script cannot resolve
+  the 0.5% bar at seq=1024. Pending 8x H200 compare.py sweep.
 limitations: "Scoped to Nemotron-H Mamba-2 mixers on CUDA bf16/fp16 (fp32 scan calls stay on the eager per-group path and log once on rank 0; causal_conv1d and MoE/attention layers are unchanged)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
