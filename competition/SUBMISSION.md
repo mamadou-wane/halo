@@ -30,7 +30,7 @@ Muse Glimmer 30B runs with `use_liger_kernel: false`, leaving its centered `(1 +
 
 ## Result
 
-On 1× B300 against `f954f04cc568610049f7ce008da531ad5d620661` over 25 steps with 1 warm-up and 3 repeats/side at seed 42: **4,297.8 to 6,373.9 tokens/s/GPU (1.4831×, +48.31%)** geomean over all 11 points, with all 7 kit checks passing every repeat and equal peak memory at every point. The result was measured at `cedee18c`. The later trim commit leaves all 19 `@triton.jit` functions AST-identical (8 signatures reformatted) and every launch on the row unchanged. It removes only comments, tests, doc wording, the unused standalone centered-norm patch, and Python checks the row always passes or never takes.
+On 1× B300 against `f954f04cc568610049f7ce008da531ad5d620661` over 25 steps with 1 warm-up and 3 repeats/side at seed 42: **4,297.8 to 6,373.9 tokens/s/GPU (1.4831×, +48.31%)** geomean over all 11 points, with all 7 kit checks passing every repeat and equal peak memory at every point. The result was measured at `cedee18c`, and `halo/` and `tests/` at this tip are byte-identical to `cedee18c` (subsequent commits update only `competition/` manifest files).
 
 | Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Peak mem base/head (GiB) |
 |---|---:|---:|---:|

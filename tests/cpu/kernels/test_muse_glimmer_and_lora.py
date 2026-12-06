@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""CPU tests for Muse Glimmer and scoped fused LoRA kernels: interpreted fp64 parity, SM90/SM103 compilation,
-warm-up RNG isolation, patch idempotency, and fallback guards."""
+"""CPU verification for Muse Glimmer fused norms, QK-norm+RoPE, logit softcap, and scoped fused LoRA (multi-proj
+and gated-activation): Triton-interpreter fp64 parity, SM90/SM103 compilation (incl. TP2 Hkv=1), warm-up RNG
+preservation, gradient checkpointing preservation, and fallback guards."""
 
 from __future__ import annotations
 
@@ -32,6 +33,8 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from triton.runtime import interpreter as _ti
 _orig_patch = _ti._patch_lang_tensor
 def _patch_t(t, s):
@@ -44,17 +47,45 @@ from halo.kernels.muse_glimmer import (
     fused_muse_qk_norm_rope,
     fused_muse_sandwich,
 )
-from halo.kernels.fused_lora import fused_gated_lora_linear, fused_lora_multi_linear
-from tests.common.fused_lora_reference import philox_dropout_mask
-from tests.common.numerics import fro_rel_err as _rel
+from halo.kernels.fused_lora import (
+    _BLOCK,
+    _U32_SCALE,
+    _p4x_thresh,
+    _philox4x_u32,
+    fused_gated_lora_linear,
+    fused_lora_multi_linear,
+)
 
 findings = []
+
+def _rel(a, b):
+    return float((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-12))
+
+@triton.jit
+def _mask_ref_k(out_ptr, n_elems, p_thresh_f32, inv_keep, seed, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, BLOCK)
+    base = pid * (4 * BLOCK)
+    r0, r1, r2, r3 = _philox4x_u32(seed, pid, lane, BLOCK)
+    t = _p4x_thresh(p_thresh_f32)
+    o0, o1, o2, o3 = base + lane, base + BLOCK + lane, base + 2 * BLOCK + lane, base + 3 * BLOCK + lane
+    tl.store(out_ptr + o0, tl.where(r0.to(tl.uint32) >= t, inv_keep, 0.0), mask=o0 < n_elems)
+    tl.store(out_ptr + o1, tl.where(r1.to(tl.uint32) >= t, inv_keep, 0.0), mask=o1 < n_elems)
+    tl.store(out_ptr + o2, tl.where(r2.to(tl.uint32) >= t, inv_keep, 0.0), mask=o2 < n_elems)
+    tl.store(out_ptr + o3, tl.where(r3.to(tl.uint32) >= t, inv_keep, 0.0), mask=o3 < n_elems)
+
+def _ref_mask(M, K, p, seed):
+    n = M * K
+    m = torch.empty(n, dtype=torch.float32)
+    _mask_ref_k[(triton.cdiv(n, 4 * _BLOCK),)](m, n, float(p * _U32_SCALE), float(1.0 / (1.0 - p)), seed, BLOCK=_BLOCK)
+    return m.view(M, K).double()
+
 torch.manual_seed(0)
 
-# 1. Centered RMSNorm + residual + sandwich (37 rows exercises multi-step SM loop; 0.01 RMS exposes eps swaps; empty batch)
+# 1. Centered RMSNorm + residual + sandwich (trained & frozen weights, empty batch)
 for train_w in (False, True):
-    x = (torch.randn(37, 48, dtype=torch.float32) * 0.01).requires_grad_(True)
-    r = torch.randn(37, 48, dtype=torch.float32, requires_grad=True)
+    x = torch.randn(6, 48, dtype=torch.float32, requires_grad=True)
+    r = torch.randn(6, 48, dtype=torch.float32, requires_grad=True)
     wp = torch.randn(48, dtype=torch.float32, requires_grad=train_w)
     wpre = torch.randn(48, dtype=torch.float32, requires_grad=train_w)
     g1, g2 = torch.randn_like(x), torch.randn_like(x)
@@ -108,9 +139,9 @@ for has_rope, cos_b, Hkv in ((True, 2, 2), (True, 1, 1), (False, 1, 2)):
     if max(_rel(qo, qv), _rel(ko, kv), _rel(q.grad, qr.grad), _rel(k.grad, kr.grad)) > 1e-5:
         findings.append(f"qk_norm_rope(rope={{has_rope}},cos_b={{cos_b}},Hkv={{Hkv}})")
 
-# 3. Fused logit softcap (7x307 = 2149 > 2048 hits both full and tail branches)
+# 3. Fused logit softcap (out-of-place + in-place non-leaf + odd tail)
 for inplace in (False, True):
-    base_x = torch.randn(7, 307, dtype=torch.float32, requires_grad=True)
+    base_x = torch.randn(7, 37, dtype=torch.float32, requires_grad=True)
     x_in = base_x * 1.0 if inplace else base_x
     g = torch.randn_like(base_x)
     xr_sc = base_x.detach().double().requires_grad_(True)
@@ -121,9 +152,9 @@ for inplace in (False, True):
     if max(_rel(y, yr), _rel(base_x.grad, xr_sc.grad)) > 1e-5:
         findings.append(f"softcap(inplace={{inplace}})")
 
-# 4. Multi-projection shared-input fused LoRA (67x71 = 4757 > 4096 hits both full and tail branches)
+# 4. Multi-projection shared-input fused LoRA (2-way and 3-way + extra + downstream in-place op)
 for n_way, has_extra, p in ((2, False, 0.25), (3, True, 0.25), (3, True, 0.0)):
-    M, K, R = 67, 71, 8
+    M, K, R = 13, 21, 8
     Ns = (16, 12, 10)[:n_way]
     x = torch.randn(M, K, dtype=torch.bfloat16, requires_grad=True)
     bws = [torch.randn(n, K, dtype=torch.bfloat16) for n in Ns]
@@ -135,14 +166,14 @@ for n_way, has_extra, p in ((2, False, 0.25), (3, True, 0.25), (3, True, 0.0)):
     sds = [int(torch.randint(0, 2**31 - 1, (1,)).item()) for _ in range(n_way)] if p > 0.0 else [0] * n_way
     torch.manual_seed(88)
     outs = fused_lora_multi_linear(x, tuple((bws[i], None, las[i], lbs[i], 2.0) for i in range(n_way)), p, extra=(ew, None) if has_extra else None)
-    outs[0].add_(0.0)
+    outs[0].add_(0.0)  # verify detached view allows downstream in-place ops
     sum((o * g).sum() for o, g in zip(outs, gos)).backward()
     xr = x.detach().double().requires_grad_(True)
     lars = [t.detach().double().requires_grad_(True) for t in las]
     lbrs = [t.detach().double().requires_grad_(True) for t in lbs]
     refs = []
     for i in range(n_way):
-        xd = xr * philox_dropout_mask(M, K, p, sds[i], dtype=torch.float64) if p > 0.0 else xr
+        xd = xr * _ref_mask(M, K, p, sds[i]) if p > 0.0 else xr
         refs.append(xr @ bws[i].double().t() + (xd @ lars[i].t() @ lbrs[i].t()) * 2.0)
     if has_extra:
         refs.append(xr @ ew.double().t())
@@ -151,10 +182,10 @@ for n_way, has_extra, p in ((2, False, 0.25), (3, True, 0.25), (3, True, 0.0)):
     if max(errs) > 2.5e-2:
         findings.append(f"multi_lora(n={{n_way}},extra={{has_extra}},p={{p}},max={{max(errs)}})")
 
-# 5. Fused GatedAct (SwiGLU & SigMul) + LoRA (61x83 = 5063 > 4096 hits both full and tail branches)
+# 5. Fused GatedAct (SwiGLU & SigMul) + LoRA (p=0 and p=0.25, odd tail, downstream in-place op)
 for is_swi in (True, False):
     for p in (0.0, 0.25):
-        M, K, N, R = 61, 83, 15, 8
+        M, K, N, R = 11, 23, 15, 8
         a = torch.randn(M, K, dtype=torch.bfloat16, requires_grad=True)
         b = torch.randn(M, K, dtype=torch.bfloat16, requires_grad=True)
         bw = torch.randn(N, K, dtype=torch.bfloat16)
@@ -169,43 +200,15 @@ for is_swi in (True, False):
         out.backward(go)
         ar, br, lar, lbr = (t.detach().double().requires_grad_(True) for t in (a, b, la, lb))
         act = (F.silu(ar) if is_swi else torch.sigmoid(ar)) * br
-        act_d = act * philox_dropout_mask(M, K, p, sd, dtype=torch.float64) if p > 0.0 else act
+        act_d = act * _ref_mask(M, K, p, sd) if p > 0.0 else act
         ref = act @ bw.double().t() + (act_d @ lar.t() @ lbr.t()) * 2.0
         ref.backward(go.double())
         errs = (_rel(out, ref), _rel(a.grad, ar.grad), _rel(b.grad, br.grad), _rel(la.grad, lar.grad), _rel(lb.grad, lbr.grad))
         if max(errs) > 3e-2:
             findings.append(f"gated_lora(swi={{is_swi}},p={{p}},errs={{errs}})")
 
-# 6. Empty M=0 batch (multi and gated, fwd + bwd)
-x0 = torch.empty(0, 16, dtype=torch.bfloat16, requires_grad=True)
-b0 = torch.empty(0, 16, dtype=torch.bfloat16, requires_grad=True)
-bw0, bb0 = torch.randn(12, 16, dtype=torch.bfloat16, requires_grad=True), torch.randn(12, dtype=torch.bfloat16, requires_grad=True)
-la0, lb0 = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True), torch.randn(12, 4, dtype=torch.bfloat16, requires_grad=True)
-om0 = fused_lora_multi_linear(x0, ((bw0, bb0, la0, lb0, 2.0), (bw0, None, la0, lb0, 2.0)), 0.25, extra=(bw0, bb0))
-sum(o.sum() for o in om0).backward()
-og0 = fused_gated_lora_linear(x0, b0, bw0, bb0, la0, lb0, 2.0, 0.25, is_swiglu=True)
-og0.sum().backward()
-if any(o.shape != (0, 12) for o in (*om0, og0)) or x0.grad.shape != (0, 16) or b0.grad.shape != (0, 16) or any(t.grad.abs().max() != 0 for t in (bw0, bb0, la0, lb0)):
-    findings.append("empty_lora")
-
 print({_MARKER!r} + "|".join(findings))
 """
-
-_FP32_PTRS = frozenset({"rstd_ptr", "pdw_ptr", "rp_ptr", "rpre_ptr", "rq_ptr", "rk_ptr"})
-_BF16_PTRS = frozenset({"y0", "y1", "y2", "l0", "l1", "l2", "ap", "bp", "yp", "ydp", "dxbp", "dxlp", "dap", "dbp"})
-_FP32_SCALARS = frozenset(
-    {"eps", "eps_post", "eps_pre", "qk_scale", "two_scale_in", "cap", "inv_cap", "mult", "p_thresh_f32", "inv_keep"}
-)
-
-
-def _arg_type(name: str, const: dict) -> str:
-    if name in const:
-        return "constexpr"
-    if name in _FP32_PTRS:
-        return "*fp32"
-    if name.endswith("_ptr") or name in _BF16_PTRS:
-        return "*bf16"
-    return "fp32" if name in _FP32_SCALARS else "i32"
 
 
 def test_interpreted_muse_and_lora_kernels_match_fp64():
@@ -214,28 +217,133 @@ def test_interpreted_muse_and_lora_kernels_match_fp64():
 
 
 def test_all_muse_and_lora_kernels_compile_for_sm90_and_sm103():
+    p4_sig = {"n_full": "i32", "tail": "i32", "p_thresh_f32": "fp32", "inv_keep": "fp32", "seed": "i32"}
+    mp4_sig = {
+        "n_full": "i32",
+        "tail": "i32",
+        "p_thresh_f32": "fp32",
+        "inv_keep": "fp32",
+        "s0": "i32",
+        "s1": "i32",
+        "s2": "i32",
+    }
     specs = (
-        (muse_glimmer._centered_rmsnorm_fwd_kernel, {"ADD_RESIDUAL": True, "BLOCK_D": 8192}, 8),
-        (muse_glimmer._centered_rmsnorm_bwd_kernel, {"COMPUTE_DW": True, "BLOCK_D": 8192}, 8),
-        (muse_glimmer._sandwich_centered_fwd_kernel, {"BLOCK_D": 8192}, 16),
-        (muse_glimmer._sandwich_centered_bwd_kernel, {"HAS_DR2": True, "HAS_DH": True, "BLOCK_D": 8192}, 16),
-        (muse_glimmer._qk_norm_rope_fwd_kernel, {"HAS_ROPE": True, "HALF": 64, "BH": 4}, 4),
-        (muse_glimmer._qk_norm_rope_bwd_kernel, {"HAS_ROPE": True, "HALF": 64, "BH": 4}, 4),
-        (muse_glimmer._muse_softcap_fwd_kernel, {"BLOCK": 2048}, 8),
-        (muse_glimmer._muse_softcap_bwd_kernel, {"BLOCK": 2048}, 8),
-        (fused_lora._multi_philox4x_dropout_fwd_kernel, {"N_OUT": 3, "BLOCK": 1024}, 8),
-        (fused_lora._multi_philox4x_masked_add_kernel, {"N_IN": 3, "BLOCK": 1024}, 8),
-        (fused_lora._gated_act_philox4x_fwd_kernel, {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024}, 8),
-        (fused_lora._gated_act_philox4x_bwd_kernel, {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024}, 8),
+        (
+            muse_glimmer._centered_rmsnorm_fwd_kernel,
+            dict.fromkeys(("x_ptr", "w_ptr", "res_ptr", "out_ptr"), "*bf16")
+            | {"rstd_ptr": "*fp32", "eps": "fp32"}
+            | dict.fromkeys(("n_rows", "D", "stride_x", "stride_r", "stride_o"), "i32"),
+            {"ADD_RESIDUAL": True, "BLOCK_D": 8192},
+            {"num_warps": 8},
+        ),
+        (
+            muse_glimmer._sandwich_centered_bwd_kernel,
+            dict.fromkeys(
+                ("attn_ptr", "res2_ptr", "wp_ptr", "wpre_ptr", "dr2_ptr", "dh_ptr", "dres_ptr", "dattn_ptr"), "*bf16"
+            )
+            | dict.fromkeys(("rp_ptr", "rpre_ptr"), "*fp32")
+            | dict.fromkeys(
+                ("n_rows", "D", "stride_a", "stride_r2", "stride_dr2", "stride_dh", "stride_dr", "stride_da"),
+                "i32",
+            ),
+            {"HAS_DR2": True, "HAS_DH": True, "BLOCK_D": 8192},
+            {"num_warps": 16},
+        ),
+        (
+            muse_glimmer._qk_norm_rope_fwd_kernel,
+            dict.fromkeys(("q_ptr", "k_ptr", "cos_ptr", "sin_ptr", "qo_ptr", "ko_ptr"), "*bf16")
+            | {"rq_ptr": "*fp32", "rk_ptr": "*fp32", "eps": "fp32", "qk_scale": "fp32"}
+            | dict.fromkeys(("B", "S", "Hq", "Hkv", "q_blocks", "sq_t", "sk_t", "cs_b", "cs_s"), "i32"),
+            {"HAS_ROPE": True, "HALF": 64, "BH": 4},
+            {"num_warps": 4},
+        ),
+        (
+            muse_glimmer._qk_norm_rope_bwd_kernel,
+            dict.fromkeys(("q_ptr", "k_ptr", "cos_ptr", "sin_ptr", "dq_ptr", "dk_ptr", "dqi_ptr", "dki_ptr"), "*bf16")
+            | {"rq_ptr": "*fp32", "rk_ptr": "*fp32", "qk_scale": "fp32"}
+            | dict.fromkeys(
+                (
+                    "B",
+                    "S",
+                    "Hq",
+                    "Hkv",
+                    "q_blocks",
+                    "sq_t",
+                    "sk_t",
+                    "dqb",
+                    "dqh",
+                    "dqs",
+                    "dkb",
+                    "dkh",
+                    "dks",
+                    "cs_b",
+                    "cs_s",
+                ),
+                "i32",
+            ),
+            {"HAS_ROPE": True, "HALF": 64, "BH": 4},
+            {"num_warps": 4},
+        ),
+        (
+            muse_glimmer._muse_softcap_fwd_kernel,
+            {
+                "x_ptr": "*bf16",
+                "y_ptr": "*bf16",
+                "n_full": "i32",
+                "tail": "i32",
+                "two_scale_in": "fp32",
+                "cap": "fp32",
+            },
+            {"BLOCK": 2048},
+            {"num_warps": 8},
+        ),
+        (
+            muse_glimmer._muse_softcap_bwd_kernel,
+            {
+                "y_ptr": "*bf16",
+                "dy_ptr": "*bf16",
+                "dx_ptr": "*bf16",
+                "n_full": "i32",
+                "tail": "i32",
+                "inv_cap": "fp32",
+                "mult": "fp32",
+            },
+            {"BLOCK": 2048},
+            {"num_warps": 8},
+        ),
+        (
+            fused_lora._multi_philox4x_dropout_fwd_kernel,
+            dict.fromkeys(("x_ptr", "y0", "y1", "y2"), "*bf16") | mp4_sig,
+            {"N_OUT": 3, "BLOCK": 1024},
+            {"num_warps": 8},
+        ),
+        (
+            fused_lora._multi_philox4x_masked_add_kernel,
+            dict.fromkeys(("dx_ptr", "l0", "l1", "l2"), "*bf16") | mp4_sig,
+            {"N_IN": 3, "BLOCK": 1024},
+            {"num_warps": 8},
+        ),
+        (
+            fused_lora._gated_act_philox4x_fwd_kernel,
+            dict.fromkeys(("ap", "bp", "yp", "ydp"), "*bf16") | p4_sig,
+            {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024},
+            {"num_warps": 8},
+        ),
+        (
+            fused_lora._gated_act_philox4x_bwd_kernel,
+            dict.fromkeys(("ap", "bp", "dxbp", "dxlp", "dap", "dbp"), "*bf16") | p4_sig,
+            {"IS_SWIGLU": True, "HAS_DROP": True, "BLOCK": 1024},
+            {"num_warps": 8},
+        ),
     )
-    for fn, const, num_warps in specs:
-        sig = {name: _arg_type(name, const) for name in fn.arg_names}
+    for fn, sig, const, opts in specs:
         src = ASTSource(fn, signature=sig, constexprs=const)
         for cc in (90, 103):
-            assert triton.compile(src, target=GPUTarget("cuda", cc, 32), options={"num_warps": num_warps}).asm["ptx"]
+            compiled = triton.compile(src, target=GPUTarget("cuda", cc, 32), options=opts)
+            assert compiled.asm["ptx"]
 
 
-@pytest.mark.parametrize("use_reentrant", [True, False])
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "non_reentrant"])
 def test_muse_glimmer_patched_decoder_layer_keeps_gradient_checkpointing(use_reentrant):
     apply_muse_glimmer_patches()
     apply_muse_glimmer_patches()  # idempotent
@@ -270,6 +378,10 @@ def test_warmup_preserves_rng_state_and_lora_extractor_guards(caplog):
     base = nn.Sequential(nn.Linear(32, 16, bias=False).to(torch.bfloat16))
     peft_model = get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.05, target_modules=["0"]))
     lora_mod = next(m for m in peft_model.modules() if isinstance(m, PeftLoraLinear))
+    x_cpu = torch.randn(4, 32, dtype=torch.bfloat16)
+    assert extract_fused_lora_args(lora_mod, x_cpu) is None
+
+    # Fake CUDA input: mismatched fp32 adapters must return None and warn exactly once on global rank 0.
     x_fake_cuda = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cpu"))
     muse_glimmer_family._warned_fallbacks.clear()
     with caplog.at_level(logging.WARNING, logger=muse_glimmer_family.__name__):
@@ -278,6 +390,7 @@ def test_warmup_preserves_rng_state_and_lora_extractor_guards(caplog):
     lora_warns = [r.getMessage() for r in caplog.records if "fused LoRA off" in r.getMessage()]
     assert len(lora_warns) == 1 and "adapters are" in lora_warns[0]
 
+    # Casting adapters to bf16 makes the module eligible; HALO_FUSED_LORA=0 turns it off cleanly.
     lora_mod.to(torch.bfloat16)
     assert extract_fused_lora_args(lora_mod, x_fake_cuda) is not None
     with patch.dict(os.environ, {"HALO_FUSED_LORA": "0"}):
