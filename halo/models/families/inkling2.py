@@ -47,6 +47,7 @@ from halo.kernels.inkling2_residuals import (
     warm_message_gate_kernels,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_graph import maybe_graphed_backbone
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import liger_flag_applied
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -626,7 +627,9 @@ def _causal_lm_forward(upstream, *, output_cls, is_conditional: bool):
             return upstream(self, **named, **kwargs)
         head, softcap, shift_labels, loss_kwargs, backbone_kwargs = prepared
         del named["labels"], named["logits_to_keep"]
-        outputs = self.model(**named, **backbone_kwargs)
+        outputs = maybe_graphed_backbone(self.model, named, backbone_kwargs)
+        if outputs is None:
+            outputs = self.model(**named, **backbone_kwargs)
         return _finish_head_after_backbone(
             self, outputs, head, softcap, labels, shift_labels, loss_kwargs, output_cls, is_conditional=is_conditional
         )
