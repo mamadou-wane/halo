@@ -34,7 +34,7 @@ partner_tracks: ["modal"]
 title: "Fused Triton Mamba-2 SSD chunk scan and strided grouped gated RMSNorm for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free zero-spill Triton kernels (verified on H200 SM90 device and offline sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2) in halo/kernels/mamba2_ssd.py using exact native-dtype C@B^T and TF32 fp32-operand intermediate contractions (num_stages=1 on scan_fwd and bwd_db for SM90 pendings=0), canonical seq_idx document isolation (zero host sync on training rows), double-float fp32 decay differences, folded subtraction-free dA backward reductions, recomputed intra-chunk CB to cut activation memory, and strided input/gate reads, warmed at load with forked RNG."
+description: "Replaces Nemotron-H's eager PyTorch per-group Mamba-2 chunk scan and grouped gated RMSNorm on CUDA with 14 atomic-free zero-spill Triton kernels (verified on H200 SM90 device, B300 SM103 device 22/22 in CUDA 13.2 via SM10x-only maxnreg caps leaving SM90 PTX unchanged from 7e74208b, and offline sm_90a/sm_103a ptxas) in halo/kernels/mamba2_ssd.py using exact native-dtype C@B^T and TF32 fp32-operand intermediate contractions (num_stages=1 on scan_fwd and bwd_db for SM90 pendings=0), canonical seq_idx document isolation (zero host sync on training rows), double-float fp32 decay differences, folded subtraction-free dA backward reductions, recomputed intra-chunk CB to cut activation memory, and strided input/gate reads, warmed at load with forked RNG."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -120,7 +120,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "modal (1x B300 kernel parity/spill verification and official mixer tests; 8x H200 compare.py sweep pending)"
+  used: "modal (1x B300 kernel parity/zero-spill verification, official mixer tests, and FA4 packing isolation)"
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -169,17 +169,22 @@ notes: >-
   intra/off/state/D reductions in fp32 without subtraction, rounds ddt once at output, and accumulates dt_bias and dD
   in fp32 across chunks and documents (where base's packed path sums per-batch bf16 dD). On identical 4096-token
   release-shape bf16 inputs (H=64 and H=128, unpacked and packed) on H200, fused-vs-base relative L2 distance is
-  3.74e-4 to 5.52e-4 (out), 2.45e-4 to 6.14e-4 (dA; 7.48e-4 on B300 at 2825fee2), 1.11e-3 to 2.02e-3 (dx/dB/dC), and
-  <= 3.93e-3 (ddt/dD/dbias). Zero register spills verified across all 14 kernels on H200 SM90 device, offline
-  sm_90a/sm_103a ptxas, and B300 SM103 device at 2825fee2. On H200 replay stress, _chunk_scan_fwd_kernel passed
+  3.74e-4 to 5.52e-4 (out), 2.45e-4 to 6.14e-4 (dA; 7.48e-4 on B300), 1.11e-3 to 2.02e-3 (dx/dB/dC), and
+  <= 3.93e-3 (ddt/dD/dbias). Zero register spills verified across all 14 kernels on H200 SM90 device (sm_90 PTX
+  byte-identical to 7e74208b and PTX-equivalent to 625d14ee), on B300 SM103 device (22/22 pass in halo:blackwell-1.3.0
+  CUDA 13.2 via SM10x-only maxnreg caps in _SM10X_MAXNREG: dstates 255, bwd_dcb 255, bwd_db 128), and across offline
+  sm_90a/sm_103a ptxas 12.9-13.3. Disclosure: 7e74208b without SM10x caps spilled on B300 CUDA 13.2 ptxas (spills=6 in
+  unpacked _chunk_scan_bwd_dstates_kernel, and spills=2 in fp32 _bwd_db_kernel under --regAllocOptLevel=2 when only
+  dstates was capped). On H200 replay stress (625d14ee, PTX-equivalent on sm_90), _chunk_scan_fwd_kernel passed
   3.15e9 CTAs with 0 mismatches while its (4,2) positive control failed with 148,715 bad elements; _bwd_db_kernel's
   num_stages=1 fix is pinned by the SM90 TTGIR pendings=0 test (and passed 3.15e9 replay CTAs with 0 mismatches, while
   its (4,2) config showed 0 bad in 6.55e7 CTAs). On 1x H200 (not a kit result: custom 14-layer unpacked script against
-  kernels-off path), a 25-step LoRA SFT gate at seq=4096 passed all three compare.py bars (step1 0.022%, max band
-  0.358%, mean 0.022%, 1.440x, 173.69 ms to 120.64 ms). At seq=1024, step1 is 0.008% at 1.14x to 1.32x (base 70.6 to
-  95.4 ms vs fused 61.6 to 72.6 ms), while fused-vs-base loss_mean differs 0.013% to 1.12% (max band 1.10% to 6.50%)
-  across five pairings in two jobs; two unmodified base runs differ by 0.591% / 4.15%, so this script cannot resolve
-  the 0.5% bar at seq=1024. Pending 8x H200 compare.py sweep.
+  kernels-off path at 625d14ee), a 25-step LoRA SFT gate at seq=4096 passed all three compare.py bars (step1 0.022%,
+  max band 0.358%, mean 0.022%, 1.440x, 173.69 ms to 120.64 ms). At seq=1024, step1 is 0.008% at 1.14x to 1.32x (base
+  70.6 to 95.4 ms vs fused 61.6 to 72.6 ms), while fused-vs-base loss_mean differs 0.013% to 1.12% (max band 1.10% to
+  6.50%, exceeding both the 0.5% mean bar and 5% band bar in 6b14ae07) across five pairings in two jobs; two unmodified
+  base runs differ by 0.591% mean / 4.15% max band (under 5%), so this script cannot resolve the 0.5% bar at seq=1024.
+  Pending 8x H200 compare.py sweep on HF Jobs.
 limitations: "Scoped to Nemotron-H Mamba-2 mixers on CUDA bf16/fp16 (fp32 scan calls stay on the eager per-group path and log once on rank 0; causal_conv1d and MoE/attention layers are unchanged)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

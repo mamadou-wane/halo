@@ -4,11 +4,13 @@ compilation, fallback guards, once-per-reason rank-0 logging, and warm-up RNG is
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -41,6 +43,7 @@ def _patch_t(t, s):
     _orig(t, s)
     t.__index__ = lambda self: int(self.handle.data.item())
 _ti._patch_lang_tensor = _patch_t
+from halo.kernels import mamba2_ssd as _m
 from halo.kernels.mamba2_ssd import fused_grouped_gated_rmsnorm, fused_mamba2_chunk_scan
 from tests.common.numerics import fro_rel_err as _rel
 
@@ -112,7 +115,6 @@ _check_scan("noD_noBias_noSoftplus", S=96, Q=32, has_d=False, has_bias=False, dt
 
 # Direct _chunk_cumsum_bwd_kernel check: NaN-poison unwritten off_row/off_col slots and plant 1e6 dominant elements
 # (both per-block and single-block J == r + 1 to isolate suf), asserting per-element |err| / sum|included terms| < 2e-6.
-from halo.kernels import mamba2_ssd as _m
 _cbwd = _m._chunk_cumsum_bwd_kernel
 def _check_direct_dda(Q, S, single_row_dom, seed):
     g = torch.Generator().manual_seed(seed)
@@ -137,6 +139,7 @@ def _check_direct_dda(Q, S, single_row_dom, seed):
             if r < J and (not single_row_dom or J == r + 1):
                 off_row[:, :, :, r, J * BM + int(torch.randint(0, BM, (1,), generator=g))] *= 1e6
     u_st = torch.randn((B, H, nc, Q), generator=g)
+    u_st[..., Q - 2] *= 1e6
     dda_off = torch.randn((B, H, nc, N_N, Q), generator=g)
     dda_part = torch.randn((B, H, nc, N_PN), generator=g)
     dd_part = torch.zeros((B, H, nc, Q))
@@ -170,12 +173,12 @@ def _check_direct_dda(Q, S, single_row_dom, seed):
         got_bhcq[:, :, c, :n] = ddt_raw.double()[:, c * Q : c * Q + n, :].permute(0, 2, 1)
         ref[:, :, c, n:], mag[:, :, c, n:] = 0.0, 1.0
     if torch.isnan(got_bhcq).any():
-        findings.append(f"direct_dda(Q={{Q}},single={{single_row_dom}}):nan")
+        findings.append(f"direct_dda(Q={{Q}},S={{S}},single={{single_row_dom}}):nan")
     cond = ((got_bhcq - ref).abs() / mag).max().item()
     if cond >= 2e-6:
-        findings.append(f"direct_dda(Q={{Q}},single={{single_row_dom}}):cond={{cond:.2e}}")
+        findings.append(f"direct_dda(Q={{Q}},S={{S}},single={{single_row_dom}}):cond={{cond:.2e}}")
 
-for _q, _s in ((128, 128), (128, 293), (256, 256), (256, 549)):
+for _q, _s in ((64, 64), (64, 165), (128, 128), (128, 293), (256, 256), (256, 549)):
     _check_direct_dda(_q, _s, False, _q + _s)
     _check_direct_dda(_q, _s, True, _q + _s + 1000)
 
@@ -250,17 +253,17 @@ _I64_SCALARS = frozenset(
 _FP32_SCALARS = frozenset({"dt_min", "dt_max", "eps"})
 
 
-def _arg_type(name: str, const: dict) -> str:
+def _arg_type(name: str, const: dict, *, stride_type: str = "i64") -> str:
     if name in const:
         return "constexpr"
     if name in _I32_PTRS:
-        return "*i32"
+        return "*fp32" if const.get("HAS_SEQ_IDX") is False else "*i32"
     if name in _BF16_PTRS:
-        return "*bf16"
+        return "*fp32" if const.get("DOT_PREC") == 0 else "*bf16"
     if name.endswith("_ptr"):
         return "*fp32"
     if name in _I64_SCALARS:
-        return "i64"
+        return stride_type
     return "fp32" if name in _FP32_SCALARS else "i32"
 
 
@@ -273,8 +276,16 @@ _WGMMA_WAIT_RE = re.compile(r"warp_group_dot_wait[^\n]*pendings\s*=\s*(\d+)")
 _SPILL_RE = re.compile(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads")
 
 
-def _compile_and_check_ptxas(fn, const: dict, opts: dict, cc: int) -> tuple[list[int], tuple[int, int, int]]:
-    sig = {name: _arg_type(name, const) for name in fn.arg_names}
+def _compile_and_check_ptxas(
+    fn,
+    const: dict,
+    opts: dict,
+    cc: int,
+    *,
+    stride_type: str = "i64",
+    extra_ptxas_args: tuple[str, ...] = (),
+) -> tuple[list[int], tuple[int, int, int]]:
+    sig = {name: _arg_type(name, const, stride_type=stride_type) for name in fn.arg_names}
     attrs = {
         (i,): [["tt.divisibility", 16]]
         for i, name in enumerate(fn.arg_names)
@@ -283,14 +294,14 @@ def _compile_and_check_ptxas(fn, const: dict, opts: dict, cc: int) -> tuple[list
     src = ASTSource(fn, signature=sig, constexprs=const, attrs=attrs)
     comp = triton.compile(src, target=GPUTarget("cuda", cc, 32), options=opts)
     pendings = [int(m) for m in _WGMMA_WAIT_RE.findall(comp.asm.get("ttgir", ""))]
-    ptxas_bin = get_ptxas(cc).path
+    ptxas_bin = get_ptxas().path if not inspect.signature(get_ptxas).parameters else get_ptxas(cc).path
     with tempfile.NamedTemporaryFile("w", suffix=".ptx", delete=False) as f:
         f.write(comp.asm["ptx"])
         ptx_path = f.name
     out_path = ptx_path + ".cubin"
     try:
         res = subprocess.run(
-            [ptxas_bin, "-v", f"--gpu-name=sm_{cc}a", ptx_path, "-o", out_path],
+            [ptxas_bin, "-v", *extra_ptxas_args, f"--gpu-name=sm_{cc}a", ptx_path, "-o", out_path],
             capture_output=True,
             text=True,
             check=True,
@@ -322,19 +333,43 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
         (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "OUT_FP32": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
         (mamba2_ssd._grouped_gated_rmsnorm_bwd_kernel, {"HAS_GATE": True, "COMPUTE_DW": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
     )  # fmt: skip
-    assert {fn for fn, _ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS) == set(mamba2_ssd._LAUNCH_CFGS)
-    for fn, const in specs:
-        opts = mamba2_ssd._LAUNCH_CFGS[fn]
+    assert {fn for fn, _ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS)
+    extra_specs = (
+        (
+            mamba2_ssd._chunk_scan_bwd_dstates_kernel,
+            base | {"HAS_SEQ_IDX": False, "BP": 64, "BN": 64, "BK": 64},
+            None,
+            "i64",
+        ),
+        (
+            mamba2_ssd._bwd_dcb_kernel,
+            {"HAS_SEQ_IDX": False, "DOT_PREC": 0, "H": 8, "G": 2, "R": 4, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 32, "N_Q": 4},
+            {"num_warps": 8, "num_stages": 2},
+            "i64",
+        ),
+        (
+            mamba2_ssd._bwd_db_kernel,
+            {"HAS_SEQ_IDX": False, "DOT_PREC": 0, "H": 8, "G": 2, "R": 4, "P": 64, "N": 128, "Q": 128, "BM": 32, "BN": 32, "BK": 32, "BP": 32},
+            {"num_warps": 4, "num_stages": 2},
+            "i32",
+        ),
+    )  # fmt: skip
+    for fn, const, base_cfg, stride_type in (*((f, c, None, "i64") for f, c in specs), *extra_specs):
         for cc in (90, 103):
-            pendings, (stack_bytes, spill_st, spill_ld) = _compile_and_check_ptxas(fn, const, opts, cc)
-            assert (stack_bytes, spill_st, spill_ld) == (0, 0, 0), (
-                f"{fn.__name__} sm_{cc}a spilled with opts={opts}: "
-                f"stack={stack_bytes}B spill_st={spill_st}B spill_ld={spill_ld}B"
-            )
-            if cc == 90:
-                assert all(p == 0 for p in pendings), (
-                    f"{fn.__name__} sm_90 TTGIR has non-zero warp_group_dot_wait pendings={pendings} with opts={opts}"
+            opts = mamba2_ssd._resolve_launch_cfg(fn, capability=(cc // 10, cc % 10), base_cfg=base_cfg)
+            ptxas_modes = ((), ("--regAllocOptLevel=2",)) if cc == 103 else ((),)
+            for extra_args in ptxas_modes:
+                pendings, (stack_bytes, spill_st, spill_ld) = _compile_and_check_ptxas(
+                    fn, const, opts, cc, stride_type=stride_type, extra_ptxas_args=extra_args
                 )
+                assert (stack_bytes, spill_st, spill_ld) == (0, 0, 0), (
+                    f"{fn.__name__} sm_{cc}a {extra_args} spilled with opts={opts}: "
+                    f"stack={stack_bytes}B spill_st={spill_st}B spill_ld={spill_ld}B"
+                )
+                if cc == 90:
+                    assert all(p == 0 for p in pendings), (
+                        f"{fn.__name__} sm_90 TTGIR has non-zero warp_group_dot_wait pendings={pendings} with opts={opts}"
+                    )
 
     # Negative control: verify the SM90 TTGIR pendings check catches the pipelined wgmma register-A UB on (8, 2).
     scan_const = base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}
@@ -342,6 +377,145 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
         mamba2_ssd._chunk_scan_fwd_kernel, scan_const, {"num_warps": 8, "num_stages": 2}, 90
     )
     assert any(p > 0 for p in bad_pendings), f"expected non-zero SM90 wgmma pendings at (8,2), got {bad_pendings}"
+
+
+def test_resolve_launch_cfg_gates_maxnreg_to_sm10x():
+    gated = {
+        mamba2_ssd._chunk_scan_bwd_dstates_kernel: 255,
+        mamba2_ssd._bwd_dcb_kernel: 255,
+        mamba2_ssd._bwd_db_kernel: 128,
+    }
+    assert dict(mamba2_ssd._SM10X_MAXNREG) == gated
+    for fn in mamba2_ssd._ALL_TRITON_KERNELS:
+        shipped = mamba2_ssd._LAUNCH_CFGS[fn]
+        for cap in ((8, 0), (9, 0)):
+            assert mamba2_ssd._resolve_launch_cfg(fn, capability=cap) == shipped
+        assert mamba2_ssd._resolve_launch_cfg(fn, torch.device("cpu")) == shipped
+        for cap in ((10, 0), (10, 3)):
+            expected = {**shipped, "maxnreg": gated[fn]} if fn in gated else shipped
+            assert mamba2_ssd._resolve_launch_cfg(fn, capability=cap) == expected
+
+    # SM90 leaves _LAUNCH_CFGS unchanged (no maxnreg on gated kernels; scan_fwd keeps maxnreg=255).
+    for fn in gated:
+        assert "maxnreg" not in mamba2_ssd._resolve_launch_cfg(fn, capability=(9, 0))
+    assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_fwd_kernel, capability=(9, 0)) == {
+        "num_warps": 8,
+        "num_stages": 1,
+        "maxnreg": 255,
+    }
+
+    # Device-query path and fp32 base_cfg overrides respect compute capability major 10.
+    cuda0 = torch.device("cuda", 0)
+    fp32_db = {"num_warps": 4, "num_stages": 2}
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_bwd_dstates_kernel, cuda0) == {
+            "num_warps": 4,
+            "num_stages": 1,
+            "maxnreg": 255,
+        }
+        assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._bwd_db_kernel, cuda0, base_cfg=fp32_db) == {
+            "num_warps": 4,
+            "num_stages": 2,
+            "maxnreg": 128,
+        }
+    with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
+        assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_bwd_dstates_kernel, cuda0) == {
+            "num_warps": 4,
+            "num_stages": 1,
+        }
+        assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._bwd_db_kernel, cuda0, base_cfg=fp32_db) == fp32_db
+
+
+def test_every_mamba2_launch_site_forwards_device_and_gates_sm10x():
+    opt_keys = ("num_warps", "num_stages", "maxnreg", "num_ctas")
+    gated = {
+        mamba2_ssd._chunk_scan_bwd_dstates_kernel: 255,
+        mamba2_ssd._bwd_dcb_kernel: 255,
+        mamba2_ssd._bwd_db_kernel: 128,
+    }
+    fp32_overrides = {
+        mamba2_ssd._chunk_state_fwd_kernel: {"num_warps": 8, "num_stages": 3},
+        mamba2_ssd._chunk_scan_fwd_kernel: {"num_warps": 8, "num_stages": 2},
+        mamba2_ssd._chunk_scan_bwd_dstates_kernel: {"num_warps": 8, "num_stages": 3},
+        mamba2_ssd._bwd_dcb_kernel: {"num_warps": 8, "num_stages": 2},
+        mamba2_ssd._bwd_dc_kernel: {"num_warps": 8, "num_stages": 2},
+        mamba2_ssd._bwd_db_kernel: {"num_warps": 4, "num_stages": 2},
+        mamba2_ssd._bwd_dx_ddt_dda_dd_kernel: {"num_warps": 8, "num_stages": 2},
+    }
+
+    def _run_suite(capability: tuple[int, int]):
+        launches: list[tuple[str, object, dict[str, int]]] = []
+        passed_devices: list[tuple[object, object]] = []
+        phase = ["bf16"]
+        orig_resolve = mamba2_ssd._resolve_launch_cfg
+
+        def _make_fake_run(kernel):
+            def _fake_run(*_args, **_kwargs):
+                launches.append((phase[0], kernel, {k: _kwargs[k] for k in opt_keys if k in _kwargs}))
+
+            return _fake_run
+
+        def _resolve_as_cuda(kernel, device=None, **kw):
+            passed_devices.append((kernel, device))
+            mapped = torch.device("cuda", 0) if device is not None and device.type == "cpu" else device
+            return orig_resolve(kernel, mapped, **kw)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(torch.cuda, "get_device_capability", return_value=capability))
+            stack.enter_context(patch.object(mamba2_ssd, "_resolve_launch_cfg", side_effect=_resolve_as_cuda))
+            for k in mamba2_ssd._ALL_TRITON_KERNELS:
+                stack.enter_context(patch.object(k, "run", _make_fake_run(k)))
+
+            seq = torch.tensor([[0] * 8 + [1] * 8], dtype=torch.int32)
+            for tag, dt in (("bf16", torch.bfloat16), ("fp32", torch.float32)):
+                phase[0] = tag
+                for sq in (None, seq):
+                    x = torch.randn(1, 16, 8, 8, dtype=dt, requires_grad=True)
+                    dt_t = torch.randn(1, 16, 8, dtype=dt, requires_grad=True)
+                    A = (-torch.ones(8, dtype=torch.float32)).requires_grad_(True)
+                    B_t = torch.randn(1, 16, 2, 8, dtype=dt, requires_grad=True)
+                    C_t = torch.randn(1, 16, 2, 8, dtype=dt, requires_grad=True)
+                    D = torch.ones(8, dtype=dt, requires_grad=True)
+                    bias = torch.zeros(8, dtype=torch.float32, requires_grad=True)
+                    init = torch.zeros(1, 8, 8, 8, dtype=torch.float32, requires_grad=True) if sq is None else None
+                    out, fin = mamba2_ssd.fused_mamba2_chunk_scan(
+                        x,
+                        dt_t,
+                        A,
+                        B_t,
+                        C_t,
+                        8,
+                        D=D,
+                        dt_bias=bias,
+                        initial_states=init,
+                        dt_softplus=True,
+                        return_final_states=True,
+                        seq_idx=sq,
+                    )
+                    (out.float().sum() + fin.sum()).backward()
+
+            phase[0] = "norm"
+            xn = torch.randn(1, 4, 64, dtype=torch.float32, requires_grad=True)
+            gn = torch.randn(1, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+            wn = torch.ones(64, dtype=torch.bfloat16, requires_grad=True)
+            mamba2_ssd.fused_grouped_gated_rmsnorm(xn, gn, wn, 32, 1e-5).float().sum().backward()
+
+        return launches, passed_devices
+
+    for cap in ((10, 3), (9, 0)):
+        launches, passed_devices = _run_suite(cap)
+        assert passed_devices and all(dev == torch.device("cpu") for _, dev in passed_devices), (
+            f"launch site omitted or altered device on {cap}: {[k.__name__ for k, d in passed_devices if d != torch.device('cpu')]}"
+        )
+        launched_kernels = {k for _, k, _ in launches}
+        assert launched_kernels == set(mamba2_ssd._ALL_TRITON_KERNELS)
+        assert sum(1 for _, k, _ in launches if k is mamba2_ssd._bmm_cb_fwd_kernel) == 8
+        assert len(launches) == len(passed_devices) == 54
+
+        for tag, k, opts in launches:
+            base = fp32_overrides[k] if tag == "fp32" and k in fp32_overrides else mamba2_ssd._LAUNCH_CFGS[k]
+            expected = {**base, "maxnreg": gated[k]} if cap[0] == 10 and k in gated else base
+            assert opts == expected, f"{k.__name__} ({tag}) on {cap}: got {opts}, expected {expected}"
 
 
 def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):

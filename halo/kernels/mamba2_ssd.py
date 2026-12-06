@@ -996,6 +996,31 @@ _LAUNCH_CFGS: dict[object, dict[str, int]] = {
     _grouped_gated_rmsnorm_bwd_kernel: {"num_warps": 4, "num_stages": 3},
 }
 _ALL_TRITON_KERNELS = tuple(_LAUNCH_CFGS)
+# CUDA 13.1/13.2 ptxas spills these on SM10x (bwd_db fp32 too under --regAllocOptLevel=2 unless capped at 128);
+# the caps cost H200 time, so they are SM10x only.
+_SM10X_MAXNREG: dict[object, int] = {
+    _chunk_scan_bwd_dstates_kernel: 255,
+    _bwd_dcb_kernel: 255,
+    _bwd_db_kernel: 128,
+}
+
+
+def _resolve_launch_cfg(
+    kernel: object,
+    device: torch.device | None = None,
+    *,
+    base_cfg: dict[str, int] | None = None,
+    capability: tuple[int, int] | None = None,
+) -> dict[str, int]:
+    cfg = _LAUNCH_CFGS[kernel] if base_cfg is None else base_cfg
+    if capability is None:
+        if device is None or device.type != "cuda":
+            return cfg
+        capability = torch.cuda.get_device_capability(device)
+    maxnreg = _SM10X_MAXNREG.get(kernel)
+    if capability[0] == 10 and maxnreg is not None and "maxnreg" not in cfg:
+        return {**cfg, "maxnreg": maxnreg}
+    return cfg
 
 
 class _FusedMamba2ChunkScan(torch.autograd.Function):
@@ -1045,7 +1070,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             dt_c, a_c, bias_c, dt_out, da_hi, da_lo,
             S, n_chunks, dt_c.stride(0), dt_c.stride(1), float(dt_min), float(dt_max),
             HAS_BIAS=dt_bias is not None, DT_SOFTPLUS=dt_softplus, H=H, Q=Q, BQ=bq,
-            **_LAUNCH_CFGS[_chunk_cumsum_fwd_kernel],
+            **_resolve_launch_cfg(_chunk_cumsum_fwd_kernel, dev),
         )  # fmt: skip
 
         chunk_states = torch.empty((B, n_chunks, H, P, N), device=dev, dtype=torch.float32)
@@ -1057,7 +1082,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk,
-            **(_LAUNCH_CFGS[_chunk_state_fwd_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 3}),
+            **_resolve_launch_cfg(
+                _chunk_state_fwd_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 3}
+            ),
         )  # fmt: skip
 
         states_in = torch.empty_like(chunk_states)
@@ -1067,7 +1094,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             chunk_states, da_hi, init_c, seq_c, states_in, fin,
             S, n_chunks, sseq_b,
             HAS_INIT=initial_states is not None, HAS_FINAL=return_final_states, HAS_SEQ_IDX=has_seq,
-            H=H, PN=P * N, Q=Q, BPN=bpn, **_LAUNCH_CFGS[_state_passing_fwd_kernel],
+            H=H, PN=P * N, Q=Q, BPN=bpn, **_resolve_launch_cfg(_state_passing_fwd_kernel, dev),
         )  # fmt: skip
 
         cb = torch.empty((B, n_chunks, G, Q, Q), device=dev, dtype=torch.float32)
@@ -1079,7 +1106,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2),
             DOT_PREC=cb_prec,
-            G=G, N=N, Q=Q, BM=bm_cb, BN=bm_cb, BK=bn, **_LAUNCH_CFGS[_bmm_cb_fwd_kernel],
+            G=G, N=N, Q=Q, BM=bm_cb, BN=bm_cb, BK=bn, **_resolve_launch_cfg(_bmm_cb_fwd_kernel, dev),
         )  # fmt: skip
 
         out = torch.empty((B, S, H, P), device=dev, dtype=torch.float32)
@@ -1090,7 +1117,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
-            **(_LAUNCH_CFGS[_chunk_scan_fwd_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}),
+            **_resolve_launch_cfg(
+                _chunk_scan_fwd_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}
+            ),
         )  # fmt: skip
 
         ctx.save_for_backward(
@@ -1175,7 +1204,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2),
             DOT_PREC=cb_prec,
-            G=G, N=N, Q=Q, BM=bm, BN=bm, BK=bn, **_LAUNCH_CFGS[_bmm_cb_fwd_kernel],
+            G=G, N=N, Q=Q, BM=bm, BN=bm, BK=bn, **_resolve_launch_cfg(_bmm_cb_fwd_kernel, dev),
         )  # fmt: skip
 
         # 1. Local dstates_in from off-diagonal output
@@ -1185,7 +1214,11 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, R=R, P=P, N=N, Q=Q, BP=bp, BN=bn, BK=bk,
-            **(_LAUNCH_CFGS[_chunk_scan_bwd_dstates_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 3}),
+            **_resolve_launch_cfg(
+                _chunk_scan_bwd_dstates_kernel,
+                dev,
+                base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 3},
+            ),
         )  # fmt: skip
 
         # 2. Reverse state passing -> dchunk_states, dinitial_states, ddA_cs[Q-1]
@@ -1198,7 +1231,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             states_in, dsloc, da_hi, dfin if dfin is not None else a_c, seq_arg, dcs, dinit, dda_part,
             S, n_chunks, sseq_b,
             HAS_INIT=has_init, HAS_DFIN=dfin is not None, HAS_SEQ_IDX=has_seq,
-            H=H, PN=P * N, Q=Q, BPN=bpn, N_PN=n_pn, **_LAUNCH_CFGS[_state_passing_bwd_kernel],
+            H=H, PN=P * N, Q=Q, BPN=bpn, N_PN=n_pn, **_resolve_launch_cfg(_state_passing_bwd_kernel, dev),
         )  # fmt: skip
 
         # 3. dCB (32x32 lower-tri tiles: 0 spills, 4x smaller diag cumsum) + split dC (64x32: 0 spills), dB
@@ -1215,7 +1248,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, Q=Q, BM=bm_dcb, BN=bm_dcb, BP=bp, N_Q=n_q_dcb,
-            **(_LAUNCH_CFGS[_bwd_dcb_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}),
+            **_resolve_launch_cfg(
+                _bwd_dcb_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}
+            ),
         )  # fmt: skip
 
         bn_dc = min(32, bn)
@@ -1228,7 +1263,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BN=bn_dc, BK=bk, BP=bp, N_N=n_n_dc,
-            **(_LAUNCH_CFGS[_bwd_dc_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}),
+            **_resolve_launch_cfg(
+                _bwd_dc_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}
+            ),
         )  # fmt: skip
         n_n = triton.cdiv(N, bn)
 
@@ -1239,7 +1276,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BN=bn, BK=bk, BP=bp,
-            **(_LAUNCH_CFGS[_bwd_db_kernel] if inter_prec != 0 else {"num_warps": 4, "num_stages": 2}),
+            **_resolve_launch_cfg(
+                _bwd_db_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 4, "num_stages": 2}
+            ),
         )  # fmt: skip
 
         # 4. dx, ddt_out, u_st, dD (atomic-free deterministic reductions)
@@ -1255,7 +1294,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
             H=H, G=G, R=R, P=P, N=N, Q=Q, BM=bm, BP=bp, BK=bk, BN=bn,
-            **(_LAUNCH_CFGS[_bwd_dx_ddt_dda_dd_kernel] if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}),
+            **_resolve_launch_cfg(
+                _bwd_dx_ddt_dda_dd_kernel, dev, base_cfg=None if inter_prec != 0 else {"num_warps": 8, "num_stages": 2}
+            ),
         )  # fmt: skip
         # 5. Subtraction-free d(dA) assembly (folded intra/off/part/D reductions) + softplus/clamp chain rule
         ddt_raw = torch.empty((B, S, H), device=dev, dtype=dt_dt)
@@ -1269,7 +1310,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             S, n_chunks, dt_c.stride(0), dt_c.stride(1), float(dt_min), float(dt_max),
             HAS_BIAS=dt_bias is not None, HAS_D=D is not None, DT_SOFTPLUS=dt_softplus,
             H=H, Q=Q, BQ=bq, N_Q=n_q_dcb, BM_DCB=bm_dcb, N_N=n_n_dc, N_PN=n_pn, BPN_PART=bpn_part,
-            **_LAUNCH_CFGS[_chunk_cumsum_bwd_kernel],
+            **_resolve_launch_cfg(_chunk_cumsum_bwd_kernel, dev),
         )  # fmt: skip
 
         param_sums = param_part.sum(dim=1)
@@ -1318,7 +1359,11 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
                 x2, g2, w_c, y, rstd, M, x2.stride(0), g2.stride(0), float(eps),
                 HAS_GATE=gate is not None, OUT_FP32=out_dtype == torch.float32,
                 N_GROUPS=n_groups, GROUP_SIZE=group_size, BLOCK=block,
-                **(_LAUNCH_CFGS[_grouped_gated_rmsnorm_fwd_kernel] if block <= 1024 else {"num_warps": 8, "num_stages": 3}),
+                **_resolve_launch_cfg(
+                    _grouped_gated_rmsnorm_fwd_kernel,
+                    x.device,
+                    base_cfg=None if block <= 1024 else {"num_warps": 8, "num_stages": 3},
+                ),
             )  # fmt: skip
         ctx.save_for_backward(x2, g2 if gate is not None else None, w_c, rstd)
         ctx.meta = (shape, D, M, n_groups, group_size, block, x.dtype, gate.dtype if gate is not None else x.dtype)
@@ -1340,7 +1385,11 @@ class _FusedGroupedGatedRMSNorm(torch.autograd.Function):
                 x2, g_arg, w_c, rstd, dy, dx, dg, dw_buf, M, x2.stride(0), g_arg.stride(0), dy.stride(0),
                 HAS_GATE=g2 is not None, COMPUTE_DW=c_dw,
                 N_GROUPS=n_groups, GROUP_SIZE=group_size, BLOCK=block,
-                **(_LAUNCH_CFGS[_grouped_gated_rmsnorm_bwd_kernel] if block <= 1024 else {"num_warps": 8, "num_stages": 3}),
+                **_resolve_launch_cfg(
+                    _grouped_gated_rmsnorm_bwd_kernel,
+                    x2.device,
+                    base_cfg=None if block <= 1024 else {"num_warps": 8, "num_stages": 3},
+                ),
             )  # fmt: skip
         dw = dw_buf.sum(dim=0).to(w_c.dtype) if (c_dw and M > 0) else (torch.zeros_like(w_c) if c_dw else None)
         return dx.view(shape), (dg.view(shape) if g2 is not None else None), dw, None, None
