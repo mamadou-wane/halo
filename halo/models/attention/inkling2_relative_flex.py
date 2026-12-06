@@ -43,6 +43,12 @@ class _WarmupCall(NamedTuple):
     scaling: float
 
 
+def clear_row_masks(position_ids: torch.Tensor) -> None:
+    """Drop cached per-forward row masks on ``position_ids`` so the next forward rebuilds them."""
+    if hasattr(position_ids, _ROW_MASKS_ATTR):
+        delattr(position_ids, _ROW_MASKS_ATTR)
+
+
 def _row_mask(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int
 ) -> RowMask:

@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Single-GPU CUDA tests for Inkling 2 short-sequence CUDA graph capture:
-10-step bit-exact (or tight) loss & LoRA grad parity vs eager at 1024x1 and 2048x1 under unmodified Halo reentrant
-gradient checkpointing + grouped-GEMM EP1, covering zero_grad(set_to_none=True), gradient_accumulation_steps=2,
-packed moving document restarts, varying-length non-capture, and peak memory <= eager at 1024x1, 2048x1, and 4096x1."""
+10-step bit-exact (0.0 diff) loss & LoRA grad parity vs eager at 1024x1 (position_ids=None and packed), 2048x1,
+4096x1, gradient_accumulation_steps=2, and two overlapping forwards before one backward under unmodified Halo
+reentrant gradient checkpointing + LigerRMSNorm + grouped-GEMM EP1, plus varying-shape non-capture and bounded
+peak memory (<= 15% + 64 MiB over eager on tiny models) for single and two-graph LRU caches."""
 
 from __future__ import annotations
 
@@ -96,6 +97,24 @@ def _run_training(
     return losses, grads
 
 
+def _assert_bit_exact(label: str, e_losses, g_losses, e_grads, g_grads) -> None:
+    max_loss_diff = max(abs(a - b) for a, b in zip(e_losses, g_losses, strict=True))
+    max_grad_diff = 0.0
+    bit_exact_grads = True
+    for eg, gg in zip(e_grads, g_grads, strict=True):
+        for name in eg:
+            diff = (eg[name].float() - gg[name].float()).abs().max().item()
+            max_grad_diff = max(max_grad_diff, diff)
+            bit_exact_grads &= torch.equal(eg[name], gg[name])
+    log(
+        f"  {label}: max_loss_diff={max_loss_diff:.3e} "
+        f"max_grad_diff={max_grad_diff:.3e} bit_exact_grads={bit_exact_grads}"
+    )
+    assert max_loss_diff == 0.0 and bit_exact_grads, (
+        f"{label} expected bit-exact parity, got loss={max_loss_diff:.3e} grad={max_grad_diff:.3e}"
+    )
+
+
 def check_parity_over_steps(
     seq: int, *, steps: int = 10, grad_accum: int = 1, packed: bool = True, pass_pos: bool = True
 ) -> None:
@@ -109,28 +128,66 @@ def check_parity_over_steps(
     )
 
     state = getattr(graph_model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
-    assert state is not None and len(state.cache) == 1, f"expected 1 captured graph at seq={seq}, got {state}"
-
-    max_loss_diff = max(abs(a - b) for a, b in zip(e_losses, g_losses, strict=True))
-    max_grad_diff = 0.0
-    bit_exact_grads = True
-    for eg, gg in zip(e_grads, g_grads, strict=True):
-        for name in eg:
-            diff = (eg[name].float() - gg[name].float()).abs().max().item()
-            max_grad_diff = max(max_grad_diff, diff)
-            bit_exact_grads &= torch.equal(eg[name], gg[name])
-    log(
-        f"  seq={seq} steps={steps} accum={grad_accum} packed={packed}: "
-        f"max_loss_diff={max_loss_diff:.3e} max_grad_diff={max_grad_diff:.3e} bit_exact_grads={bit_exact_grads}"
+    assert state is not None and len(state.cache) == 1 and state.captures == 1, f"expected 1 graph at seq={seq}"
+    entry = next(iter(state.cache.values()))
+    expected_replays = steps * grad_accum - 1
+    assert entry.replays == expected_replays, f"expected {expected_replays} replays, got {entry.replays}"
+    _assert_bit_exact(
+        f"seq={seq} steps={steps} accum={grad_accum} packed={packed} pass_pos={pass_pos} replays={entry.replays}",
+        e_losses,
+        g_losses,
+        e_grads,
+        g_grads,
     )
-    if grad_accum == 1:
-        assert max_loss_diff == 0.0 and bit_exact_grads, (
-            f"seq={seq} expected bit-exact parity at grad_accum=1, got loss={max_loss_diff:.3e} grad={max_grad_diff:.3e}"
-        )
-    else:
-        # Pairwise bf16 microbatch sum (g_0 + g_1) vs sequential per-layer bf16 accumulation differs by ~1 bf16 ULP.
-        assert max_loss_diff <= 1e-3, f"seq={seq} accum={grad_accum} loss drift {max_loss_diff:.3e}"
-        assert max_grad_diff <= 2e-3, f"seq={seq} accum={grad_accum} grad drift {max_grad_diff:.3e}"
+
+
+def check_two_forwards_before_one_backward() -> None:
+    eager_model = _build_lora_loop_model(seed=99)
+    graph_model = copy.deepcopy(eager_model)
+    vocab = eager_model.get_output_embeddings().weight.shape[0]
+    results = {}
+    for mode, flag in (("eager", "0"), ("graph", "1")):
+        model = eager_model if mode == "eager" else graph_model
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4, fused=True)
+        losses, grads = [], []
+        with patch.dict(os.environ, {ig.INKLING2_CUDA_GRAPH_ENV: flag}):
+            # First 2 regular steps arm and capture the (1, 1024) graph; step 2 sums two forwards before one backward;
+            # step 3 confirms the graph replays again after the overlapping step finishes.
+            for step in range(4):
+                opt.zero_grad(set_to_none=True)
+                if step == 2:
+                    ids_a, lab_a, pos_a = _make_batch(1024, 20, vocab, packed=True)
+                    ids_b, lab_b, pos_b = _make_batch(1024, 21, vocab, packed=True)
+                    loss_a = model(
+                        input_ids=ids_a, position_ids=pos_a, labels=lab_a, use_cache=False, skip_logits=True
+                    ).loss
+                    loss_b = model(
+                        input_ids=ids_b, position_ids=pos_b, labels=lab_b, use_cache=False, skip_logits=True
+                    ).loss
+                    total = 0.5 * (loss_a + loss_b)
+                    total.backward()
+                    losses.append(total.detach().float().item())
+                else:
+                    ids, lab, pos = _make_batch(1024, step, vocab, packed=True)
+                    loss = model(input_ids=ids, position_ids=pos, labels=lab, use_cache=False, skip_logits=True).loss
+                    loss.backward()
+                    losses.append(loss.detach().float().item())
+                grads.append({n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad})
+                opt.step()
+        results[mode] = (losses, grads)
+
+    state = getattr(graph_model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
+    assert state is not None and len(state.cache) == 1
+    entry = next(iter(state.cache.values()))
+    # Step 0 eager, step 1 capture+replay (1), step 2 first fwd replay (2) + second fwd eager, step 3 replay (3).
+    assert entry.replays == 3 and not entry.in_flight, f"unexpected state after overlapping fwd: {entry}"
+    _assert_bit_exact(
+        f"two_fwds_one_bwd replays={entry.replays}",
+        results["eager"][0],
+        results["graph"][0],
+        results["eager"][1],
+        results["graph"][1],
+    )
 
 
 def check_varying_shapes_never_capture() -> None:
@@ -142,8 +199,8 @@ def check_varying_shapes_never_capture() -> None:
             ids, labels, pos = _make_batch(seq, step, vocab, packed=False)
             model(input_ids=ids, position_ids=pos, labels=labels, use_cache=False, skip_logits=True).loss.backward()
     state = getattr(model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
-    assert state is not None and len(state.cache) == 0, (
-        f"varying shapes unexpectedly captured {len(state.cache)} graph(s)"
+    assert state is not None and len(state.cache) == 0 and state.captures == 0, (
+        f"varying shapes unexpectedly captured: {state}"
     )
 
 
@@ -164,11 +221,36 @@ def check_peak_memory_bounded() -> None:
                         input_ids=ids, position_ids=pos, labels=labels, use_cache=False, skip_logits=True
                     ).loss.backward()
             torch.cuda.synchronize()
+            if mode == "graph":
+                state = getattr(model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
+                assert state is not None and len(state.cache) == 1 and next(iter(state.cache.values())).replays == 3, (
+                    f"seq={seq} expected captured graph with 3 replays, got {state}"
+                )
             peaks[mode] = torch.cuda.max_memory_allocated() / 2**20
             del model
             torch.cuda.empty_cache()
         log(f"  seq={seq} peak alloc: eager={peaks['eager']:.1f} MiB, graph={peaks['graph']:.1f} MiB")
         assert peaks["graph"] <= peaks["eager"] * 1.15 + 64.0, f"seq={seq} unexpected graph memory spike: {peaks}"
+
+    # Two resident cached graphs (2048 + 4096 under MAX_CACHED_GRAPHS=2) stay bounded too.
+    torch.cuda.empty_cache()
+    model = _build_lora_loop_model(seed=12)
+    vocab = model.get_output_embeddings().weight.shape[0]
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    with patch.dict(os.environ, {ig.INKLING2_CUDA_GRAPH_ENV: "1"}):
+        for step, seq in enumerate((2048, 2048, 4096, 4096, 2048, 4096)):
+            model.zero_grad(set_to_none=True)
+            ids, labels, pos = _make_batch(seq, step, vocab, packed=True)
+            model(input_ids=ids, position_ids=pos, labels=labels, use_cache=False, skip_logits=True).loss.backward()
+    torch.cuda.synchronize()
+    state = getattr(model.base_model.model.model, ig._GRAPH_STATE_ATTR, None)
+    assert state is not None and len(state.cache) == 2 and state.captures == 2
+    two_peak = torch.cuda.max_memory_allocated() / 2**20
+    log(f"  two-graph LRU (2048+4096) peak alloc: {two_peak:.1f} MiB")
+    assert two_peak <= peaks["eager"] * 1.5 + 128.0, f"two-graph LRU memory spike: {two_peak:.1f} MiB"
+    del model
+    torch.cuda.empty_cache()
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_graph", partial_state=False)
@@ -192,8 +274,14 @@ def run(ctx) -> dict:
         lambda: check_parity_over_steps(2048, steps=10, grad_accum=1, packed=True),
     )
     record_check(
+        checks,
+        "parity_4096_10steps_packed",
+        lambda: check_parity_over_steps(4096, steps=10, grad_accum=1, packed=True),
+    )
+    record_check(
         checks, "parity_1024_grad_accum2", lambda: check_parity_over_steps(1024, steps=6, grad_accum=2, packed=True)
     )
+    record_check(checks, "parity_two_forwards_one_backward", check_two_forwards_before_one_backward)
     record_check(checks, "varying_shapes_never_capture", check_varying_shapes_never_capture)
     record_check(checks, "peak_memory_bounded", check_peak_memory_bounded)
     return {"checks": checks}

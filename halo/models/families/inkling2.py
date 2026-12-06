@@ -47,12 +47,12 @@ from halo.kernels.inkling2_residuals import (
     warm_message_gate_kernels,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.families.inkling2_graph import maybe_graphed_backbone
+from halo.models.families.inkling2_graph import run_graphed_backbone
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import liger_flag_applied
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.segment_markers import positions_restart
+from halo.models.segment_markers import cached_positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -66,10 +66,8 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
-_RESTARTS_ATTR = "_inkling2_restarts"
 
 
 def _both(name: str) -> tuple[type[nn.Module], type[nn.Module]]:
@@ -286,20 +284,12 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
     return cache[kernel_size]
 
 
-def _has_restart(position_ids: torch.Tensor) -> bool:
-    restarts = getattr(position_ids, _RESTARTS_ATTR, None)
-    if restarts is None:
-        restarts = positions_restart(position_ids)
-        setattr(position_ids, _RESTARTS_ATTR, restarts)
-    return restarts
-
-
 def _conv_doc_positions(convolution, hidden_states: torch.Tensor) -> torch.Tensor | None:
     """Per-token document positions for fused CUDA convolutions without running ``crossing_taps`` ``nonzero`` syncs."""
     positions = getattr(convolution, "document_positions", None)
     if positions is None or positions.dim() != 2:
         return None
-    if not _has_restart(positions):
+    if not cached_positions_restart(positions):
         return None
     if positions.shape[0] != 1:
         raise ValueError(
@@ -627,7 +617,7 @@ def _causal_lm_forward(upstream, *, output_cls, is_conditional: bool):
             return upstream(self, **named, **kwargs)
         head, softcap, shift_labels, loss_kwargs, backbone_kwargs = prepared
         del named["labels"], named["logits_to_keep"]
-        outputs = maybe_graphed_backbone(self.model, named, backbone_kwargs)
+        outputs = run_graphed_backbone(self.model, named, backbone_kwargs)
         if outputs is None:
             outputs = self.model(**named, **backbone_kwargs)
         return _finish_head_after_backbone(

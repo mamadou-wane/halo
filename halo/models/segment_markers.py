@@ -223,9 +223,27 @@ def flattened_document_positions(attention_mask: torch.Tensor) -> torch.Tensor:
     return (attention_mask.cumsum(dim=1) - 1)[attention_mask.bool()].unsqueeze(0)
 
 
+# Set on a forward's ``position_ids`` so repeated checks across layers reuse one host sync.
+_POSITIONS_RESTART_ATTR = "_halo_positions_restart"
+
+
 def positions_restart(position_ids: torch.Tensor) -> bool:
     """transformers' own test for a packed row (``_is_packed_sequence``), where its flash path goes varlen."""
     return bool((position_ids[..., 1:] == 0).any())
+
+
+def set_positions_restart(position_ids: torch.Tensor, restarts: bool) -> None:
+    """Record whether ``position_ids`` restarts so later layers skip ``positions_restart``'s host sync."""
+    setattr(position_ids, _POSITIONS_RESTART_ATTR, restarts)
+
+
+def cached_positions_restart(position_ids: torch.Tensor) -> bool:
+    """``positions_restart(position_ids)``, cached on the tensor so layers after the first do not sync again."""
+    restarts = getattr(position_ids, _POSITIONS_RESTART_ATTR, None)
+    if restarts is None:
+        restarts = positions_restart(position_ids)
+        set_positions_restart(position_ids, restarts)
+    return restarts
 
 
 def segment_marker_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
