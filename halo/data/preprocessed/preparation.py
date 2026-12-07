@@ -1,12 +1,17 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
 import datasets
-from datasets import Dataset, DatasetDict
+import pyarrow as pa
+from datasets import Dataset, DatasetDict, DatasetInfo
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.bulk_tokenization import LazyNativeTokenizer, fused_arrow_tokenize_and_pack
@@ -211,6 +216,99 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+_PARALLEL_SAVE_MIN_ROWS = 2048
+_PARALLEL_SAVE_MAX_SHARDS = 8
+
+
+def _is_int_or_int_list_type(arrow_type: pa.DataType) -> bool:
+    if pa.types.is_integer(arrow_type):
+        return True
+    if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        return pa.types.is_integer(arrow_type.value_type)
+    return False
+
+
+def _save_dataset_dict_parallel(splits: dict[str, Dataset], output_dir: str, num_proc: int) -> bool:
+    """Write a standard multi-file ``datasets`` layout across threads without process-spawn or table-pickling overhead.
+
+    Produces the exact directory structure, Arrow IPC streams, ``huggingface`` schema metadata, ``dataset_dict.json``,
+    ``state.json``, and ``dataset_info.json`` of ``DatasetDict.save_to_disk(num_shards=...)``. Returns ``False`` if any
+    split requires ``Dataset.save_to_disk`` directly (small split, indexed/mmapped table, or non-integer features).
+    """
+    max_workers = max(1, min(_PARALLEL_SAVE_MAX_SHARDS, num_proc))
+    if max_workers <= 1 or not splits:
+        return False
+    if not any(len(ds) >= _PARALLEL_SAVE_MIN_ROWS for ds in splits.values()):
+        return False
+
+    prepared: list[tuple[str, Dataset, pa.Table, pa.Schema, dict[str, Any]]] = []
+    for split_name, ds in splits.items():
+        if not isinstance(ds.data, InMemoryTable) or ds._indices is not None or ds.list_indexes():
+            return False
+        table = ds.data.table
+        if not all(_is_int_or_int_list_type(field.type) for field in table.schema):
+            return False
+        expected_schema = ds.features.arrow_schema
+        if not table.schema.equals(expected_schema, check_metadata=False):
+            return False
+        try:
+            json.dumps(ds._format_kwargs)
+        except TypeError:
+            return False
+        schema_with_meta = expected_schema.with_metadata(
+            ArrowWriter._build_metadata(DatasetInfo(features=ds.features))
+        )
+        info_dict = asdict(ds._info)
+        prepared.append((split_name, ds, table, schema_with_meta, info_dict))
+
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as f:
+        json.dump({"splits": list(splits)}, f)
+
+    for split_name, ds, table, schema_with_meta, info_dict in prepared:
+        split_dir = os.path.join(output_dir, split_name)
+        os.makedirs(split_dir, exist_ok=True)
+        nrows = table.num_rows
+        nshards = max(1, min(max_workers, nrows)) if nrows >= _PARALLEL_SAVE_MIN_ROWS else 1
+        base_sz, rem = divmod(nrows, nshards)
+        jobs: list[tuple[str, int, int]] = []
+        cursor = 0
+        for idx in range(nshards):
+            sz = base_sz + (1 if idx < rem else 0)
+            fpath = os.path.join(split_dir, f"data-{idx:05d}-of-{nshards:05d}.arrow")
+            jobs.append((fpath, cursor, sz))
+            cursor += sz
+
+        def _write_shard(job: tuple[str, int, int], tbl: pa.Table = table, sch: pa.Schema = schema_with_meta) -> None:
+            fpath, start, sz = job
+            sub = tbl.slice(start, sz)
+            with pa.OSFile(fpath, "wb") as sink, pa.ipc.new_stream(sink, sch) as writer:
+                writer.write_table(sub)
+
+        if nshards > 1:
+            with ThreadPoolExecutor(max_workers=nshards) as pool:
+                for _ in pool.map(_write_shard, jobs):
+                    pass
+        else:
+            _write_shard(jobs[0])
+
+        state = {
+            "_data_files": [{"filename": f"data-{idx:05d}-of-{nshards:05d}.arrow"} for idx in range(nshards)],
+            "_fingerprint": ds._fingerprint,
+            "_format_columns": ds._format_columns,
+            "_format_kwargs": ds._format_kwargs,
+            "_format_type": ds._format_type,
+            "_output_all_columns": ds._output_all_columns,
+            "_split": str(ds.split) if ds.split is not None else ds.split,
+        }
+        with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        with open(os.path.join(split_dir, "dataset_info.json"), "w", encoding="utf-8") as f:
+            json.dump({key: info_dict[key] for key in sorted(info_dict)}, f, indent=2)
+
+    return True
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -227,7 +325,8 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        if not _save_dataset_dict_parallel(splits, output_dir, resolve_map_num_proc(config.num_proc)):
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

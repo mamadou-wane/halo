@@ -6,12 +6,13 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import asdict
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, load_from_disk
 from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Regex, Tokenizer, normalizers, pre_tokenizers
 from tokenizers.models import BPE
@@ -50,10 +51,11 @@ from halo.data.pipeline.unicode_tables import (
     get_nfc_detail_tables,
     get_unicode_class_table,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
+from halo.data.preprocessed.preparation import _write_artifact
 from halo.data.preprocessed.prepare_dataset_tool import _fast_tokenizer_vocab_len, load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from halo.data.sources.loading import load_dataset_from_source
+from halo.data.sources.loading import load_dataset_from_source, load_datasets_auto, load_preprocessed_dataset
 
 
 def _byte_level_alphabet() -> list[str]:
@@ -1560,6 +1562,79 @@ def test_fused_parquet_and_arrow_tokenize_pack_deterministic(tmp_path):
         )
         is None
     )
+
+
+def test_parallel_save_artifact_loads_identically_via_load_from_disk_and_training_loader(tmp_path):
+    """Parallel multi-file save produces a standard datasets layout that load_from_disk and Halo's
+    load_preprocessed_dataset / load_datasets_auto read identically to DatasetDict.save_to_disk."""
+    nrows = 2500
+    toks_per_row = 12
+    offs = np.arange(0, (nrows + 1) * toks_per_row, toks_per_row, dtype=np.int32)
+    vals = np.arange(nrows * toks_per_row, dtype=np.int32)
+    sl_offs = np.arange(0, nrows + 1, dtype=np.int32)
+    sl_vals = np.full(nrows, toks_per_row, dtype=np.int32)
+    tbl = pa.Table.from_arrays(
+        [
+            pa.ListArray.from_arrays(pa.array(offs, type=pa.int32()), pa.array(vals, type=pa.int32())),
+            pa.ListArray.from_arrays(pa.array(sl_offs, type=pa.int32()), pa.array(sl_vals, type=pa.int32())),
+        ],
+        names=["input_ids", "seq_lengths"],
+    )
+    ds = Dataset(InMemoryTable(tbl), info=DatasetInfo(features=Features.from_arrow_schema(tbl.schema)))
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="synthetic",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_shards=1,
+        num_proc=8,
+    )
+    meta = PreprocessedDatasetMetadata(
+        model_name=cfg.model_name_or_path,
+        tokenizer_vocab_size=32000,
+        rendered_chat_template=None,
+        eos_token_ids=None,
+        final_turn_closer_ids=None,
+        max_length=cfg.max_length,
+        packed=True,
+        packing_strategy="bfd",
+        train_on_completions_only=False,
+        is_vlm=False,
+        has_pixel_values=False,
+        num_shards=1,
+        total_train_examples=nrows,
+        total_test_examples=0,
+        config=asdict(cfg),
+    )
+
+    par_dir = str(tmp_path / "par_artifact")
+    ref_dir = str(tmp_path / "ref_artifact")
+    assert _write_artifact({"train": ds}, meta, cfg, par_dir) is None
+    DatasetDict({"train": ds}).save_to_disk(ref_dir)
+
+    # Confirm standard 8-file datasets layout inside num_shards=1 (no shard_index.json).
+    train_files = sorted(os.listdir(os.path.join(par_dir, "train")))
+    assert [f for f in train_files if f.endswith(".arrow")] == [f"data-{i:05d}-of-00008.arrow" for i in range(8)]
+    assert "state.json" in train_files
+    assert "dataset_info.json" in train_files
+    assert "shard_index.json" not in train_files
+
+    ref_loaded = load_from_disk(ref_dir)["train"]
+    par_loaded = load_from_disk(par_dir)["train"]
+    assert par_loaded.features == ref_loaded.features
+    assert par_loaded.data.table.schema.metadata == ref_loaded.data.table.schema.metadata
+    assert par_loaded.data.table.equals(ref_loaded.data.table)
+
+    # Verify Halo's training data loaders read the artifact identically (including placeholder test split).
+    train_dd = load_preprocessed_dataset(par_dir)
+    assert train_dd["train"].data.table.equals(ref_loaded.data.table)
+    assert len(train_dd["test"]) > 0
+
+    auto_dd, is_pre = load_datasets_auto(par_dir, test_size=None, dataset_ratio=None)
+    assert is_pre is True
+    assert auto_dd["train"].data.table.equals(ref_loaded.data.table)
 
 
 if __name__ == "__main__":
