@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-hf"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,15 +31,15 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Native C BPE encoder, direct Parquet reader, and BFD packer for bulk data preparation"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Adds a portable auto-compiled C native BPE tokenizer, direct Parquet text reader, and best-fit-decreasing sequence packer to Halo's data preparation pipeline, replacing tokenizer_backend: hf on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs with bit-identical token IDs and packed batches. Speeds up qwen3-4b-data-processing-cpu16 by 18.7785x (3,531.3 -> 66,313.0 rows/s) and qwen3-4b-tokenization-cpu16 by 26.7753x (3,635,381.9 -> 97,338,511.4 text-tokens/s) on 16 pinned CPUs, and delivers 9.26x to 26.78x tokenization speedups across seven model families with every kit check passing."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -54,11 +54,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16" # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml" # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 1        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,25 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 3531.3
+  value: 66313.0
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 18.7785 (+1777.85%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 41.5/14.8, 14.7. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 26.8/26.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.03. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.70/0.35 by process tree, 0.70/0.35
+    by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 3531.3
+    value: 66313.0
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +96,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
+  dataset_reason: "Fixed by the qwen3-4b-data-processing-cpu16 reference row (scripts/benchmarks/reference/rows.yaml; FineWeb-Edu rev 87f09149, 100000 rows)."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,11 +162,23 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/opt-hf/qwen3-4b-data-processing-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/qwen3-4b-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/nemotron-3.5-lightning-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/inkling2-small-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/gpt-oss-20b-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/mistral-small-4-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/gemma4-26b-a4b-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/muse-glimmer-30b-tokenization-cpu16_h200_result.json"
+agents:
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+notes: "Measured on commit 4a04d427602cb3ef4416836b04bbe34e4ee5ab3e vs base db5cca3f2f529557a50dc9c76d116469dfbbdb32 (halo/, tests/, and agent-docs/ at this tip are byte-identical to 4a04d427; net changes since 4a04d427 are strictly under competition/). Disclosure: on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs, the native C encoder, direct Parquet reader, and BFD packer replace tokenizer_backend: hf inside prepare_dataset.py with bit-identical token IDs and packed batches (verified by batch_digests on every repeat across all 8 measured rows). Extra rows measured on the same commit 4a04d427 (compare.py run --repeats 3, 16 pinned CPUs on HF Jobs h200 Xeon hosts, all 4 checks PASS every repeat): qwen3-4b-tokenization-cpu16 (job 6b10e976) 3635381.9 -> 97338511.4 text-tokens/s (26.7753x, +2577.53%, 26.78x); nemotron-3.5-lightning-tokenization-cpu16 (job 6b116cbd) 4151018.2 -> 49919332.2 (12.0258x, 12.03x); inkling2-small-tokenization-cpu16 (job 6b10e976) 4143886.4 -> 48118760.5 (11.6120x, 11.61x); gpt-oss-20b-tokenization-cpu16 (job 6b116cbd) 3754476.8 -> 43553825.6 (11.6005x, 11.60x); mistral-small-4-tokenization-cpu16 (job 6b117b10) 3894785.7 -> 45120098.0 (11.5847x, 11.58x); gemma4-26b-a4b-tokenization-cpu16 (job 6b116cbd) 3085339.2 -> 29955813.6 (9.7091x, 9.71x); muse-glimmer-30b-tokenization-cpu16 (job 6b13689b) 3943536.7 -> 36530144.8 (9.2633x, 9.26x). All 11 opt-hf jobs ran on Hugging Face Jobs (2 cpu-performance + 9 h200 hosts for 16-CPU pinning, ~$14.31 est. of HF Jobs credit; main-row job 6b16c527 ran ~320 s / ~$0.46 on Xeon Platinum 8581C, 224 CPUs visible, artifact wall_seconds 308.4 across 8 launches). Hugging Face Jobs is not a partner_tracks slug, so partner_tracks stays []. Trajectories are not submitted (trajectories: []). CPU-only optimization (does not touch the GPU training loop; eligible for up to 85 of 100 rubric points per FAQ)."
+limitations: "1) Qwen3.5 (Qwen3_5Tokenizer, whose pre-tokenization regex adds \\p{M}) declines the native bulk path with a single WARNING and falls back bit-identically to Hugging Face AutoTokenizer. 2) Unsupported Parquet layouts (any compression other than Snappy or none, for example ZSTD or GZIP, non-string columns, nested columns, empty files, int32 offset overflow) or a missing C compiler log one WARNING per reason and fall back to the stock Arrow/HF pipeline with identical outputs. 3) CPU-only data preparation optimization: does not speed up GPU training steps, so the entry is capped at 85 points under the competition rubric. 4) run.hardware is left empty per FAQ \"What goes in run.hardware for a CPU-only row, and where do you rerun it?\" (\"Leave it empty.\") because CPU rows vary with host CPU SKU (measured on HF Jobs h200 Xeon Platinum 8581C / 8488C hosts with 16 pinned CPUs)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "Qwen/Qwen3-4B-Instruct-2507"
+  reference_row: "qwen3-4b-data-processing-cpu16"
