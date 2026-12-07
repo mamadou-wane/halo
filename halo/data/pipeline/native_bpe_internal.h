@@ -712,6 +712,9 @@ void vocab_insert(VocabMap *v, const uint8_t *data, uint32_t len, int32_t id);
 void merges_init(MergeMap *m, size_t initial_cap);
 void merges_free(MergeMap *m);
 void merges_insert(MergeMap *m, int32_t a, int32_t b, uint32_t rank, int32_t merged_id);
+bool bpe_parse_merges_parallel(
+    BpeModel *m, const char *json_str, size_t merges_pos, size_t merges_end, int32_t num_threads
+);
 uint64_t fnv1a_added(int64_t id, const uint8_t *s, size_t len);
 HALO_EXPORT void bpe_destroy(void *handle);
 

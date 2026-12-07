@@ -62,11 +62,7 @@ void merges_init(MergeMap *m, size_t initial_cap) {
     size_t cap = 1024;
     while (cap < initial_cap) cap <<= 1;
     m->slots = (MergeSlot *)malloc(cap * sizeof(MergeSlot));
-    for (size_t i = 0; i < cap; ++i) {
-        m->slots[i].key = UINT64_MAX;
-        m->slots[i].rank = UINT32_MAX;
-        m->slots[i].merged_id = -1;
-    }
+    memset(m->slots, 0xFF, cap * sizeof(MergeSlot));
     m->cap = cap;
     m->mask = cap - 1;
     m->count = 0;
@@ -81,11 +77,7 @@ static void merges_rehash(MergeMap *m) {
     size_t ncap = m->cap * 2;
     size_t nmask = ncap - 1;
     MergeSlot *ns = (MergeSlot *)malloc(ncap * sizeof(MergeSlot));
-    for (size_t i = 0; i < ncap; ++i) {
-        ns[i].key = UINT64_MAX;
-        ns[i].rank = UINT32_MAX;
-        ns[i].merged_id = -1;
-    }
+    memset(ns, 0xFF, ncap * sizeof(MergeSlot));
     for (size_t i = 0; i < m->cap; ++i) {
         if (m->slots[i].key == UINT64_MAX) continue;
         size_t pos = hash_u64(m->slots[i].key) & nmask;

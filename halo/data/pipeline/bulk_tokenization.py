@@ -87,7 +87,8 @@ _NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
     ("native_bpe_json.c", "-O1"),
     ("native_bpe_init_maps.c", "-O1"),
     ("native_bpe_init_create.c", "-O1"),
-    ("native_bpe_regex_cl100k.c", "-O1"),
+    ("native_bpe_init_merges.c", "-O1"),
+    ("native_bpe_regex_cl100k.c", "-O0"),
     ("native_bpe_regex_nfc.c", "-O0"),
     ("native_bpe_regex_alt.c", "-O1"),
     ("native_bpe_hot_piece.c", "-O1"),
@@ -96,7 +97,6 @@ _NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
     ("native_bpe_encode_api.c", "-O0"),
     ("native_bfd_pack.c", "-O1"),
     ("native_parquet_snappy.c", "-O1"),
-    ("native_parquet_decode.c", "-O0"),
     ("native_parquet_stream_plan.c", "-O0"),
     ("native_parquet_stream_exec.c", "-O1"),
     ("native_fused_pq_bpe.c", "-O1"),
@@ -539,7 +539,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v6\0")
+        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v7\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")
@@ -1969,6 +1969,7 @@ def _pack_from_tok_result(
     batch_size: int,
     split_overflow: bool,
     num_proc: int,
+    fingerprint: str | None = None,
 ) -> tuple[Dataset | None, int]:
     """Pack directly from a ``TokenizeRunResult`` + resolved fallback arrays with zero intermediate token copies."""
     nthreads = max(1, num_proc)
@@ -2012,7 +2013,8 @@ def _pack_from_tok_result(
     sl_col = pa.ListArray.from_arrays(pa.array(sl_offs, type=pa.int32()), pa.array(sl_vals, type=pa.int32()))
     table = pa.Table.from_arrays([id_col, sl_col], names=["input_ids", "seq_lengths"])
     info = DatasetInfo(features=Features.from_arrow_schema(table.schema))
-    return Dataset(InMemoryTable(table), info=info), kept_docs
+    fp = fingerprint or uuid.uuid4().hex[:16]
+    return Dataset(InMemoryTable(table), info=info, fingerprint=fp), kept_docs
 
 
 def fused_parquet_tokenize_and_pack(
@@ -2133,6 +2135,11 @@ def fused_parquet_tokenize_and_pack(
                     fb_offs = np.empty(0, dtype=np.int64)
                     fb_vals = np.empty(0, dtype=np.int32)
 
+                stat = os.stat(path)
+                fp = hashlib.sha256(
+                    f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}:{text_field}:"
+                    f"{max_length}:{append_eos}:{packing_strategy}:{batch_size}".encode()
+                ).hexdigest()[:16]
                 packed_ds, kept_docs = _pack_from_tok_result(
                     lib,
                     tok_res,
@@ -2143,6 +2150,7 @@ def fused_parquet_tokenize_and_pack(
                     batch_size=batch_size,
                     split_overflow=(packing_strategy == "bfd_split"),
                     num_proc=nthreads,
+                    fingerprint=fp,
                 )
                 return packed_ds, int(md.num_rows), kept_docs
             finally:
@@ -2235,6 +2243,9 @@ def fused_arrow_tokenize_and_pack(
             fb_offs = np.empty(0, dtype=np.int64)
             fb_vals = np.empty(0, dtype=np.int32)
 
+        fp = hashlib.sha256(
+            f"{dataset._fingerprint}:{text_field}:{max_length}:{append_eos}:{packing_strategy}:{batch_size}".encode()
+        ).hexdigest()[:16]
         packed_ds, kept_docs = _pack_from_tok_result(
             lib,
             tok_res,
@@ -2245,6 +2256,7 @@ def fused_arrow_tokenize_and_pack(
             batch_size=batch_size,
             split_overflow=(packing_strategy == "bfd_split"),
             num_proc=nthreads,
+            fingerprint=fp,
         )
         return packed_ds, len(dataset), kept_docs
     finally:

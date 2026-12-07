@@ -37,9 +37,9 @@ HALO_EXPORT void *bpe_create(
     jc_skip_ws(&cur);
     if (cur.pos >= cur.len || cur.s[cur.pos++] != '{') { bpe_destroy(m); return NULL; }
 
-    size_t merges_pos = 0;
+    size_t merges_pos = 0, merges_end = 0;
     bool has_merges = false, has_vocab = false, is_bpe = false, has_unk_token = false;
-    U8Buf key = {0}, val = {0}, tok_a = {0}, tok_b = {0}, dec_a = {0}, dec_b = {0}, merged_b = {0}, unk_str = {0};
+    U8Buf key = {0}, val = {0}, dec_a = {0}, unk_str = {0};
 
     bool ok = true;
     while (ok && cur.pos < cur.len) {
@@ -176,6 +176,7 @@ HALO_EXPORT void *bpe_create(
                     merges_pos = cur.pos;
                     has_merges = true;
                     if (!jc_skip_value(&cur)) ok = false;
+                    merges_end = cur.pos;
                 } else {
                     if (!jc_skip_value(&cur)) ok = false;
                 }
@@ -259,69 +260,7 @@ HALO_EXPORT void *bpe_create(
         }
     }
 
-    {
-        JsonCursor mcur = {json_str, json_len, merges_pos};
-        jc_skip_ws(&mcur);
-        if (mcur.pos >= mcur.len || mcur.s[mcur.pos++] != '[') goto fail;
-        size_t est_m = (m->vocab.count * 5) / 3 + 1024;
-        if (est_m < 2048) est_m = 2048;
-        if (est_m > (1u << 20)) est_m = 1u << 20;
-        merges_init(&m->merges, est_m);
-        uint32_t rank = 0;
-        while (mcur.pos < mcur.len) {
-            jc_skip_ws(&mcur);
-            if (mcur.pos >= mcur.len || mcur.s[mcur.pos] == ']') break;
-            if (mcur.s[mcur.pos] == '[') {
-                ++mcur.pos;
-                if (!jc_parse_string(&mcur, &tok_a)) goto fail;
-                jc_skip_ws(&mcur);
-                if (mcur.pos >= mcur.len || mcur.s[mcur.pos++] != ',') goto fail;
-                if (!jc_parse_string(&mcur, &tok_b)) goto fail;
-                jc_skip_ws(&mcur);
-                if (mcur.pos >= mcur.len || mcur.s[mcur.pos++] != ']') goto fail;
-            } else {
-                if (!jc_parse_string(&mcur, &val)) goto fail;
-                const uint8_t *sp = (const uint8_t *)memchr(val.data, ' ', val.len);
-                if (!sp) goto fail;
-                size_t sp_idx = (size_t)(sp - val.data);
-                tok_a.len = 0;
-                tok_b.len = 0;
-                u8_append(&tok_a, val.data, sp_idx);
-                u8_append(&tok_b, val.data + sp_idx + 1, val.len - sp_idx - 1);
-            }
-            const U8Buf *pa_buf = &tok_a, *pb_buf = &tok_b;
-            bool pair_ok = true;
-            if (m->is_byte_level) {
-                pair_ok = decode_byte_level(tok_a.data, tok_a.len, &dec_a) &&
-                          decode_byte_level(tok_b.data, tok_b.len, &dec_b);
-                pa_buf = &dec_a;
-                pb_buf = &dec_b;
-            }
-            if (pair_ok) {
-                int32_t ida = vocab_find(&m->vocab, pa_buf->data, (uint32_t)pa_buf->len, hash_bytes(pa_buf->data, pa_buf->len));
-                int32_t idb = vocab_find(&m->vocab, pb_buf->data, (uint32_t)pb_buf->len, hash_bytes(pb_buf->data, pb_buf->len));
-                if (ida >= 0 && idb >= 0) {
-                    merged_b.len = 0;
-                    u8_append(&merged_b, pa_buf->data, pa_buf->len);
-                    u8_append(&merged_b, pb_buf->data, pb_buf->len);
-                    int32_t idm = vocab_find(
-                        &m->vocab, merged_b.data, (uint32_t)merged_b.len, hash_bytes(merged_b.data, merged_b.len)
-                    );
-                    if (idm >= 0) {
-                        merges_insert(&m->merges, ida, idb, rank, idm);
-                        if (!m->is_byte_level && pa_buf->len > 0 && pb_buf->len >= 3 &&
-                            pb_buf->data[0] == 0xE2 && pb_buf->data[1] == 0x96 && pb_buf->data[2] == 0x81) {
-                            uint8_t last_b = pa_buf->data[pa_buf->len - 1];
-                            if (last_b < 0x80) m->sp_break_before_space[last_b] = 0;
-                        }
-                    }
-                }
-            }
-            ++rank;
-            jc_skip_ws(&mcur);
-            if (mcur.pos < mcur.len && mcur.s[mcur.pos] == ',') ++mcur.pos;
-        }
-    }
+    if (!bpe_parse_merges_parallel(m, json_str, merges_pos, merges_end, num_threads)) goto fail;
 
     if (m->is_byte_level) {
         if (m->ignore_merges) {
@@ -334,13 +273,11 @@ HALO_EXPORT void *bpe_create(
         }
     }
 
-    u8_free(&key); u8_free(&val); u8_free(&tok_a); u8_free(&tok_b);
-    u8_free(&dec_a); u8_free(&dec_b); u8_free(&merged_b); u8_free(&unk_str);
+    u8_free(&key); u8_free(&val); u8_free(&dec_a); u8_free(&unk_str);
     return m;
 
 fail:
-    u8_free(&key); u8_free(&val); u8_free(&tok_a); u8_free(&tok_b);
-    u8_free(&dec_a); u8_free(&dec_b); u8_free(&merged_b); u8_free(&unk_str);
+    u8_free(&key); u8_free(&val); u8_free(&dec_a); u8_free(&unk_str);
     bpe_destroy(m);
     return NULL;
 }

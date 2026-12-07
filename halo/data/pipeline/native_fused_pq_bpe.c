@@ -24,6 +24,7 @@ typedef struct {
     int max_def_level;
     const RgDict *rg_dicts;
     FusedPageMeta *pmeta;
+    const size_t *page_order;
     size_t num_pages;
     int32_t cap;
     bool add_eos;
@@ -125,8 +126,9 @@ static void fused_pq_bpe_worker(int32_t tid, void *arg) {
 
     while (true) {
         if (atomic_load_explicit(&ctx->failed, memory_order_relaxed)) break;
-        size_t pi = atomic_fetch_add_explicit(&ctx->next_page, 1, memory_order_relaxed);
-        if (pi >= ctx->num_pages) break;
+        size_t wi = atomic_fetch_add_explicit(&ctx->next_page, 1, memory_order_relaxed);
+        if (wi >= ctx->num_pages) break;
+        size_t pi = ctx->page_order[wi];
 
         FusedPageMeta *pm = &ctx->pmeta[pi];
         TokChunk *chunk = &ctx->res->chunks[pi];
@@ -403,12 +405,27 @@ HALO_EXPORT void *parquet_fused_encode_text_column(
     int32_t cap = (truncate != 0) ? (add_eos ? max_length - 1 : max_length) : -1;
     if (truncate != 0 && cap < 0) cap = 0;
 
+    /* LPT dispatch order (largest pages first) minimizes tail imbalance while keeping output strictly page-ordered. */
+    size_t *page_order = (size_t *)malloc(num_pages * sizeof(size_t));
+    for (size_t i = 0; i < num_pages; ++i) page_order[i] = i;
+    for (size_t i = 1; i < num_pages; ++i) {
+        size_t key_idx = page_order[i];
+        int32_t key_sz = pmeta[key_idx].desc.uncomp_size;
+        size_t j = i;
+        while (j > 0 && pmeta[page_order[j - 1]].desc.uncomp_size < key_sz) {
+            page_order[j] = page_order[j - 1];
+            --j;
+        }
+        page_order[j] = key_idx;
+    }
+
     FusedPqBpeCtx ctx = {
         (const BpeModel *)model_handle,
         file_data,
         max_def_level,
         rg_dicts,
         pmeta,
+        page_order,
         num_pages,
         cap,
         add_eos,
@@ -423,6 +440,7 @@ HALO_EXPORT void *parquet_fused_encode_text_column(
     atomic_init(&ctx.failed, 0);
     run_parallel(nthreads, fused_pq_bpe_worker, &ctx);
 
+    free(page_order);
     free_rg_dicts(rg_dicts, num_row_groups);
 
     if (atomic_load(&ctx.failed) != 0) {
