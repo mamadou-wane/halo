@@ -21,7 +21,7 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.bulk_tokenization import bulk_tokenize_text_dataset
+from halo.data.pipeline.bulk_tokenization import LazyNativeTokenizer, bulk_tokenize_text_dataset
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
@@ -241,7 +241,9 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     tokenized: Dataset | None = None
     if config.mode == "text" and get_global_world_size() == 1:
-        if type(tokenizer) is GigatokenTokenizerProxy or hasattr(tokenizer, "backend_tokenizer"):
+        if isinstance(tokenizer, (GigatokenTokenizerProxy, LazyNativeTokenizer)) or hasattr(
+            tokenizer, "backend_tokenizer"
+        ):
             op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
             logger.info(f"{op_label}...")
             tokenized = bulk_tokenize_text_dataset(

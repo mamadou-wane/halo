@@ -19,7 +19,12 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.bulk_tokenization import get_native_bpe_lib, prefetch_native_bpe_lib
+from halo.data.pipeline.bulk_tokenization import (
+    LazyNativeTokenizer,
+    get_native_bpe_lib,
+    prefetch_native_bpe_lib,
+    try_load_lazy_native_tokenizer,
+)
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -83,6 +88,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def _fast_tokenizer_vocab_len(tokenizer: PreTrainedTokenizer) -> int:
+    if isinstance(tokenizer, LazyNativeTokenizer):
+        return len(tokenizer)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "get_vocab_size") and hasattr(backend, "get_added_tokens_decoder"):
         base = int(backend.get_vocab_size(with_added_tokens=False))
@@ -93,12 +100,30 @@ def _fast_tokenizer_vocab_len(tokenizer: PreTrainedTokenizer) -> int:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    num_proc = config.num_proc or available_cpu_count()
     prefetch_native_bpe_lib(
         config.model_name_or_path if not config.trust_remote_code else None,
-        num_proc=config.num_proc or available_cpu_count(),
+        num_proc=num_proc,
     )
+    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    lazy = try_load_lazy_native_tokenizer(
+        config.model_name_or_path,
+        mode=config.mode,
+        is_vlm=config.is_vlm,
+        trust_remote_code=config.trust_remote_code,
+        pad_token=config.pad_token,
+        eos_token=config.eos_token,
+        bos_token=config.bos_token,
+        chat_template=config.chat_template,
+        num_proc=num_proc,
+        overrides_fn=lambda tok: apply_tokenizer_overrides(tok, config),
+    )
+    if lazy is not None:
+        logger.info(f"Tokenizer vocab size: {_fast_tokenizer_vocab_len(lazy)}")
+        logger.info(f"Pad token: {lazy.pad_token}")
+        logger.info(f"EOS token: {lazy.eos_token}")
+        return lazy  # type: ignore[return-value]
     try:
-        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
@@ -319,6 +344,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
+    if not args.dry_run and not config.is_vlm:
+        prefetch_native_bpe_lib(
+            config.model_name_or_path if not getattr(config, "trust_remote_code", False) else None,
+            num_proc=getattr(config, "num_proc", None) or available_cpu_count(),
+        )
     if config.pack_sequences:
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
         reject_unpackable_family(

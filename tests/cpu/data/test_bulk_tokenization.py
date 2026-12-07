@@ -718,10 +718,34 @@ def test_fast_tokenizer_vocab_len_and_prebuilt_qwen2_parity(tmp_path):
 
     auto_tok = AutoTokenizer.from_pretrained(str(qwen_dir))
     loaded_tok = load_tokenizer(PreprocessingConfig(model_name_or_path=str(qwen_dir), mode="text", num_proc=1))
-    assert type(loaded_tok) is Qwen2Tokenizer
-    assert loaded_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
+    assert isinstance(loaded_tok, bulk_tok_mod.LazyNativeTokenizer)
+    assert not loaded_tok.is_hf_loaded
     assert _fast_tokenizer_vocab_len(loaded_tok) == len(auto_tok)
+    assert len(loaded_tok) == len(auto_tok)
+    assert loaded_tok.eos_token == auto_tok.eos_token and loaded_tok.eos_token_id == auto_tok.eos_token_id
+    assert loaded_tok.pad_token == auto_tok.pad_token and loaded_tok.pad_token_id == auto_tok.pad_token_id
+    assert loaded_tok.bos_token == auto_tok.bos_token and loaded_tok.bos_token_id == auto_tok.bos_token_id
+    assert not loaded_tok.is_hf_loaded
 
+    # Pure-native + NFC-normalized rows stay completely lazy (AutoTokenizer never loaded).
+    native_probes = ["the quick brown fox don't jump 12345", "cafe\u0301 caf\u00e9\u0323"]
+    got_native = bulk_tokenize_text_dataset(
+        Dataset.from_dict({"text": native_probes}),
+        loaded_tok,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got_native is not None
+    assert not loaded_tok.is_hf_loaded
+    assert got_native["input_ids"] == [
+        [*auto_tok(p, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for p in native_probes
+    ]
+
+    # Added-token probe triggers transparent HF fallback and matches AutoTokenizer bit-for-bit.
     probes = [
         "the quick brown fox don't jump 12345",
         "<|im_start|>user\ncafe\u0301 caf\u00e9\u0323<|im_end|>",
@@ -741,6 +765,9 @@ def test_fast_tokenizer_vocab_len_and_prebuilt_qwen2_parity(tmp_path):
         num_proc=2,
     )
     assert got is not None
+    assert loaded_tok.is_hf_loaded
+    assert type(loaded_tok._ensure_hf()) is Qwen2Tokenizer
+    assert loaded_tok.backend_tokenizer.to_str() == auto_tok.backend_tokenizer.to_str()
     expected = [[*auto_tok(p, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for p in probes]
     assert got["input_ids"] == expected
 
@@ -1310,6 +1337,86 @@ def test_native_bpe_matches_hf_on_out_of_order_merges_across_short_and_heap_path
     ]
     assert sp_got["input_ids"] == sp_expected
     assert sp_expected[0][:-1] == [sp_vocab["aaa"], sp_vocab["aa"]]
+
+
+def test_lazy_native_tokenizer_guards_and_forced_fallback(tmp_path, monkeypatch):
+    """LazyNativeTokenizer declines chat/VLM/trust_remote_code, stays lazy on native + Unicode-15 NFC rows,
+    and materializes AutoTokenizer on forced-fallback rows, __call__, and uncovered attributes."""
+    alphabet = _byte_level_alphabet()
+    vocab = {ch: i for i, ch in enumerate(alphabet)}
+    vocab["<|endoftext|>"] = len(vocab)
+    vocab["<|im_end|>"] = len(vocab)
+    vocab["<|sep|>"] = len(vocab)
+    vocab[_to_byte_level("a") + _to_byte_level("b")] = len(vocab)
+    tok_dir = tmp_path / "lazy_tok"
+    tok_dir.mkdir()
+    src = Qwen2Tokenizer(
+        vocab=vocab,
+        merges=[(_to_byte_level("a"), _to_byte_level("b"))],
+        unk_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+    )
+    src.add_tokens([AddedToken("<|sep|>", special=True)])
+    src.save_pretrained(str(tok_dir))
+
+    # Chat mode, VLM, and trust_remote_code must decline lazy loading and return real AutoTokenizer.
+    for cfg in (
+        PreprocessingConfig(model_name_or_path=str(tok_dir), mode="chat", num_proc=1),
+        PreprocessingConfig(model_name_or_path=str(tok_dir), mode="text", is_vlm=True, num_proc=1),
+        PreprocessingConfig(model_name_or_path=str(tok_dir), mode="text", trust_remote_code=True, num_proc=1),
+    ):
+        eager_tok = load_tokenizer(cfg)
+        assert not isinstance(eager_tok, bulk_tok_mod.LazyNativeTokenizer)
+
+    # Text mode returns LazyNativeTokenizer without calling AutoTokenizer.from_pretrained.
+    auto_tok = AutoTokenizer.from_pretrained(str(tok_dir))
+    lazy_tok = load_tokenizer(PreprocessingConfig(model_name_or_path=str(tok_dir), mode="text", num_proc=1))
+    assert isinstance(lazy_tok, bulk_tok_mod.LazyNativeTokenizer)
+    assert not lazy_tok.is_hf_loaded
+
+    # Native rows + tricky Unicode-15 NFC row stay lazy and match HF bit-identically.
+    tricky = ["ab ab", "a\u08cc\u0619", "a\u0598\U0001e4ee", "cafe\u0301"]
+    got = bulk_tokenize_text_dataset(
+        Dataset.from_dict({"text": tricky}),
+        lazy_tok,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    assert not lazy_tok.is_hf_loaded
+    assert got["input_ids"] == [
+        [*auto_tok(t, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for t in tricky
+    ]
+
+    # Forced-fallback row (contains literal added token <|sep|>) loads real AutoTokenizer and returns HF IDs.
+    forced = ["ab <|sep|> ab"]
+    got_fb = bulk_tokenize_text_dataset(
+        Dataset.from_dict({"text": forced}),
+        lazy_tok,
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got_fb is not None
+    assert lazy_tok.is_hf_loaded
+    assert got_fb["input_ids"] == [
+        [*auto_tok(t, add_special_tokens=False)["input_ids"], auto_tok.eos_token_id] for t in forced
+    ]
+
+    # Uncovered attribute access (model_max_length) also transparently loads AutoTokenizer.
+    lazy_tok2 = load_tokenizer(PreprocessingConfig(model_name_or_path=str(tok_dir), mode="text", num_proc=1))
+    assert isinstance(lazy_tok2, bulk_tok_mod.LazyNativeTokenizer)
+    assert not lazy_tok2.is_hf_loaded
+    assert lazy_tok2.model_max_length == auto_tok.model_max_length
+    assert lazy_tok2.is_hf_loaded
 
 
 if __name__ == "__main__":

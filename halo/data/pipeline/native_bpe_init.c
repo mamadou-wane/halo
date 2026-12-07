@@ -136,7 +136,30 @@ static uint64_t fnv1a_added(int64_t id, const uint8_t *s, size_t len) {
 
 HALO_EXPORT int64_t bpe_model_vocab_count(void *handle) { return ((const BpeModel *)handle)->raw_vocab_count; }
 HALO_EXPORT int64_t bpe_model_added_count(void *handle) { return ((const BpeModel *)handle)->raw_added_count; }
+HALO_EXPORT int64_t bpe_model_total_vocab_size(void *handle) { return ((const BpeModel *)handle)->total_vocab_size; }
 HALO_EXPORT uint64_t bpe_model_added_fingerprint(void *handle) { return ((const BpeModel *)handle)->added_fingerprint; }
+
+HALO_EXPORT int32_t bpe_model_token_to_id(void *handle, const char *tok, int32_t tok_len) {
+    if (!handle || !tok || tok_len < 0) return -1;
+    const BpeModel *m = (const BpeModel *)handle;
+    uint32_t len = (uint32_t)tok_len;
+    for (size_t i = 0; i < m->added_count; ++i) {
+        if (m->added_lits[i].len == len &&
+            (len == 0 || memcmp(m->added_arena.data + m->added_lits[i].offset, tok, len) == 0)) {
+            return m->added_lits[i].id;
+        }
+    }
+    if (m->is_byte_level) {
+        U8Buf dec = {0};
+        int32_t id = -1;
+        if (decode_byte_level((const uint8_t *)tok, len, &dec)) {
+            id = vocab_find(&m->vocab, dec.data, (uint32_t)dec.len, hash_bytes(dec.data, dec.len));
+        }
+        u8_free(&dec);
+        return id;
+    }
+    return vocab_find(&m->vocab, (const uint8_t *)tok, len, hash_bytes((const uint8_t *)tok, len));
+}
 
 HALO_EXPORT void bpe_destroy(void *handle) {
     if (!handle) return;
@@ -247,6 +270,7 @@ HALO_EXPORT void *bpe_create(
                     }
                     m->added_lits[m->added_count].offset = (uint32_t)m->added_arena.len;
                     m->added_lits[m->added_count].len = (uint32_t)val.len;
+                    m->added_lits[m->added_count].id = (int32_t)added_id;
                     ++m->added_count;
                     u8_append(&m->added_arena, val.data, val.len);
                 }
@@ -343,6 +367,41 @@ HALO_EXPORT void *bpe_create(
     }
     if (has_unk_token) {
         m->unk_id = vocab_find(&m->vocab, unk_str.data, (uint32_t)unk_str.len, hash_bytes(unk_str.data, unk_str.len));
+    }
+
+    /* Compute exact len(tokenizer) = vocab_count + added_tokens whose ID is not already occupied in vocab. */
+    {
+        int64_t max_vid = -1;
+        for (size_t i = 0; i < m->vocab.cap; ++i) {
+            if (m->vocab.slots[i].hash32 != 0 && m->vocab.slots[i].id > max_vid) {
+                max_vid = m->vocab.slots[i].id;
+            }
+        }
+        int64_t extra_added = 0;
+        if (max_vid >= 0 && max_vid < (1 << 24) && m->added_count > 0) {
+            size_t nbytes = (size_t)((max_vid + 8) >> 3);
+            uint8_t *seen = (uint8_t *)calloc(nbytes, 1);
+            if (seen) {
+                for (size_t i = 0; i < m->vocab.cap; ++i) {
+                    if (m->vocab.slots[i].hash32 != 0 && m->vocab.slots[i].id >= 0) {
+                        uint32_t id = (uint32_t)m->vocab.slots[i].id;
+                        seen[id >> 3] |= (uint8_t)(1u << (id & 7));
+                    }
+                }
+                for (size_t i = 0; i < m->added_count; ++i) {
+                    int32_t aid = m->added_lits[i].id;
+                    if (aid < 0 || (int64_t)aid > max_vid || !(seen[(uint32_t)aid >> 3] & (1u << ((uint32_t)aid & 7)))) {
+                        ++extra_added;
+                    }
+                }
+                free(seen);
+            }
+        } else {
+            for (size_t i = 0; i < m->added_count; ++i) {
+                if ((int64_t)m->added_lits[i].id >= m->raw_vocab_count) ++extra_added;
+            }
+        }
+        m->total_vocab_size = m->raw_vocab_count + extra_added;
     }
 
     {

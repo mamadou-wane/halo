@@ -28,6 +28,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetInfo, Features, List, Value
 from datasets.table import InMemoryTable
+from tokenizers.normalizers import NFC as _HfNfcNormalizer
+from transformers import AutoTokenizer
 
 from halo.data.pipeline.unicode_tables import get_nfc_detail_tables, get_unicode_class_table
 from halo.log import warn_once
@@ -174,8 +176,12 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.bpe_model_vocab_count.restype = ctypes.c_int64
     lib.bpe_model_added_count.argtypes = [ctypes.c_void_p]
     lib.bpe_model_added_count.restype = ctypes.c_int64
+    lib.bpe_model_total_vocab_size.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_total_vocab_size.restype = ctypes.c_int64
     lib.bpe_model_added_fingerprint.argtypes = [ctypes.c_void_p]
     lib.bpe_model_added_fingerprint.restype = ctypes.c_uint64
+    lib.bpe_model_token_to_id.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32]
+    lib.bpe_model_token_to_id.restype = ctypes.c_int32
 
     lib.bpe_encode_arrow.argtypes = [
         ctypes.c_void_p,
@@ -434,7 +440,7 @@ def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc
         return
     # Normalizer and pre_tokenizer live in the header before "model"; inspect only the prefix.
     model_pos = raw.find(b'"model"')
-    prefix_bytes = raw[: model_pos if 0 < model_pos <= 65536 else min(len(raw), 65536)]
+    prefix_bytes = raw[: model_pos if 0 < model_pos <= 1_048_576 else min(len(raw), 1_048_576)]
     prefix_text = prefix_bytes.decode("utf-8", errors="ignore")
     norm_json = _extract_top_level_json_field(prefix_text, "normalizer")
     pre_json = _extract_top_level_json_field(prefix_text, "pre_tokenizer")
@@ -697,7 +703,332 @@ def _try_local_tokenizer_info(tokenizer: Any, backend: Any) -> tuple[Path, str, 
     return tok_path, resolved_path, stat.st_size, stat.st_mtime_ns, key, base_vocab, len(added_decoder), added_fp
 
 
+_LAZY_DECLINED_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
+_nfc_normalizer_singleton: Any = None
+
+
+def _get_nfc_normalizer() -> Any:
+    global _nfc_normalizer_singleton
+    if _nfc_normalizer_singleton is None:
+        _nfc_normalizer_singleton = _HfNfcNormalizer()
+    return _nfc_normalizer_singleton
+
+
+def _extract_special_token_str(raw_val: Any) -> tuple[bool, str | None]:
+    if raw_val is None:
+        return True, None
+    if isinstance(raw_val, str):
+        return True, raw_val
+    if isinstance(raw_val, dict):
+        content = raw_val.get("content")
+        if isinstance(content, str):
+            return True, content
+    return False, None
+
+
+class LazyNativeTokenizer:
+    """Native-backed lazy tokenizer proxy that defers ``AutoTokenizer.from_pretrained`` until needed.
+
+    Satisfies the text-mode native tokenization fast path (special token names/IDs, ``len(tok)``, and the
+    pre-built C11 ``BpeModel`` handle) with zero Hugging Face tokenizer load. Accessing ``backend_tokenizer``,
+    calling the tokenizer directly, or accessing any uncovered attribute transparently materializes the real
+    ``AutoTokenizer`` and replays all configured overrides.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_dir: str,
+        trust_remote_code: bool,
+        overrides_fn: Any,
+        lib: ctypes.CDLL,
+        handle: _NativeBpeHandle,
+        vocab_len: int,
+        eos_token: str | None,
+        eos_token_id: int | None,
+        pad_token: str | None,
+        pad_token_id: int | None,
+        bos_token: str | None,
+        bos_token_id: int | None,
+    ) -> None:
+        self.name_or_path = model_dir
+        self._trust_remote_code = trust_remote_code
+        self._overrides_fn = overrides_fn
+        self._lib = lib
+        self._handle = handle
+        self._vocab_len = vocab_len
+        self._eos_token = eos_token
+        self._eos_token_id = eos_token_id
+        self._pad_token = pad_token
+        self._pad_token_id = pad_token_id
+        self._bos_token = bos_token
+        self._bos_token_id = bos_token_id
+        self._mutated_tokens: dict[str, str | None] = {}
+        self._hf_tokenizer: Any = None
+
+    @property
+    def is_hf_loaded(self) -> bool:
+        return self._hf_tokenizer is not None
+
+    def _ensure_hf(self) -> Any:
+        if self._hf_tokenizer is None:
+            tok = AutoTokenizer.from_pretrained(self.name_or_path, trust_remote_code=self._trust_remote_code)
+            if self._overrides_fn is not None:
+                self._overrides_fn(tok)
+            for attr, val in self._mutated_tokens.items():
+                setattr(tok, attr, val)
+            self._hf_tokenizer = tok
+        return self._hf_tokenizer
+
+    def _lookup_token_id(self, token: str | None) -> int | None:
+        if token is None:
+            return None
+        enc = token.encode("utf-8")
+        tid = int(self._lib.bpe_model_token_to_id(self._handle.ptr, enc, len(enc)))
+        return tid if tid >= 0 else None
+
+    @property
+    def eos_token(self) -> str | None:
+        return self._hf_tokenizer.eos_token if self._hf_tokenizer is not None else self._eos_token
+
+    @eos_token.setter
+    def eos_token(self, value: str | None) -> None:
+        if self._hf_tokenizer is not None:
+            self._hf_tokenizer.eos_token = value
+            return
+        tid = self._lookup_token_id(value)
+        if value is not None and tid is None:
+            self._ensure_hf().eos_token = value
+            return
+        self._eos_token = value
+        self._eos_token_id = tid
+        self._mutated_tokens["eos_token"] = value
+
+    @property
+    def eos_token_id(self) -> int | None:
+        return self._hf_tokenizer.eos_token_id if self._hf_tokenizer is not None else self._eos_token_id
+
+    @property
+    def pad_token(self) -> str | None:
+        return self._hf_tokenizer.pad_token if self._hf_tokenizer is not None else self._pad_token
+
+    @pad_token.setter
+    def pad_token(self, value: str | None) -> None:
+        if self._hf_tokenizer is not None:
+            self._hf_tokenizer.pad_token = value
+            return
+        tid = self._lookup_token_id(value)
+        if value is not None and tid is None:
+            self._ensure_hf().pad_token = value
+            return
+        self._pad_token = value
+        self._pad_token_id = tid
+        self._mutated_tokens["pad_token"] = value
+
+    @property
+    def pad_token_id(self) -> int | None:
+        return self._hf_tokenizer.pad_token_id if self._hf_tokenizer is not None else self._pad_token_id
+
+    @property
+    def bos_token(self) -> str | None:
+        return self._hf_tokenizer.bos_token if self._hf_tokenizer is not None else self._bos_token
+
+    @bos_token.setter
+    def bos_token(self, value: str | None) -> None:
+        if self._hf_tokenizer is not None:
+            self._hf_tokenizer.bos_token = value
+            return
+        tid = self._lookup_token_id(value)
+        if value is not None and tid is None:
+            self._ensure_hf().bos_token = value
+            return
+        self._bos_token = value
+        self._bos_token_id = tid
+        self._mutated_tokens["bos_token"] = value
+
+    @property
+    def bos_token_id(self) -> int | None:
+        return self._hf_tokenizer.bos_token_id if self._hf_tokenizer is not None else self._bos_token_id
+
+    @property
+    def backend_tokenizer(self) -> Any:
+        return self._ensure_hf().backend_tokenizer
+
+    def __len__(self) -> int:
+        if self._hf_tokenizer is not None:
+            return len(self._hf_tokenizer)
+        return self._vocab_len
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._ensure_hf()(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ensure_hf(), name)
+
+
+def try_load_lazy_native_tokenizer(
+    model_name_or_path: str,
+    *,
+    mode: str,
+    is_vlm: bool,
+    trust_remote_code: bool,
+    pad_token: str | None,
+    eos_token: str | None,
+    bos_token: str | None,
+    chat_template: str | None,
+    num_proc: int,
+    overrides_fn: Any = None,
+) -> LazyNativeTokenizer | None:
+    """Build a :class:`LazyNativeTokenizer` directly from local ``tokenizer.json`` + ``tokenizer_config.json``.
+
+    Returns ``None`` on any non-text, VLM, remote, custom-code, declined ``model_type`` (e.g., Qwen3.5), or
+    unsupported tokenizer spec so the caller falls back cleanly to ``AutoTokenizer.from_pretrained``.
+    """
+    if mode != "text" or is_vlm or trust_remote_code or chat_template:
+        return None
+    model_dir = Path(model_name_or_path)
+    if not model_dir.is_dir():
+        return None
+    tok_path = model_dir / "tokenizer.json"
+    tc_path = model_dir / "tokenizer_config.json"
+    if not tok_path.is_file() or not tc_path.is_file():
+        return None
+
+    cfg_path = model_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(cfg, dict):
+            return None
+        if cfg.get("auto_map") or cfg.get("model_type") in _LAZY_DECLINED_MODEL_TYPES:
+            return None
+
+    try:
+        tc = json.loads(tc_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(tc, dict):
+        return None
+    if tc.get("auto_map") or tc.get("use_fast") is False or tc.get("fix_mistral_regex"):
+        return None
+
+    ok_eos, tc_eos = _extract_special_token_str(tc.get("eos_token"))
+    ok_pad, tc_pad = _extract_special_token_str(tc.get("pad_token"))
+    ok_bos, tc_bos = _extract_special_token_str(tc.get("bos_token"))
+    if not (ok_eos and ok_pad and ok_bos):
+        return None
+
+    eff_eos = eos_token if eos_token else tc_eos
+    eff_pad = pad_token if pad_token else tc_pad
+    eff_bos = bos_token if bos_token else tc_bos
+    if eff_pad is None:
+        eff_pad = eff_eos
+
+    lib = get_native_bpe_lib()
+    if lib is None:
+        return None
+
+    try:
+        resolved_path = str(tok_path.resolve())
+        stat = tok_path.stat()
+    except OSError:
+        return None
+
+    lazy_cache_key = f"lazy:{resolved_path}:{stat.st_size}:{stat.st_mtime_ns}"
+    handle: _NativeBpeHandle | None = None
+    with _lib_lock:
+        if lazy_cache_key in _model_cache:
+            handle = _model_cache[lazy_cache_key]
+            if handle is None:
+                return None
+
+    if handle is None:
+        try:
+            raw = tok_path.read_bytes()
+        except OSError:
+            return None
+        model_pos = raw.find(b'"model"')
+        prefix_bytes = raw[: model_pos if 0 < model_pos <= 1_048_576 else min(len(raw), 1_048_576)]
+        prefix_text = prefix_bytes.decode("utf-8", errors="ignore")
+        norm_json = _extract_top_level_json_field(prefix_text, "normalizer")
+        pre_json = _extract_top_level_json_field(prefix_text, "pre_tokenizer")
+        spec = resolve_native_bpe_spec(norm_json, pre_json)
+        if spec is None:
+            with _lib_lock:
+                _model_cache[lazy_cache_key] = None
+            return None
+
+        prebuilt_key = (resolved_path, stat.st_size, stat.st_mtime_ns, spec)
+        with _lib_lock:
+            ptr = _prebuilt_models.pop(prebuilt_key, 0)
+        if not ptr:
+            uclass_buf, nfc_buf = _ensure_unicode_tables()
+            uclass_ptr = ctypes.cast(ctypes.c_char_p(uclass_buf), ctypes.c_void_p).value
+            nfc_ptr = ctypes.cast(ctypes.c_char_p(nfc_buf), ctypes.c_void_p).value
+            ptr = lib.bpe_create(
+                raw,
+                len(raw),
+                uclass_ptr,
+                nfc_ptr,
+                len(nfc_buf),
+                spec.regex_kind,
+                int(spec.is_byte_level),
+                int(spec.needs_nfc),
+                max(1, num_proc),
+            )
+        if not ptr:
+            with _lib_lock:
+                _model_cache[lazy_cache_key] = None
+            return None
+
+        candidate = _NativeBpeHandle(lib, ptr, spec)
+        with _lib_lock:
+            existing = _model_cache.get(lazy_cache_key)
+            if existing is not None:
+                candidate.close()
+                handle = existing
+            else:
+                _model_cache[lazy_cache_key] = candidate
+                handle = candidate
+
+    vocab_len = int(lib.bpe_model_total_vocab_size(handle.ptr))
+    if vocab_len <= 0:
+        return None
+
+    def _resolve_id(tok_str: str | None) -> tuple[bool, int | None]:
+        if tok_str is None:
+            return True, None
+        enc = tok_str.encode("utf-8")
+        tid = int(lib.bpe_model_token_to_id(handle.ptr, enc, len(enc)))
+        return (tid >= 0), (tid if tid >= 0 else None)
+
+    eos_ok, eos_id = _resolve_id(eff_eos)
+    pad_ok, pad_id = _resolve_id(eff_pad)
+    bos_ok, bos_id = _resolve_id(eff_bos)
+    if not (eos_ok and pad_ok and bos_ok):
+        return None
+
+    return LazyNativeTokenizer(
+        model_dir=model_name_or_path,
+        trust_remote_code=trust_remote_code,
+        overrides_fn=overrides_fn,
+        lib=lib,
+        handle=handle,
+        vocab_len=vocab_len,
+        eos_token=eff_eos,
+        eos_token_id=eos_id,
+        pad_token=eff_pad,
+        pad_token_id=pad_id,
+        bos_token=eff_bos,
+        bos_token_id=bos_id,
+    )
+
+
 def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, _NativeBpeHandle] | None:
+    if isinstance(tokenizer, LazyNativeTokenizer) and not tokenizer.is_hf_loaded:
+        return (tokenizer._lib, tokenizer._handle)
     tok_name = getattr(tokenizer, "name_or_path", "") or type(tokenizer).__name__
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or not hasattr(backend, "to_str"):
@@ -972,7 +1303,7 @@ def _pack_arrow_str_chunks(chunks: list[pa.Array]) -> tuple[Any, ...]:
 def _encode_fallbacks(
     lib: ctypes.CDLL,
     handle: _NativeBpeHandle,
-    backend: Any,
+    get_backend: Any,
     raw_col: pa.ChunkedArray,
     packed_chunks: tuple[Any, ...],
     fb_indices: np.ndarray,
@@ -995,14 +1326,15 @@ def _encode_fallbacks(
     # Reason 2 (NFC trigger with only code points assigned in Python unicodedata, no literal added tokens): a string
     # already NFC in CPython's newer Unicode table is unchanged by HF tokenizers' older NFC table, so it re-encodes
     # straight from ``raw_col`` via ``row_indices`` without copying. Any non-NFC reason-2 doc and any reason-3 doc
-    # delegates normalization to Rust's ``backend.normalizer.normalize_str`` so combining-mark ordering matches HF
-    # tokenizers bit-for-bit across Unicode versions.
+    # delegates normalization to Rust's standalone ``tokenizers.normalizers.NFC`` (same crate/Unicode table as
+    # ``backend.normalizer``) so combining-mark ordering matches HF tokenizers bit-for-bit without forcing a lazy
+    # ``AutoTokenizer`` load. Only non-NFC fallbacks materialize ``backend_tokenizer``.
     inplace_positions: list[int] = []
     inplace_row_ids: list[int] = []
     nfc_positions: list[int] = []
     nfc_texts: list[str] = []
     hf_positions: list[int] = []
-    normalizer = getattr(backend, "normalizer", None) if handle.spec.needs_nfc else None
+    normalizer = _get_nfc_normalizer() if handle.spec.needs_nfc else None
     for pos in range(nfb):
         reason = int(fb_reasons[pos])
         if reason == 2:
@@ -1185,6 +1517,7 @@ def _encode_fallbacks(
                 100.0 * len(hf_positions) / ndocs_total,
             )
         hf_texts = [texts[pos] for pos in hf_positions]
+        backend = get_backend()
         for pos, ids in zip(
             hf_positions,
             _encode_hf_texts(backend, hf_texts, cap=cap, add_eos=add_eos, eos_id=eos_id, num_proc=num_proc),
@@ -1224,7 +1557,6 @@ def _bulk_tokenize_native_bpe(
     if resolved is None:
         return None
     lib, handle = resolved
-    backend = tokenizer.backend_tokenizer
     eos_id = tokenizer.eos_token_id
     c_eos = int(eos_id) if (append_eos and eos_id is not None) else -1
     add_eos_flag = 1 if c_eos >= 0 else 0
@@ -1267,7 +1599,7 @@ def _bulk_tokenize_native_bpe(
                 fb_offs, fb_vals = _encode_fallbacks(
                     lib,
                     handle,
-                    backend,
+                    lambda: tokenizer.backend_tokenizer,
                     raw_col,
                     packed,
                     fb_indices,

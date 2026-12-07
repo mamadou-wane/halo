@@ -407,6 +407,7 @@ typedef struct {
 typedef struct {
     uint32_t offset;
     uint32_t len;
+    int32_t id;
 } AddedLit;
 
 typedef struct {
@@ -428,6 +429,7 @@ typedef struct {
     size_t added_cap;
     int64_t raw_vocab_count;
     int64_t raw_added_count;
+    int64_t total_vocab_size;
     uint64_t added_fingerprint;
     uint8_t added_1byte[256];
     uint8_t added_first[256];
