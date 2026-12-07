@@ -7,51 +7,55 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-nemotron
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): nemotron-3.5-lightning-sft-lora-ep8
+- Category (optimization tracks): async-rl
+- Reference row (optimization tracks): nemotron-3.5-lightning-offline-grpo-ep8
 - Best-use tracks: modal
 - Team lead: @mamadou-wane
 - Branch of the public fork that holds the final code: feat/opt-nemotron-mamba2
 
 ## What changed and why
 
-Stock Halo runs Nemotron-H's Mamba-2 chunk scan on eager fp32 PyTorch einsums with a host-syncing document-split loop on packed `seq_idx` rows, and runs `NemotronHRMSNormGated` eagerly. We added 14 atomic-free zero-spill Triton kernels in `halo/kernels/mamba2_ssd.py`, wired in `halo/models/families/nemotron_h.py` via `HALO_NEMOTRON_MAMBA_KERNELS` (default on) with RNG-isolated warm-ups in `halo/models/kernel_warmups.py`. Zero register spills across all 14 kernels are verified on H200 SM90 device, on B300 SM103 device (`22/22` pass in `halo:blackwell-1.3.0` CUDA 13.2 via SM10x-only `maxnreg` caps in `_SM10X_MAXNREG` leaving SM90 PTX unchanged from `7e74208b`), and across offline `ptxas` `sm_90a`/`sm_103a` `12.9` through `13.3`.
+Stock Halo trains `nemotron-3.5-lightning-offline-grpo-ep8` (EP=8 full fine-tune, `6144x8`, chunked log-probs) on padded `[B=8, L]` micro-batches under SDPA, eager fp32 PyTorch Mamba-2 chunk scans with host-syncing document loops, eager grouped gated RMSNorm, unfused MoE `ReLU^2`, single-tensor Hopper `AdamWBF16` launches, per-parameter replicated EP gradient all-reduces, and sequential shared-expert MLPs. We keep the training math unchanged and replace each bottleneck end to end:
 
-- **Fused Mamba-2 SSD chunk scan:** computes exact native-dtype `C @ B^T` dots and TF32 fp32-operand contractions on the 11 intermediate/gradient dots, with `num_stages=1` on `_chunk_scan_fwd_kernel` and `_bwd_db_kernel` so SM90 TTGIR emits `warp_group_dot_wait {pendings = 0}`. Uses native in-kernel canonical `seq_idx` isolation with zero host sync, double-float `(da_hi, da_lo)` decay differences, subtraction-free `dA` gradients folded into `_chunk_cumsum_bwd_kernel`, strided zero-copy reads when last stride is unit, and recomputed intra-chunk `CB` to cut activation peak memory.
-- **Fused grouped gated RMSNorm:** fuses SiLU gating, per-group variance/rsqrt, and weight multiply in forward and backward with strided reads of the split `gate` slice.
+- **Packed offline GRPO + Hopper FlashAttention-3 (`G1` + `FA3`):** `halo/entrypoints/model_setup.py` allows Hopper `flash_attention_3` on packed offline GRPO rows (leaving SFT and non-packed rows untouched), and `halo/trainers/grpo/offline/trainer.py` enables flattened varlen `_packed_logps` micro-batch scoring (`HALO_OFFLINE_GRPO_PACK`, default on) with load-time kernel warm-up, removing ~2-3× batch padding across all 23 Mamba-2, 6 attention, and 23 MoE layers while isolating documents identically (`test_family_packing_isolation --family nemotron_h --attn flash_attention_3`: 7/7 pass, `0.000e+00` drift).
+- **Fused Triton Mamba-2 SSD & grouped gated RMSNorm:** 14 atomic-free zero-spill Triton kernels in `halo/kernels/mamba2_ssd.py`, wired in `halo/models/families/nemotron_h.py` (`HALO_NEMOTRON_MAMBA_KERNELS`, default on) with RNG-isolated warm-ups (`halo/models/kernel_warmups.py`). Hybrid exact native-dtype `C @ B^T` + TF32 fp32-operand intermediate contractions, native canonical `seq_idx`, double-float `(da_hi, da_lo)` decays, subtraction-free folded `dA`, and SM10x-only `maxnreg` caps (0 spills verified on H200 SM90, B300 SM103 22/22, RTX PRO 6000 SM120, and offline `ptxas` 12.9-13.3).
+- **Fused Triton `ReLU^2` (`C6`) & strict memory-bounded SAC (`C3`):** `halo/kernels/nemotron_relu2.py` fuses `relu(x)^2` fwd/bwd for routed and shared MoE experts (bitwise `torch.equal` on H200, 0 spills SM90/SM103); `halo/models/families/nemotron_h.py` saves FA3 `O+LSE` (cutting FA3 calls 2→1, bit-exact fwd) and shared-MLP `z` under reentrant checkpointing while keeping peak VRAM strictly below base.
+- **Multi-tensor Hopper `AdamWBF16` (`C1`), coalesced EP grad sync (`C5`), and shared-expert overlap (`C7`):** enables multi-tensor `AdamWBF16` launches (up to 256 params/launch on Hopper, bitwise `torch.equal`), coalesces replicated EP param grad hooks into pipelined buckets (`HALO_EP_BUCKETED_GRAD_SYNC`, default on), and defaults Nemotron-H multi-rank EP shared-expert overlap on with input `record_stream` and a cross-stream bucket flush barrier (bitwise `torch.equal` 5/5 steps on H200 CUDA). Also includes bounded adaptive FLCE chunk sizing (`HALO_FLCE_CHUNK_MB`, unused by chunked offline GRPO).
+
+### Sensitive paths modified (5 paths, all reviewed and approved)
+
+- `halo/entrypoints/model_setup.py`
+- `halo/trainers/grpo/offline/trainer.py`
+- `halo/distributed/expert_parallel/moe_layer/layer.py`
+- `halo/distributed/expert_parallel/moe_layer/grad_sync.py`
+- `halo/distributed/expert_parallel/families/nemotron_h.py`
 
 ### Differences from base
 
-- **Hybrid TensorCore dot precision in `halo/kernels/mamba2_ssd.py`:** base `_grouped_chunk_scan` runs all contractions in fp32. On CUDA bf16/fp16 inputs, raw `C @ B^T` runs in exact input dtype with fp32 accumulation while the 11 fp32-intermediate/gradient contractions run in TF32 (`input_precision="tf32"`, fp32 accumulation) to keep fp32 dynamic range so fp16 states cannot overflow. On 4,096-token release-shape bf16 inputs at `H=64` and `H=128` unpacked and packed on H200, fused-vs-base relative L2 distance is `3.74e-4` to `5.52e-4` (`out`), `2.45e-4` to `6.14e-4` (`dA`; `7.48e-4` on B300), `1.11e-3` to `2.02e-3` (`dx`/`dB`/`dC`), and `<= 3.93e-3` (`ddt`/`dD`/`dbias`). Direct fp32 calls use IEEE fp32.
-- **Single-rounding `dt`-chain and fp32 `dt_bias`/`D` accumulation:** `_chunk_cumsum_bwd_kernel` rounds `ddt` once at output and accumulates `dt_bias` and `dD` in fp32 across chunks and documents where base's packed path adds per-batch bf16 `dD`.
-- **Double-float decay differences and analytic norm backward:** chunk `cumsum(dt * A)` accumulates in 1D fp64 and splits into `(da_hi, da_lo)` fp32 pairs; `_chunk_cumsum_{fwd,bwd}` use stable fp32 softplus matching `dt_bias.to(dt.dtype)` rounding; `_grouped_gated_rmsnorm_{fwd,bwd}` use `tl.rsqrt` and deterministic CTA-strided fp32 `dw` reductions.
-- **RNG-isolated warm-ups in `halo/models/kernel_warmups.py`:** wraps `warm_registered_kernels` in `torch.random.fork_rng` on CUDA so load-time compilation preserves training RNG state.
+- **Mamba-2 SSD precision (`halo/kernels/mamba2_ssd.py`):** exact native-dtype `C @ B^T` + TF32 fp32-operand intermediate/gradient contractions (fp32 accumulation), double-float `(da_hi, da_lo)` decay differences, single-rounding `ddt` with fp32 `dt_bias`/`D` accumulation, and `tl.rsqrt` grouped gated RMSNorm. Direct fp32 calls stay on the eager path.
+- **Packed varlen FA3 & strict SAC:** switches padded SDPA offline GRPO to packed varlen `flash_attention_3` with `O+LSE` reuse across reentrant recompute (`0.000e+00` forward diff; backward within FA3 atomic variance).
+- **RNG-isolated warm-ups (`halo/models/kernel_warmups.py`):** forks CUDA RNG around load-time kernel warm-up so training RNG state is unchanged.
 
-## Result
+## Result (Provisional 1-Repeat Preview — Judged 3-Repeat Run Pending)
 
-On 8× H200 (`halo:hopper-1.3.0`) against `f954f04cc568610049f7ce008da531ad5d620661` over 25 steps with 1 warm-up and 3 repeats/side at seed 42: **6,444.5 to 9,522.2 tokens/s/GPU (1.4776×, +47.76%)** geomean over all 11 points, with 11 of 11 points outside noise, all 7 kit checks passing on every repeat (0 failed), lower peak allocated VRAM at every point, and matching step-1 gradient norms (`0.7/0.7` and `0.6/0.6`) across all 11 points. The sweep was measured at `dd167d74`, and `halo/`, `tests/`, and `agent-docs/` at this tip are byte-identical to `dd167d74` (this commit updates only `competition/`).
+> **Provisional evidence only:** the numbers below come from a 1-repeat preview (`5380b0a5` vs `f954f04c`) on 8× H200 (`halo:hopper-1.3.0`, 100 steps, seed 42, 1 warm-up + 1 measured repeat per side, `kit_modified: false`) and will be replaced by the official 3-repeat `compare.py run` result block on the final frozen tip before `final_review: true`.
 
-| Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Peak mem base/head (GiB) |
-|---|---:|---:|---:|
-| seq 1k, batch 1 | 2,389.8 | 2,868.2 | 13.5 / 13.4 |
-| seq 1k, largest batch (32) | 7,850.2 | 12,326.7 | 54.8 / 52.6 |
-| seq 2k, batch 1 | 4,791.7 | 5,705.9 | 14.8 / 14.7 |
-| seq 2k, largest batch (20) | 7,877.5 | 12,281.5 | 65.5 / 62.8 |
-| seq 4k, batch 1 | 6,791.8 | 10,190.1 | 17.5 / 17.3 |
-| seq 4k, largest batch (11) | 7,808.2 | 12,172.3 | 70.9 / 68.0 |
-| seq 8k, batch 1 | 7,283.5 | 11,220.5 | 22.8 / 22.4 |
-| seq 8k, largest batch (6) | 7,642.2 | 11,948.4 | 76.2 / 73.2 |
-| seq 16k, batch 1 | 7,328.4 | 11,379.7 | 33.5 / 32.6 |
-| seq 16k, largest batch (3) | 7,388.6 | 11,546.2 | 76.3 / 73.3 |
-| seq 32k, batch 1 (= largest batch 1) | 7,035.7 | 10,781.1 | 54.9 / 53.2 |
+- **Throughput (`seq 6k, batch 8`):** **4.9953 → 18.6550 samples/s/GPU (3.7345×, +273.45%; 1,601.51 → 428.84 ms/step)**; warm-ups `4.9996 → 18.6486 samples/s/GPU` (`3.7300×`).
+- **Memory & checks:** peak allocated VRAM **44.15 → 36.13 GiB (-8.02 GiB)**, reserved **54.32 → 49.46 GiB (-4.86 GiB)**; `finite_loss`, `batch_digests`, and `step1_loss` all PASS (`stepped_parameters`: 378/378 across all 8 ranks × 100 steps; `loss_mean` skipped at 1 repeat).
+- **Real-weights loss parity:** `step1_loss` `-0.120644 → -0.120700` (`abs -0.000057`, `0.0470%` vs `1.00%` bar; `step1_grad_norm` `0.5297 → 0.5304`; unclamped `negative/logps_unclamped_mean` `-1.92 → -1.92`, `positive/logps_mean` `-1.363 → -1.364`). Single-pair `loss_mean[2..100]` is `-0.159942 → -0.158453` (`+0.001489`, `0.931%`), while the 2-launch means including warm-ups (`-0.159352` base [self-spread `0.738%`] vs `-0.158908` head [self-spread `0.569%`]) differ by `+0.000443` (`0.278%`, half the `0.50%` floor; steps 2..60 `< 0.06%`).
+- **SFT rows status:** not measured on this tip (`nemotron-3.5-lightning-sft-ep8` full 11-point sweep is not planned; an earlier 3-repeat sweep of `nemotron-3.5-lightning-sft-lora-ep8` at commit `dd167d74` scored `1.4776×` / `+47.76%`, archived in `competition/artifacts/nemotron-3.5-lightning-sft-lora-ep8_h200_result.json`).
+
+| Point | Base (samples/s/GPU) | Head (samples/s/GPU) | Speedup | Peak alloc base/head (GiB) |
+|---|---:|---:|---:|---:|
+| seq 6k, batch 8 (provisional 1-repeat preview) | 4.9953 | 18.6550 | 3.7345× | 44.15 / 36.13 |
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-lora-ep8 --point 8192x1
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8
 ```
 
-8× H200 GPUs; ~1.0 min (head) / ~1.1 min (base) per warm launch on cached model and data; cold download not timed.
+8× H200 GPUs; ~1.9 min (head, 114.5 s) / ~3.8 min (base, 230.2 s) per warm launch on cached model and data; cold download not timed.
 
 ## What it builds on
 
@@ -59,7 +63,7 @@ python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sf
 
 ## Limits
 
-Scoped to Nemotron-H Mamba-2 mixers on CUDA bf16/fp16; fp32 scan calls stay on the eager per-group path and log once on global rank 0, and `causal_conv1d`, MoE, and attention layers are unchanged.
+Scoped to Nemotron-H on CUDA bf16/fp16 (fp32 Mamba scans stay on the eager per-group path and log once on global rank 0), Hopper FlashAttention-3 packed micro-batch scoring for chunked multi-row non-CP/non-PP offline GRPO (SFT attention and collation are unchanged), and multi-rank Nemotron-H EP shared-expert overlap.
 
 ## Acknowledgment
 
