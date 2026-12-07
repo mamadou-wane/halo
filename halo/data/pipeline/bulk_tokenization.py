@@ -82,17 +82,27 @@ _PROBE_TEXTS = (
 )
 
 _MAX_I32_LIST_ELEMS = (1 << 31) - 1
-_NATIVE_HEADER = "native_bpe_internal.h"
-_NATIVE_SOURCES = (
-    "native_bpe_json.c",
-    "native_bpe_init.c",
-    "native_bpe_regex.c",
-    "native_bpe_regex_alt.c",
-    "native_bpe_hot.c",
-    "native_bpe_encode.c",
-    "native_bfd_pack.c",
-    "native_parquet.c",
+_NATIVE_HEADERS = ("native_bpe_internal.h", "native_parquet_internal.h")
+_NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
+    ("native_bpe_json.c", "-O1"),
+    ("native_bpe_init_maps.c", "-O1"),
+    ("native_bpe_init_create.c", "-O1"),
+    ("native_bpe_regex_cl100k.c", "-O1"),
+    ("native_bpe_regex_nfc.c", "-O0"),
+    ("native_bpe_regex_alt.c", "-O1"),
+    ("native_bpe_hot_piece.c", "-O1"),
+    ("native_bpe_hot_worker.c", "-O1"),
+    ("native_bpe_encode_gen.c", "-O1"),
+    ("native_bpe_encode_api.c", "-O0"),
+    ("native_bfd_pack.c", "-O1"),
+    ("native_parquet_thrift.c", "-O0"),
+    ("native_parquet_snappy.c", "-O1"),
+    ("native_parquet_decode.c", "-O0"),
+    ("native_parquet_stream_plan.c", "-O0"),
+    ("native_parquet_stream_exec.c", "-O1"),
 )
+_NATIVE_SOURCES = tuple(name for name, _ in _NATIVE_SOURCE_SPECS)
+_NATIVE_OPT_BY_NAME: dict[str, str] = dict(_NATIVE_SOURCE_SPECS)
 
 # Mutable module state (lowercase per Halo conventions).
 _lib_lock = threading.Lock()
@@ -354,25 +364,27 @@ def _native_cache_dir() -> Path:
 
 def _native_source_paths() -> list[Path] | None:
     base = Path(__file__).parent
-    paths = [base / _NATIVE_HEADER, *(base / name for name in _NATIVE_SOURCES)]
+    paths = [*(base / name for name in _NATIVE_HEADERS), *(base / name for name in _NATIVE_SOURCES)]
     return paths if all(path.is_file() for path in paths) else None
 
 
 def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool:
+    c_srcs = [src for src in srcs if src.suffix == ".c"]
     work_dir = out_so.parent / f".build.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     work_dir.mkdir(parents=True, exist_ok=True)
-    objs = [work_dir / f"{src.stem}.o" for src in srcs]
+    objs = [work_dir / f"{src.stem}.o" for src in c_srcs]
     try:
         qcc = shlex.quote(compiler)
-        common = "-O1 -std=c11 -fPIC -fvisibility=hidden -pthread -pipe"
+        common = "-std=c11 -fPIC -fvisibility=hidden -pthread -pipe"
         compile_cmds = [
-            f"{qcc} {common} -c {shlex.quote(str(src))} -o {shlex.quote(str(obj))} & p{idx}=$!"
-            for idx, (src, obj) in enumerate(zip(srcs, objs, strict=True))
+            f"{qcc} {_NATIVE_OPT_BY_NAME.get(src.name, '-O1')} {common} "
+            f"-c {shlex.quote(str(src))} -o {shlex.quote(str(obj))} & p{idx}=$!"
+            for idx, (src, obj) in enumerate(zip(c_srcs, objs, strict=True))
         ]
-        wait_cmds = [f"wait $p{idx} || rc=1" for idx in range(len(srcs))]
+        wait_cmds = [f"wait $p{idx} || rc=1" for idx in range(len(c_srcs))]
         qobjs = " ".join(shlex.quote(str(obj)) for obj in objs)
         link_cmd = f"{qcc} -shared -pthread {qobjs} -o {shlex.quote(str(out_so))}"
-        # Single sh -c invocation runs all C compiles in parallel in the OS without competing for the Python GIL.
+        # Single sh -c invocation runs all 16 C compiles in parallel in the OS without competing for the Python GIL.
         script = "rc=0; " + "; ".join(compile_cmds) + "; " + "; ".join(wait_cmds) + f"; [ $rc -eq 0 ] && {link_cmd}"
         proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -490,9 +502,11 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-portable-v4\0")
+        hasher = hashlib.sha256(b"O1-selective-16tu-v5\0")
         for path in paths:
             hasher.update(path.name.encode())
+            hasher.update(b"\0")
+            hasher.update(_NATIVE_OPT_BY_NAME.get(path.name, "").encode())
             hasher.update(b"\0")
             hasher.update(path.read_bytes())
         digest = hasher.hexdigest()[:16]
@@ -508,7 +522,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
                 _native_lib_attempted = True
                 return None
             tmp_so = so_path.with_name(f"{so_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{ext}")
-            if not _compile_native_units(compiler, paths[1:], tmp_so):
+            if not _compile_native_units(compiler, paths, tmp_so):
                 tmp_so.unlink(missing_ok=True)
                 _native_lib_attempted = True
                 return None
@@ -551,7 +565,7 @@ def prefetch_native_bpe_lib(tokenizer_dir: str | None = None, *, num_proc: int =
         def worker() -> None:
             lib = _ensure_native_lib_loaded()
             if lib is not None and tokenizer_dir is not None:
-                _try_prebuilt_tokenizer_model(lib, tokenizer_dir, max(1, min(num_proc, 8)))
+                _try_prebuilt_tokenizer_model(lib, tokenizer_dir, max(1, num_proc))
 
         thread = threading.Thread(target=worker, name="halo-native-build", daemon=False)
         _prefetch_thread = thread

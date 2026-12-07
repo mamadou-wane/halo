@@ -679,4 +679,51 @@ size_t bpe_next_piece_o200k(const BpeModel *m, const uint8_t *s, size_t len, siz
 size_t bpe_next_piece_tekken(const BpeModel *m, const uint8_t *s, size_t len, size_t i);
 size_t bpe_next_piece_gpt2(const BpeModel *m, const uint8_t *s, size_t len, size_t i);
 
+/* Split-TU internal helpers (native_bpe_init_maps.c, native_bpe_hot_piece.c). */
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_NOINLINE __attribute__((noinline))
+#else
+#define HALO_NOINLINE
+#endif
+
+typedef struct {
+    FastPieceSlot *fc;
+    FastLongSlot *flc;
+    WordCache *wc;
+    HeapScratch *hs;
+} ThreadCaches;
+
+static inline uint32_t fc_index(uint64_t k, size_t len) {
+    return (uint32_t)(((k ^ (k >> 29) ^ ((uint64_t)len << 48)) * 0x9e3779b97f4a7c15ULL) >> (64u - FC_BITS));
+}
+
+static inline uint32_t flc_index(uint64_t k0, uint64_t k1, size_t len) {
+    uint64_t mix = (k0 ^ (k1 * 0xbf58476d1ce4e5b9ULL) ^ ((uint64_t)len << 48));
+    return (uint32_t)(((mix ^ (mix >> 29)) * 0x9e3779b97f4a7c15ULL) >> (64u - FLC_BITS));
+}
+
+void vocab_init(VocabMap *v, size_t initial_cap, size_t arena_reserve);
+void vocab_free(VocabMap *v);
+void vocab_insert(VocabMap *v, const uint8_t *data, uint32_t len, int32_t id);
+void merges_init(MergeMap *m, size_t initial_cap);
+void merges_free(MergeMap *m);
+void merges_insert(MergeMap *m, int32_t a, int32_t b, uint32_t rank, int32_t merged_id);
+uint64_t fnv1a_added(int64_t id, const uint8_t *s, size_t len);
+HALO_EXPORT void bpe_destroy(void *handle);
+
+void hot_wc_init(WordCache *c);
+void hot_wc_free(WordCache *c);
+void hot_hs_init(HeapScratch *hs);
+void hot_hs_free(HeapScratch *hs);
+HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
+    const BpeModel *m,
+    const uint8_t *ptr,
+    size_t len,
+    const uint8_t *doc_end,
+    uint64_t k8,
+    uint32_t fc_slot,
+    ThreadCaches *tc,
+    int32_t *op
+);
+
 #endif /* HALO_NATIVE_BPE_INTERNAL_H */
