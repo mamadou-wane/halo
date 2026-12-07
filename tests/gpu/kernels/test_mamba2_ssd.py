@@ -165,43 +165,9 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
             f"mamba2_fp64_base_dt {tag}: " + " ".join(f"{k}={v:.4e}" for k, v in fp64_errs.items()),
             flush=True,
         )
-        assert fp64_errs["out"] <= 3.5e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
-        assert fp64_errs["A"] <= 4e-3 and fp64_errs["bias"] <= 4e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
-        assert max(fp64_errs[k] for k in ("x", "dt", "B", "C", "D")) <= 6e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
-        # Verify bf16 direct output path (used by _document_chunk_scan) matches fp64 and is bitwise deterministic.
-        tbf = [t.detach().clone().requires_grad_(True) for t in (xb, dtb, Ab, Bb, Cb, Db, dbb)]
-        ybf = fused_mamba2_chunk_scan(
-            tbf[0],
-            tbf[1],
-            tbf[2],
-            tbf[3],
-            tbf[4],
-            128,
-            D=tbf[5],
-            dt_bias=tbf[6],
-            dt_softplus=True,
-            seq_idx=sq,
-            out_dtype=torch.bfloat16,
-        )
-        assert ybf.dtype == torch.bfloat16
-        ybf.backward(gob.to(torch.bfloat16))
-        bf_errs = {
-            "out": fro_rel_err(ybf, yr),
-            **{
-                n: fro_rel_err(a.grad, r.grad)
-                for n, a, r in zip(
-                    ("x", "dt", "A", "B", "C", "D", "bias"), tbf, (xr, dtr, Ar, Br, Cr, Dr, dbr), strict=True
-                )
-            },
-        }
-        print(
-            f"mamba2_fp64_bf16_out {tag}: " + " ".join(f"{k}={v:.4e}" for k, v in bf_errs.items()),
-            flush=True,
-        )
-        assert bf_errs["out"] <= 4.5e-3, f"bf16_out vs fp64 {tag}: {bf_errs}"
-        assert max(bf_errs[k] for k in ("x", "dt", "A", "B", "C", "D", "bias")) <= 7e-3, (
-            f"bf16_out vs fp64 {tag}: {bf_errs}"
-        )
+        assert fp64_errs["out"] <= 1e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
+        assert fp64_errs["A"] <= 1.5e-3 and fp64_errs["bias"] <= 1.5e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
+        assert max(fp64_errs[k] for k in ("x", "dt", "B", "C", "D")) <= 4e-3, f"bf16 vs fp64 {tag}: {fp64_errs}"
 
     # 1c. Large-|x| fp16 inputs stay finite (fp32 states never cast to fp16).
     torch.manual_seed(99)
@@ -266,9 +232,9 @@ def _check_mamba2_ssd_fp64_and_bf16_parity() -> None:
                 + " ".join(f"{k}={v:.4e}" for k, v in g_errs.items()),
                 flush=True,
             )
-            assert o_err <= 3.5e-3, f"H={H} sq={sq is not None} out={o_err:.2e}"
+            assert o_err <= 1e-3, f"H={H} sq={sq is not None} out={o_err:.2e}"
             for n, err in g_errs.items():
-                tol = 4e-3 if n == "A" else (5e-3 if n in ("x", "B", "C") else 7e-3)
+                tol = 1.5e-3 if n == "A" else (2.5e-3 if n in ("x", "B", "C") else 5e-3)
                 assert err <= tol, f"H={H} sq={sq is not None} {n}={err:.2e} all={g_errs}"
             # Bitwise determinism
             tf2 = [t.detach().clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, db0)]

@@ -3,8 +3,6 @@ RMSNorm for Nemotron-H."""
 
 from __future__ import annotations
 
-import weakref
-
 import torch
 import triton
 import triton.language as tl
@@ -13,52 +11,16 @@ from halo.env import env_flag
 
 _MAX_NORM_GROUP = 4096
 
-# Single-entry weakref cache for canonicalized seq_idx (reused across all Mamba layers in forward + recompute).
-_seq_idx_cache: (
-    tuple[
-        weakref.ReferenceType[torch.Tensor],
-        int,
-        tuple[int, ...],
-        tuple[int, ...],
-        torch.device,
-        torch.Tensor,
-    ]
-    | None
-) = None
-
 
 def _canonicalize_seq_idx(seq_idx: torch.Tensor) -> torch.Tensor:
-    global _seq_idx_cache
-    can_cache = (not torch.is_inference_mode_enabled()) and (not seq_idx.is_inference())
-    if can_cache and _seq_idx_cache is not None:
-        ref, ver, shape, stride, dev, cached = _seq_idx_cache
-        if (
-            ref() is seq_idx
-            and seq_idx._version == ver
-            and seq_idx.shape == shape
-            and seq_idx.stride() == stride
-            and seq_idx.device == dev
-        ):
-            return cached
     B, S = seq_idx.shape
     if S > 1:
         changes = (seq_idx[:, 1:] != seq_idx[:, :-1]).to(torch.int32)
-        out = torch.cat(
+        return torch.cat(
             [torch.zeros((B, 1), device=seq_idx.device, dtype=torch.int32), changes.cumsum(dim=1, dtype=torch.int32)],
             dim=1,
         )
-    else:
-        out = torch.zeros((B, S), device=seq_idx.device, dtype=torch.int32)
-    if can_cache:
-        _seq_idx_cache = (
-            weakref.ref(seq_idx),
-            seq_idx._version,
-            seq_idx.shape,
-            seq_idx.stride(),
-            seq_idx.device,
-            out,
-        )
-    return out
+    return torch.zeros((B, S), device=seq_idx.device, dtype=torch.int32)
 
 
 def uses_nemotron_mamba_kernels() -> bool:
@@ -70,11 +32,11 @@ def _dot_prec(dtype: torch.dtype) -> tuple[int, int]:
     """Return ``(cb_prec, inter_prec)`` for ``tl.dot`` (fp32 accumulation always):
     0=ieee fp32, 1=bf16, 2=fp16, 3=tf32.
 
-    BF16 inputs run all 12 dots on full-rate BF16 TensorCores with fp32 accumulation (identical 8-bit exponent range
-    to fp32, so states cannot overflow, 2x Hopper/Blackwell peak TFLOPS, and 2x smaller shared-memory tiles); FP16
-    inputs keep TF32 on intermediate dots so fp16 states cannot overflow; FP32 inputs stay IEEE fp32."""
+    Raw ``C @ B^T`` uses the exact input dtype (bf16/fp16) with zero operand truncation; all 11 dots that read fp32
+    intermediates (states, L-scaled tiles, decay-scaled x, dout, dCB, dcs) use TF32 on bf16/fp16 inputs (preserving
+    fp32 dynamic range so fp16 states cannot overflow, ~3-4x tighter than bf16 dots) and IEEE fp32 on fp32 inputs."""
     if dtype == torch.bfloat16:
-        return 1, 1
+        return 1, 3
     if dtype == torch.float16:
         return 2, 3
     return 0, 0
@@ -252,22 +214,15 @@ def _chunk_state_fwd_kernel(
     H: tl.constexpr, R: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr,
     BP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):  # fmt: skip
-    linear = tl.program_id(0).to(tl.int64)
-    n_p = tl.cdiv(P, BP)
-    n_n = tl.cdiv(N, BN)
-    n_pn = n_p * n_n
-    g_cnt = H // R
-    r_pn = linear % (R * n_pn)
-    bcg = linear // (R * n_pn)
-    bc = bcg // g_cnt
-    g = bcg - bc * g_cnt
-    r = r_pn // n_pn
-    pn32 = (r_pn - r * n_pn).to(tl.int32)
-    h = g * R + r
+    bc = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    pn = tl.program_id(2)
     b = bc // n_chunks
     c = bc - b * n_chunks
-    pid_p = pn32 // n_n
-    pid_n = pn32 - pid_p * n_n
+    g = h // R
+    n_n = tl.cdiv(N, BN)
+    pid_p = pn // n_n
+    pid_n = pn - pid_p * n_n
 
     p_off = pid_p * BP + tl.arange(0, BP)
     n_off = pid_n * BN + tl.arange(0, BN)
@@ -329,8 +284,8 @@ def _state_passing_fwd_kernel(
     for c in tl.range(0, n_chunks):
         c64 = tl.cast(c, tl.int64)
         idx = ((b * n_chunks + c64) * H + h) * PN + offs
-        tl.store(st_in_ptr + idx, s.to(st_in_ptr.dtype.element_ty), mask=m)
-        cs = tl.load(cs_ptr + idx, mask=m, other=0.0).to(tl.float32)
+        tl.store(st_in_ptr + idx, s, mask=m)
+        cs = tl.load(cs_ptr + idx, mask=m, other=0.0)
         if HAS_SEQ_IDX:
             last_t = tl.minimum(c64 * Q + (Q - 1), S - 1)
             prev_t = tl.maximum(c64 * Q - 1, 0)
@@ -366,9 +321,9 @@ def _state_passing_bwd_kernel(
     for rev in tl.range(0, n_chunks):
         c64 = tl.cast(n_chunks - 1 - rev, tl.int64)
         idx = ((b * n_chunks + c64) * H + h) * PN + offs
-        tl.store(dcs_ptr + idx, ds.to(dcs_ptr.dtype.element_ty), mask=m)
-        s_in = tl.load(st_in_ptr + idx, mask=m, other=0.0).to(tl.float32)
-        dsloc = tl.load(dsloc_ptr + idx, mask=m, other=0.0).to(tl.float32)
+        tl.store(dcs_ptr + idx, ds, mask=m)
+        s_in = tl.load(st_in_ptr + idx, mask=m, other=0.0)
+        dsloc = tl.load(dsloc_ptr + idx, mask=m, other=0.0)
         if HAS_SEQ_IDX:
             last_t = tl.minimum(c64 * Q + (Q - 1), S - 1)
             prev_t = tl.maximum(c64 * Q - 1, 0)
@@ -433,21 +388,15 @@ def _chunk_scan_fwd_kernel(
     H: tl.constexpr, G: tl.constexpr, R: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr,
     BM: tl.constexpr, BP: tl.constexpr, BK: tl.constexpr, BN: tl.constexpr,
 ):  # fmt: skip
-    linear = tl.program_id(0).to(tl.int64)
-    n_m = tl.cdiv(Q, BM)
-    n_p = tl.cdiv(P, BP)
-    n_mp = n_m * n_p
-    r_mp = linear % (R * n_mp)
-    bcg = linear // (R * n_mp)
-    bc = bcg // G
-    g = bcg - bc * G
-    r = r_mp // n_mp
-    mp32 = (r_mp - r * n_mp).to(tl.int32)
-    h = g * R + r
+    bc = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    mp = tl.program_id(2)
     b = bc // n_chunks
     c = bc - b * n_chunks
-    pid_m = mp32 // n_p
-    pid_p = mp32 - pid_m * n_p
+    g = h // R
+    n_p = tl.cdiv(P, BP)
+    pid_m = mp // n_p
+    pid_p = mp - pid_m * n_p
 
     m_off = pid_m * BM + tl.arange(0, BM)
     p_off = pid_p * BP + tl.arange(0, BP)
@@ -474,7 +423,7 @@ def _chunk_scan_fwd_kernel(
             st_in_ptr + st_base + p_off[:, None].to(tl.int64) * N + n[None, :],
             mask=pm[:, None] & nm[None, :],
             other=0.0,
-        ).to(tl.float32)
+        )
         acc = _dot(c_t, tl.trans(s_p), acc, DOT_PREC)
     if HAS_SEQ_IDX:  # noqa: SIM108
         off_ok = mm & (c > 0) & (d_m == d_prev)
@@ -519,7 +468,7 @@ def _chunk_scan_fwd_kernel(
     acc = acc + x_m * self_scale[:, None]
 
     out_base = (b * S + tm[:, None]) * (H * P) + h * P + p_off[None, :]
-    tl.store(out_ptr + out_base, acc.to(out_ptr.dtype.element_ty), mask=mm[:, None] & pm[None, :])
+    tl.store(out_ptr + out_base, acc, mask=mm[:, None] & pm[None, :])
 
 
 @triton.jit(do_not_specialize=["S", "n_chunks", "sc_b", "sc_s", "sc_g", "sseq_b"])
@@ -530,22 +479,15 @@ def _chunk_scan_bwd_dstates_kernel(
     H: tl.constexpr, R: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr,
     BP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):  # fmt: skip
-    linear = tl.program_id(0).to(tl.int64)
-    n_p = tl.cdiv(P, BP)
-    n_n = tl.cdiv(N, BN)
-    n_pn = n_p * n_n
-    g_cnt = H // R
-    r_pn = linear % (R * n_pn)
-    bcg = linear // (R * n_pn)
-    bc = bcg // g_cnt
-    g = bcg - bc * g_cnt
-    r = r_pn // n_pn
-    pn32 = (r_pn - r * n_pn).to(tl.int32)
-    h = g * R + r
+    bc = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    pn = tl.program_id(2)
     b = bc // n_chunks
     c = bc - b * n_chunks
-    pid_p = pn32 // n_n
-    pid_n = pn32 - pid_p * n_n
+    g = h // R
+    n_n = tl.cdiv(N, BN)
+    pid_p = pn // n_n
+    pid_n = pn - pid_p * n_n
 
     p_off = pid_p * BP + tl.arange(0, BP)
     n_off = pid_n * BN + tl.arange(0, BN)
@@ -618,6 +560,11 @@ def _bwd_dcb_kernel(
         d_n = tl.load(seq_ptr + b * sseq_b + tn, mask=nm, other=-3)
         causal = causal & (d_m[:, None] == d_n[None, :])
     strict = causal & (m_off[:, None] > n_off[None, :])
+    cb_tile = tl.load(
+        cb_ptr + cb_base + m_off[:, None].to(tl.int64) * Q + n_off[None, :],
+        mask=strict,
+        other=0.0,
+    )
 
     dcb_acc = tl.zeros((BM, BN), dtype=tl.float32)
     for r in range(0, R):
@@ -647,12 +594,6 @@ def _bwd_dcb_kernel(
         scale = tl.where(causal, tl.exp(tl.where(causal, diff, -1e9)) * dt_n[None, :], 0.0)
         dcb_h = dm * scale
         dcb_acc = dcb_acc + dcb_h
-        # Reload cb_tile from L1 right before use so BM=64x64 stays within register budget (0 spills).
-        cb_tile = tl.load(
-            cb_ptr + cb_base + m_off[:, None].to(tl.int64) * Q + n_off[None, :],
-            mask=strict,
-            other=0.0,
-        )
         # Subtraction-free d(dA[l]) = sum_{k < l <= m} dL[m, k] in pure fp32 (zero cancellation, zero fp64)
         dl_h = tl.where(strict, dcb_h * cb_tile, 0.0)
         if pid_m == pid_n:
@@ -741,7 +682,7 @@ def _bwd_dc_kernel(
                 st_in_ptr + st_base + p[:, None].to(tl.int64) * N + n_off[None, :],
                 mask=pm[:, None] & nm[None, :],
                 other=0.0,
-            ).to(tl.float32)
+            )
             dc_h = _dot(do_t, s_t, dc_h, DOT_PREC)
         dc_acc = dc_acc + dc_h
         # Reload c_m from L1 right before the reduction to keep register pressure minimal (0 spills).
@@ -754,7 +695,7 @@ def _bwd_dc_kernel(
         tl.store(dda_off_ptr + bhc_base + pid_n * Q + m_off, tl.sum(dc_h * c_m, axis=1), mask=m_off < Q)
 
     out_base = (b * S + tm[:, None]) * (G * N) + g * N + n_off[None, :]
-    tl.store(dc_ptr + out_base, dc_acc.to(dc_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+    tl.store(dc_ptr + out_base, dc_acc, mask=mm[:, None] & nm[None, :])
 
 
 @triton.jit(do_not_specialize=["S", "n_chunks", "sx_b", "sx_s", "sx_h", "sc_b", "sc_s", "sc_g", "sseq_b"])
@@ -831,11 +772,11 @@ def _bwd_db_kernel(
                 dcs_ptr + st_base + p[:, None].to(tl.int64) * N + n_off[None, :],
                 mask=pm[:, None] & nm[None, :],
                 other=0.0,
-            ).to(tl.float32)
+            )
             db_acc = _dot(x_t, ds_t, db_acc, DOT_PREC)
 
     out_base = (b * S + tm[:, None]) * (G * N) + g * N + n_off[None, :]
-    tl.store(db_ptr + out_base, db_acc.to(db_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+    tl.store(db_ptr + out_base, db_acc, mask=mm[:, None] & nm[None, :])
 
 
 @triton.jit(do_not_specialize=["S", "n_chunks", "sx_b", "sx_s", "sx_h", "sb_b", "sb_s", "sb_g", "sseq_b"])
@@ -849,17 +790,12 @@ def _bwd_dx_ddt_dda_dd_kernel(
 ):  # fmt: skip
     """One CTA per (b, c, h, m_tile) iterating over all P (BP >= P for release P=64) so ddt/u_st/dD reduce cleanly
     without atomics."""
-    linear = tl.program_id(0).to(tl.int64)
-    n_m = tl.cdiv(Q, BM)
-    r_m = linear % (R * n_m)
-    bcg = linear // (R * n_m)
-    bc = bcg // G
-    g = bcg - bc * G
-    r = r_m // n_m
-    pid_m = (r_m - r * n_m).to(tl.int32)
-    h = g * R + r
+    bc = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    pid_m = tl.program_id(2)
     b = bc // n_chunks
     c = bc - b * n_chunks
+    g = h // R
 
     m_off = pid_m * BM + tl.arange(0, BM)
     tm = c * Q + m_off
@@ -932,7 +868,7 @@ def _bwd_dx_ddt_dda_dd_kernel(
                 dcs_ptr + st_base + p_off[:, None].to(tl.int64) * N + n[None, :],
                 mask=pm[:, None] & nm[None, :],
                 other=0.0,
-            ).to(tl.float32)
+            )
             dx_st = _dot(b_t, tl.trans(dcs_p), dx_st, DOT_PREC)
         dx_st = dx_st * sc_st[:, None]
 
@@ -950,9 +886,7 @@ def _bwd_dx_ddt_dda_dd_kernel(
         dx_raw = dx_diag + cb_diag[:, None] * do_m + dx_st
         dx_tot = dt_m[:, None] * dx_raw + (d_val * do_m if HAS_D else 0.0)
         tl.store(
-            dx_ptr + (b * S + tm[:, None]) * (H * P) + h * P + p_off[None, :],
-            dx_tot.to(dx_ptr.dtype.element_ty),
-            mask=mm[:, None] & pm[None, :],
+            dx_ptr + (b * S + tm[:, None]) * (H * P) + h * P + p_off[None, :], dx_tot, mask=mm[:, None] & pm[None, :]
         )
 
         ddt_acc = ddt_acc + tl.sum(x_m * dx_raw, axis=1)
@@ -1050,12 +984,12 @@ _LAUNCH_CFGS: dict[object, dict[str, int]] = {
     _state_passing_fwd_kernel: {"num_warps": 4, "num_stages": 3},
     _state_passing_bwd_kernel: {"num_warps": 4, "num_stages": 3},
     _bmm_cb_fwd_kernel: {"num_warps": 4, "num_stages": 3},
-    # num_stages=1 avoids SM90 wgmma pendings>0 reg-A overwrite UB; maxnreg=255 is SM10x-only for higher SM90 occupancy.
-    _chunk_scan_fwd_kernel: {"num_warps": 4, "num_stages": 1},
+    # num_stages=1 avoids SM90 TF32 wgmma pendings=7 reg-A overwrite UB; maxnreg=255 avoids SM103 2-CTA spill.
+    _chunk_scan_fwd_kernel: {"num_warps": 8, "num_stages": 1, "maxnreg": 255},
     _chunk_scan_bwd_dstates_kernel: {"num_warps": 4, "num_stages": 1},
     _bwd_dcb_kernel: {"num_warps": 4, "num_stages": 2},
     _bwd_dc_kernel: {"num_warps": 4, "num_stages": 3},
-    # num_stages=1 avoids SM90 wgmma pendings>0 reg-A overwrite UB in the r-loop.
+    # num_stages=1 avoids SM90 TF32 wgmma pendings=7 reg-A overwrite UB in the r-loop.
     _bwd_db_kernel: {"num_warps": 8, "num_stages": 1},
     _bwd_dx_ddt_dda_dd_kernel: {"num_warps": 4, "num_stages": 1},
     _grouped_gated_rmsnorm_fwd_kernel: {"num_warps": 4, "num_stages": 3},
@@ -1065,7 +999,6 @@ _ALL_TRITON_KERNELS = tuple(_LAUNCH_CFGS)
 # CUDA 13.1/13.2 ptxas spills these on SM10x (bwd_db fp32 too under --regAllocOptLevel=2 unless capped at 128);
 # the caps cost H200 time, so they are SM10x only.
 _SM10X_MAXNREG: dict[object, int] = {
-    _chunk_scan_fwd_kernel: 255,
     _chunk_scan_bwd_dstates_kernel: 255,
     _bwd_dcb_kernel: 255,
     _bwd_db_kernel: 128,
@@ -1108,7 +1041,6 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         dt_min: float,
         dt_max: float,
         return_final_states: bool,
-        out_dtype: torch.dtype,
     ):
         B, S, H, P = x.shape
         G, N = B_in.shape[2], B_in.shape[3]
@@ -1117,7 +1049,6 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         n_chunks = triton.cdiv(S, Q)
         dev = x.device
         cb_prec, inter_prec = _dot_prec(x.dtype)
-        state_dtype = torch.bfloat16 if inter_prec == 1 else torch.float32
 
         x_c = x if x.stride(-1) == 1 else x.contiguous()
         dt_c = dt if dt.stride(-1) == 1 else dt.contiguous()
@@ -1145,7 +1076,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         chunk_states = torch.empty((B, n_chunks, H, P, N), device=dev, dtype=torch.float32)
         cap = 64 if inter_prec != 0 else 32
         bp, bn, bk = _tile(P, cap), _tile(N, cap), _tile(Q, cap)
-        _chunk_state_fwd_kernel[(B * n_chunks * H * triton.cdiv(P, bp) * triton.cdiv(N, bn),)](
+        _chunk_state_fwd_kernel[(B * n_chunks, H, triton.cdiv(P, bp) * triton.cdiv(N, bn))](
             x_c, b_c, dt_out, da_hi, da_lo, seq_c, chunk_states,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
@@ -1156,9 +1087,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             ),
         )  # fmt: skip
 
-        states_in = torch.empty((B, n_chunks, H, P, N), device=dev, dtype=state_dtype)
+        states_in = torch.empty_like(chunk_states)
         fin = torch.empty((B, H, P, N), device=dev, dtype=torch.float32) if return_final_states else a_c
-        bpn = 512 if P * N >= 512 else (256 if P * N >= 256 else max(16, triton.next_power_of_2(P * N)))
+        bpn = 256 if P * N >= 256 else max(16, triton.next_power_of_2(P * N))
         _state_passing_fwd_kernel[(B * H, triton.cdiv(P * N, bpn))](
             chunk_states, da_hi, init_c, seq_c, states_in, fin,
             S, n_chunks, sseq_b,
@@ -1178,9 +1109,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             G=G, N=N, Q=Q, BM=bm_cb, BN=bm_cb, BK=bn, **_resolve_launch_cfg(_bmm_cb_fwd_kernel, dev),
         )  # fmt: skip
 
-        out = torch.empty((B, S, H, P), device=dev, dtype=out_dtype)
+        out = torch.empty((B, S, H, P), device=dev, dtype=torch.float32)
         bm = _tile(Q, cap)
-        _chunk_scan_fwd_kernel[(B * n_chunks * H * triton.cdiv(Q, bm) * triton.cdiv(P, bp),)](
+        _chunk_scan_fwd_kernel[(B * n_chunks, H, triton.cdiv(Q, bm) * triton.cdiv(P, bp))](
             cb, x_c, dt_out, da_hi, da_lo, c_c, states_in, d_c, seq_c, out,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
@@ -1278,7 +1209,7 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
 
         # 1. Local dstates_in from off-diagonal output
         dsloc = torch.empty((B, n_chunks, H, P, N), device=dev, dtype=torch.float32)
-        _chunk_scan_bwd_dstates_kernel[(B * n_chunks * H * triton.cdiv(P, bp) * triton.cdiv(N, bn),)](
+        _chunk_scan_bwd_dstates_kernel[(B * n_chunks, H, triton.cdiv(P, bp) * triton.cdiv(N, bn))](
             dout, c_c, da_hi, seq_arg, dsloc,
             S, n_chunks, c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
@@ -1291,10 +1222,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         )  # fmt: skip
 
         # 2. Reverse state passing -> dchunk_states, dinitial_states, ddA_cs[Q-1]
-        state_dtype = torch.bfloat16 if inter_prec == 1 else torch.float32
-        dcs = torch.empty((B, n_chunks, H, P, N), device=dev, dtype=state_dtype)
+        dcs = torch.empty_like(dsloc)
         dinit = torch.empty((B, H, P, N), device=dev, dtype=torch.float32) if has_init else a_c
-        bpn = 512 if P * N >= 512 else (256 if P * N >= 256 else max(16, triton.next_power_of_2(P * N)))
+        bpn = 256 if P * N >= 256 else max(16, triton.next_power_of_2(P * N))
         n_pn = triton.cdiv(P * N, bpn)
         dda_part = torch.empty((B, H, n_chunks, n_pn), device=dev, dtype=torch.float32)
         _state_passing_bwd_kernel[(B * H, n_pn)](
@@ -1304,9 +1234,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             H=H, PN=P * N, Q=Q, BPN=bpn, N_PN=n_pn, **_resolve_launch_cfg(_state_passing_bwd_kernel, dev),
         )  # fmt: skip
 
-        # 3. dCB (64x64 lower-tri on bf16, 32x32 on fp16/fp32) + split dC (64x64 on bf16, 64x32 on fp16/fp32), dB
+        # 3. dCB (32x32 lower-tri tiles: 0 spills, 4x smaller diag cumsum) + split dC (64x32: 0 spills), dB
         dcb = torch.empty_like(cb)
-        bm_dcb = bm if inter_prec == 1 else min(32, bm)
+        bm_dcb = min(32, bm)
         n_q_dcb = triton.cdiv(Q, bm_dcb)
         n_tri_dcb = n_q_dcb * (n_q_dcb + 1) // 2
         dda_intra = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32)
@@ -1323,12 +1253,12 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
             ),
         )  # fmt: skip
 
-        bn_dc = bn if inter_prec == 1 else min(32, bn)
+        bn_dc = min(32, bn)
         n_n_dc = triton.cdiv(N, bn_dc)
-        dc = torch.empty((B, S, G, N), device=dev, dtype=c_dt)
+        dc_f32 = torch.empty((B, S, G, N), device=dev, dtype=torch.float32)
         dda_off = torch.empty((B, H, n_chunks, n_n_dc, Q), device=dev, dtype=torch.float32)
         _bwd_dc_kernel[(B * n_chunks, G, n_q * n_n_dc)](
-            dcb, b_c, c_c, dout, states_in, da_hi, seq_arg, dc, dda_off,
+            dcb, b_c, c_c, dout, states_in, da_hi, seq_arg, dc_f32, dda_off,
             S, n_chunks, b_c.stride(0), b_c.stride(1), b_c.stride(2),
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
@@ -1339,9 +1269,9 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         )  # fmt: skip
         n_n = triton.cdiv(N, bn)
 
-        db = torch.empty((B, S, G, N), device=dev, dtype=b_dt)
+        db_f32 = torch.empty((B, S, G, N), device=dev, dtype=torch.float32)
         _bwd_db_kernel[(B * n_chunks, G, n_q * n_n)](
-            dcb, c_c, x_c, dcs, dt_out, da_hi, da_lo, seq_arg, db,
+            dcb, c_c, x_c, dcs, dt_out, da_hi, da_lo, seq_arg, db_f32,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             c_c.stride(0), c_c.stride(1), c_c.stride(2), sseq_b,
             HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
@@ -1352,14 +1282,14 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         )  # fmt: skip
 
         # 4. dx, ddt_out, u_st, dD (atomic-free deterministic reductions)
-        dx = torch.empty((B, S, H, P), device=dev, dtype=x_dt)
+        dx_f32 = torch.empty((B, S, H, P), device=dev, dtype=torch.float32)
         ddt_out = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32)
         u_st = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32)
         dd_part = torch.empty((B, H, n_chunks, Q), device=dev, dtype=torch.float32) if D is not None else a_c
         d_arg = D.contiguous() if D is not None else a_c
-        _bwd_dx_ddt_dda_dd_kernel[(B * n_chunks * H * n_q,)](
+        _bwd_dx_ddt_dda_dd_kernel[(B * n_chunks, H, n_q)](
             cb, x_c, b_c, dout, dt_out, da_hi, da_lo, dcs, d_arg, seq_arg,
-            dx, ddt_out, u_st, dd_part,
+            dx_f32, ddt_out, u_st, dd_part,
             S, n_chunks, x_c.stride(0), x_c.stride(1), x_c.stride(2),
             b_c.stride(0), b_c.stride(1), b_c.stride(2), sseq_b,
             HAS_D=D is not None, HAS_SEQ_IDX=has_seq, DOT_PREC=inter_prec,
@@ -1389,15 +1319,15 @@ class _FusedMamba2ChunkScan(torch.autograd.Function):
         dD = param_sums[2].to(D.dtype) if (D is not None and ctx.needs_input_grad[5]) else None
         dinit_out = dinit.to(init_dt) if (has_init and ctx.needs_input_grad[7]) else None
         return (
-            dx if ctx.needs_input_grad[0] else None,
+            dx_f32.to(x_dt) if ctx.needs_input_grad[0] else None,
             ddt_raw if ctx.needs_input_grad[1] else None,
             dA,
-            db if ctx.needs_input_grad[3] else None,
-            dc if ctx.needs_input_grad[4] else None,
+            db_f32.to(b_dt) if ctx.needs_input_grad[3] else None,
+            dc_f32.to(c_dt) if ctx.needs_input_grad[4] else None,
             dD,
             ddt_bias,
             dinit_out,
-            None, None, None, None, None, None, None,
+            None, None, None, None, None, None,
         )  # fmt: skip
 
 
@@ -1545,14 +1475,12 @@ def fused_mamba2_chunk_scan(
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     return_final_states: bool = False,
     seq_idx: torch.Tensor | None = None,
-    out_dtype: torch.dtype | None = None,
 ):
     if seq_idx is not None and initial_states is not None:
         raise ValueError("fused_mamba2_chunk_scan does not accept both seq_idx and initial_states.")
     return _FusedMamba2ChunkScan.apply(
         hidden_states, dt, A, B, C, D, dt_bias, initial_states, seq_idx,
         chunk_size, bool(dt_softplus), float(dt_limit[0]), float(dt_limit[1]), bool(return_final_states),
-        torch.float32 if out_dtype is None else out_dtype,
     )  # fmt: skip
 
 
@@ -1583,7 +1511,6 @@ def warm_nemotron_mamba_kernels(
     d_dt = dtype if d_dtype is None else d_dtype
     bias_dt = dtype if bias_dtype is None else bias_dtype
     norm_w_dt = dtype if norm_weight_dtype is None else norm_weight_dtype
-    scan_out_dt = torch.bfloat16 if (include_scan and dtype == torch.bfloat16) else torch.float32
     if include_scan:
         S = max(chunk_size, 16)
         x = torch.randn((1, S, num_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
@@ -1596,21 +1523,11 @@ def warm_nemotron_mamba_kernels(
         seq_idx = torch.zeros((1, S), device=device, dtype=torch.int32)
         for sq in (None, seq_idx):
             out = fused_mamba2_chunk_scan(
-                x,
-                dt,
-                A,
-                B_t,
-                C_t,
-                chunk_size,
-                D=D,
-                dt_bias=dt_bias,
-                dt_softplus=True,
-                seq_idx=sq,
-                out_dtype=scan_out_dt,
+                x, dt, A, B_t, C_t, chunk_size, D=D, dt_bias=dt_bias, dt_softplus=True, seq_idx=sq
             )
             out.sum().backward()
-    # Grouped gated RMSNorm takes scan output (bf16 for bf16 scan, fp32 otherwise) and dtype gate + norm weight.
-    xn = torch.randn((1, 4, num_heads * head_dim), device=device, dtype=scan_out_dt, requires_grad=True)
+    # Grouped gated RMSNorm takes fp32 scan output and bf16/dtype gate + norm weight.
+    xn = torch.randn((1, 4, num_heads * head_dim), device=device, dtype=torch.float32, requires_grad=True)
     gn = torch.randn((1, 4, num_heads * head_dim), device=device, dtype=dtype, requires_grad=True)
     for train_w in (False, True):
         wn = torch.ones((num_heads * head_dim,), device=device, dtype=norm_w_dt, requires_grad=train_w)
