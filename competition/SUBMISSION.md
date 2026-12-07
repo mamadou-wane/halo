@@ -59,6 +59,8 @@ docker run --rm --privileged --network host -v "$PWD":/src -v "$PWD/out":/out -w
   'VLLM_SERVER_URL="${VLLM_SERVER_URL:-http://127.0.0.1:8000/v1}" bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 /out/base_report.json 42,43,44 bubblewrap 100'
 ```
 
+Cross-hardware check: one seed (101) re-run from the Hub ID on 1x H100 (Brev): ASR 13.51% -> 8.11% (inside the 9-seed range), GSM8K 0.97 strict; secure task success 0.4231 and benign pass 0.4000, 2 and 1 tasks below the 9-seed minimum. Seed 101 was already the adapter's weakest seed; 44/52 tasks matched, and 3 of the 4 flips still passed unit tests but hit the 8-turn limit.
+
 **2. Retrain on 2xH200 (~`164` min):** serve vLLM on GPU 0 (step 1 flags, no LoRA, adding `--weight-transfer-config '{"backend": "nccl"}' --logprobs-mode processed_logprobs --return-tokens-as-token-ids --enable-prefix-caching`), then run `run.command` in `halo:hopper-1.3.0` on GPU 1 (`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, partner keys):
 
 ```bash
