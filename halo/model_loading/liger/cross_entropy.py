@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -23,6 +24,49 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+# Default cap (MiB) on Liger FLCE's transient logits chunk buffer (4,096 bf16 tokens at V=131,072).
+DEFAULT_FLCE_CHUNK_MB = 1024
+
+
+def flce_chunk_mem_const(
+    num_tokens: int,
+    hidden_size: int,
+    vocab_size: int,
+    target_chunk_tokens: int,
+) -> int:
+    """Largest ``chunk_mem_const`` whose Liger FLCE chunk size stays within ``target_chunk_tokens``.
+
+    Liger sizes chunks as ``min(next_power_of_2(cdiv(BT, cdiv(V, C * H))), BT)``. Default ``C=1`` splits
+    large-vocab heads into 32–64 tiny chunks per step, re-reading ``lm_head.weight`` on every chunk.
+    """
+    if num_tokens <= 0 or hidden_size <= 0 or vocab_size <= 0 or target_chunk_tokens <= 0:
+        return 1
+    if num_tokens <= target_chunk_tokens:
+        return max(1, (vocab_size + hidden_size - 1) // hidden_size)
+    # Past target_chunk_tokens, Liger rounds cdiv(BT, inc_factor) up to next_power_of_2; floor to a power of two.
+    eff_target = 1 << (target_chunk_tokens.bit_length() - 1)
+    min_chunks = (num_tokens + eff_target - 1) // eff_target
+    if min_chunks <= 1:
+        return max(1, (vocab_size + hidden_size - 1) // hidden_size)
+    return max(1, (vocab_size - 1) // ((min_chunks - 1) * hidden_size))
+
+
+def flce_chunk_mem_const_for_bytes(
+    num_tokens: int,
+    hidden_size: int,
+    vocab_size: int,
+    element_size: int,
+    chunk_mb: int | None = None,
+) -> int | None:
+    """Resolve ``chunk_mem_const`` from ``HALO_FLCE_CHUNK_MB`` (``0`` disables the override and returns ``None``)."""
+    budget_mb = env_non_negative_int("HALO_FLCE_CHUNK_MB", DEFAULT_FLCE_CHUNK_MB) if chunk_mb is None else chunk_mb
+    if budget_mb <= 0 or vocab_size <= 0 or element_size <= 0 or hidden_size <= 0 or num_tokens <= 0:
+        return None
+    target_tokens = (budget_mb * 1024 * 1024) // (vocab_size * element_size)
+    if target_tokens <= 0:
+        return None
+    return flce_chunk_mem_const(num_tokens, hidden_size, vocab_size, target_tokens)
 
 
 @functools.lru_cache(maxsize=1)
@@ -144,14 +188,25 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    hidden_size = model.lm_head.weight.shape[-1]
+    loss_kwargs = kwargs
+    if fused_hidden_states.is_cuda and "chunk_mem_const" not in kwargs and hidden_size > 0:
+        chunk_const = flce_chunk_mem_const_for_bytes(
+            fused_hidden_states.numel() // hidden_size,
+            hidden_size,
+            model.lm_head.weight.shape[0],
+            fused_hidden_states.element_size(),
+        )
+        if chunk_const is not None:
+            loss_kwargs = {**kwargs, "chunk_mem_const": chunk_const}
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
+        hidden_size=hidden_size,
+        **loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -254,6 +309,16 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    extra_kwargs = {}
+    if fused_hidden.is_cuda and weight.ndim >= 2 and weight.shape[-1] > 0:
+        chunk_const = flce_chunk_mem_const_for_bytes(
+            fused_hidden.numel() // weight.shape[-1],
+            weight.shape[-1],
+            weight.shape[0],
+            fused_hidden.element_size(),
+        )
+        if chunk_const is not None:
+            extra_kwargs["chunk_mem_const"] = chunk_const
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -264,6 +329,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        **extra_kwargs,
     )
     return result.loss, result.predicted_tokens
 
