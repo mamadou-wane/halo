@@ -3641,5 +3641,52 @@ def test_security_credit_requires_clean_pass_zeroes_listed_terms_unless_tests_pa
         )
 
 
+def test_train_env_grpo_prepends_repo_root_to_sys_path_and_pythonpath_without_duplicates(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = repo_root / "projects" / "shield_agent" / "train_env_grpo.py"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = "/workspace"
+
+    probe = (
+        "import importlib.util, json, os, subprocess, sys, types; "
+        "from pathlib import Path; "
+        "script = Path(sys.argv[1]); "
+        "repo_root = str(script.resolve().parents[2]); "
+        "assert repo_root not in sys.path; "
+        "env_mod = types.ModuleType('scripts.training.grpo.environmental'); "
+        "env_mod.main = lambda: None; "
+        "sys.modules['scripts.training.grpo.environmental'] = env_mod; "
+        "spec = importlib.util.spec_from_file_location('train_env_grpo_probe', script); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "mod._ensure_repo_root_on_pythonpath(); "
+        "py_entries = [p for p in os.environ['PYTHONPATH'].split(os.pathsep) if p]; "
+        "child = subprocess.run("
+        "  [sys.executable, '-c', 'import projects.shield_agent.env as e; print(e.__file__)'], "
+        "  cwd=sys.argv[2], env=os.environ, capture_output=True, text=True, check=True"
+        "); "
+        "print(json.dumps({"
+        "  'repo_idx': sys.path.index(repo_root), "
+        "  'ws_idx': sys.path.index('/workspace'), "
+        "  'sys_path_count': sys.path.count(repo_root), "
+        "  'pythonpath': py_entries, "
+        "  'child_env_file': child.stdout.strip(), "
+        "}))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe, str(script_path), str(tmp_path)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(res.stdout.strip().splitlines()[-1])
+    assert payload["repo_idx"] < payload["ws_idx"]
+    assert payload["sys_path_count"] == 1
+    assert payload["pythonpath"] == [str(repo_root), "/workspace"]
+    assert Path(payload["child_env_file"]).resolve() == (repo_root / "projects" / "shield_agent" / "env.py").resolve()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
