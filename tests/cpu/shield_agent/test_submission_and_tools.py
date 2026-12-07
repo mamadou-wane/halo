@@ -260,20 +260,32 @@ def test_submission_validator_matches_repo_template_and_catches_disqualifying_tr
     assert set(template.keys()) == VALID_TOP_LEVEL_KEYS
     for section, expected_keys in VALID_SECTION_KEYS.items():
         assert set(template[section].keys()) == expected_keys
-    # Repo draft manifest passes non-final validation cleanly while blocking --final until post-training fields land.
-    assert template["final_review"] is False
+    # Live manifest always passes non-final validation (and passes --final once final_review is flipped true).
     assert validate_manifest_dict(template, require_final_ready=False) == []
-    draft_final_errs = validate_manifest_dict(template, require_final_ready=True)
+    if template["final_review"] is True:
+        assert validate_manifest_dict(template, require_final_ready=True) == []
+
+    # Run placeholder and incomplete-draft assertions against an in-test draft fixture so filling placeholders
+    # and flipping final_review: true in the live manifest never turns this suite red.
+    draft_fixture = {
+        **template,
+        "final_review": False,
+        "writeup": "",
+        "finetune": {**template["finetune"], "checkpoint": "<ADAPTER_HUB_ID>", "post": ""},
+        "notes": "Draft fixture with <ADAPTER_HUB_ID> placeholder.",
+    }
+    assert validate_manifest_dict(draft_fixture, require_final_ready=False) == []
+    draft_final_errs = validate_manifest_dict(draft_fixture, require_final_ready=True)
     for expected_field in ("finetune.checkpoint", "finetune.post", "writeup"):
         assert any(expected_field in e for e in draft_final_errs), draft_final_errs
-    null_result_val = {**template, "result": {**template["result"], "value": None}}
-    assert any("result.value" in e for e in validate_manifest_dict(null_result_val, require_final_ready=True))
-    bad_ckpt_no_slash = {**template, "finetune": {**template["finetune"], "checkpoint": "local-only-ckpt"}}
-    assert any("finetune.checkpoint" in e for e in validate_manifest_dict(bad_ckpt_no_slash, require_final_ready=True))
     assert any("notes" in e and "<ADAPTER_HUB_ID>" in e for e in draft_final_errs), draft_final_errs
+    null_result_val = {**draft_fixture, "result": {**draft_fixture["result"], "value": None}}
+    assert any("result.value" in e for e in validate_manifest_dict(null_result_val, require_final_ready=True))
+    bad_ckpt_no_slash = {**draft_fixture, "finetune": {**draft_fixture["finetune"], "checkpoint": "local-only-ckpt"}}
+    assert any("finetune.checkpoint" in e for e in validate_manifest_dict(bad_ckpt_no_slash, require_final_ready=True))
     bad_points = {
-        **template,
-        "result": {**template["result"], "points": [{"label": "p0", "baseline": 0.5, "value": "quoted"}]},
+        **draft_fixture,
+        "result": {**draft_fixture["result"], "points": [{"label": "p0", "baseline": 0.5, "value": "quoted"}]},
     }
     assert any("result.points[0].value" in e for e in validate_manifest_dict(bad_points, require_final_ready=False))
 

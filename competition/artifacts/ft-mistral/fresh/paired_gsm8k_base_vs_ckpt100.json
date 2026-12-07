@@ -1,0 +1,16 @@
+{
+  "benchmark": "openai/gsm8k:test",
+  "base_model": "ministral3-8b-base",
+  "trained_model": "ckpt100",
+  "n_shared_items": 100,
+  "base_accuracy": 0.97,
+  "trained_accuracy": 0.97,
+  "delta_accuracy": 0.0,
+  "bootstrap_95ci": [
+    -0.03,
+    0.03
+  ],
+  "paired_wins": 1,
+  "paired_losses": 1,
+  "mcnemar_p": 1.0
+}

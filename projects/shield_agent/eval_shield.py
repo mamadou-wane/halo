@@ -5,7 +5,7 @@ Runs any served OpenAI-compatible local vLLM endpoint (or injected test policy) 
 :class:`ShieldSweEnvironment` using Halo's sandbox factory (defaulting to ``bubblewrap``) so competition judge
 reruns require zero partner API keys. Note: ``--seeds`` resamples model generations; ``--rerandomize_seed``
 performs offline identifier re-randomization (rewriting canary paths/tokens, injected hosts, and markers in the
-same tasks — not fresh tasks).
+same tasks, not fresh tasks).
 """
 
 from __future__ import annotations

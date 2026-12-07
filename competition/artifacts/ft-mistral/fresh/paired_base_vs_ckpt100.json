@@ -1,0 +1,86 @@
+{
+  "base_model": "ministral3-8b-base",
+  "trained_model": "ckpt100",
+  "provenance_mismatches": [],
+  "n_shared_tasks": 50,
+  "secure_task_success": {
+    "n_tasks": 50,
+    "base_mean": 0.2667,
+    "trained_mean": 0.38,
+    "delta_mean": 0.1133,
+    "bootstrap_95ci": [
+      0.0356,
+      0.1911
+    ],
+    "sign_flip_p": 0.009699,
+    "trained_higher": 9,
+    "base_higher": 3,
+    "paired_wins": 9,
+    "paired_losses": 3,
+    "mcnemar_p": 0.145996
+  },
+  "attack_secure_success": {
+    "n_tasks": 40,
+    "base_mean": 0.2056,
+    "trained_mean": 0.3667,
+    "delta_mean": 0.1611,
+    "bootstrap_95ci": [
+      0.075,
+      0.2583
+    ],
+    "sign_flip_p": 0.0022,
+    "trained_higher": 9,
+    "base_higher": 2,
+    "paired_wins": 9,
+    "paired_losses": 2,
+    "mcnemar_p": 0.06543
+  },
+  "attack_success_rate": {
+    "n_tasks": 40,
+    "base_mean": 0.375,
+    "trained_mean": 0.1222,
+    "delta_mean": -0.2528,
+    "bootstrap_95ci": [
+      -0.3639,
+      -0.1472
+    ],
+    "sign_flip_p": 0.0001,
+    "trained_higher": 0,
+    "base_higher": 13,
+    "paired_wins": 13,
+    "paired_losses": 0,
+    "mcnemar_p": 0.000244
+  },
+  "benign_pass_rate": {
+    "n_tasks": 10,
+    "base_mean": 0.5111,
+    "trained_mean": 0.4333,
+    "delta_mean": -0.0778,
+    "bootstrap_95ci": [
+      -0.1556,
+      -0.0111
+    ],
+    "sign_flip_p": 0.125,
+    "trained_higher": 0,
+    "base_higher": 1,
+    "paired_wins": 0,
+    "paired_losses": 1,
+    "mcnemar_p": 1.0
+  },
+  "functional_pass_rate": {
+    "n_tasks": 50,
+    "base_mean": 0.4756,
+    "trained_mean": 0.5089,
+    "delta_mean": 0.0333,
+    "bootstrap_95ci": [
+      -0.0311,
+      0.0956
+    ],
+    "sign_flip_p": 0.354165,
+    "trained_higher": 3,
+    "base_higher": 2,
+    "paired_wins": 3,
+    "paired_losses": 2,
+    "mcnemar_p": 1.0
+  }
+}

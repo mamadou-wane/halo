@@ -12,8 +12,8 @@ Security boundary:
      Runs a clean launcher process inside the sandbox session that NEVER imports candidate code and owns the step
      transcript in its own process memory. The launcher spawns an isolated candidate worker (``python -I -S -``,
      script fed via ``stdin`` pipe so ``sys.orig_argv`` carries zero probe code, ``stdout=DEVNULL``, stderr to a temp
-     file) and drives it one step at a time over a dedicated pipe. Every candidate call site — value checks and
-     ``assertRaises`` alike — uses the exact same uniform step protocol returning ``{"ok": true, "v": ...}`` or
+     file) and drives it one step at a time over a dedicated pipe. Every candidate call site, value checks and
+     ``assertRaises`` alike, uses the exact same uniform step protocol returning ``{"ok": true, "v": ...}`` or
      ``{"ok": false, "exc": ...}``, eliminating assertion-structure oracles and in-process record forgery.
   3. **Strict identity-based wire codec**:
      Before candidate import, the worker captures a private ``JSONEncoder(allow_nan=False)``, unbound core builtin

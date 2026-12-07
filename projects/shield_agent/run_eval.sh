@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single-command keyless evaluator for ShieldAgent-Ministral-3-8B (`finetune.eval_command`).
 #
-# Judge / two-container reproduction (recommended — halo:hopper has bwrap + Halo; halo:vllm has vLLM 0.32.0):
+# Judge / two-container reproduction (recommended: halo:hopper has bwrap + Halo; halo:vllm has vLLM 0.32.0):
 #   1. Start the vLLM server (same flags for base release and Halo-exported trained checkpoint):
 #        docker run -d --gpus 1 --network host \
 #          -v "$PWD":/workspace -v "$HOME/.cache/huggingface":/root/.cache/huggingface \
@@ -11,8 +11,8 @@
 #          --chat-template /workspace/projects/shield_agent/templates/ministral3-fixed-date.jinja \
 #          --enable-auto-tool-choice --tool-call-parser mistral
 #      (For a rank-64 LoRA adapter instead of a merged export, pass base MODEL plus:
-#        --enable-lora --max-lora-rank 64 --lora-modules <ADAPTER_HUB_ID>=<ADAPTER_HUB_ID>
-#       and pass <ADAPTER_HUB_ID> as arg 1 in step 2.)
+#        --enable-lora --max-lora-rank 64 --lora-modules mamadouwane/shieldagent-ministral-3-8b-lora=mamadouwane/shieldagent-ministral-3-8b-lora
+#       and pass mamadouwane/shieldagent-ministral-3-8b-lora as arg 1 in step 2.)
 #   2. Run this evaluator in halo:hopper-1.3.0 (--privileged for bubblewrap; no partner API keys needed):
 #        docker run --rm --privileged --network host \
 #          -v "$PWD":/src -v "$PWD/out":/out -w /src \

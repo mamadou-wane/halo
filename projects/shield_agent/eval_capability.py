@@ -2,7 +2,7 @@
 """Keyless GSM8K general-capability retention evaluator for ShieldAgent-Ministral-3-8B.
 
 Measures base vs. post-trained accuracy on a fixed slice of ``openai/gsm8k`` (MIT license, Copyright (c) 2021
-OpenAI — see ``projects/shield_agent/data/GSM8K_LICENSE.txt``; loaded from the vendored 100-item JSONL slice for
+OpenAI: see ``projects/shield_agent/data/GSM8K_LICENSE.txt``; loaded from the vendored 100-item JSONL slice for
 fully offline runs, or from pinned Hub revision ``740312add88f...``) using the same local vLLM endpoint. Reports
 strict ``####`` headline accuracy alongside flexible extraction, tracks ``finish_reason == "length"`` truncations,
 and bounds retention via paired bootstrap 95% CI and exact McNemar.
