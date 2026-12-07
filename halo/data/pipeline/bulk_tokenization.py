@@ -95,11 +95,11 @@ _NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
     ("native_bpe_encode_gen.c", "-O1"),
     ("native_bpe_encode_api.c", "-O0"),
     ("native_bfd_pack.c", "-O1"),
-    ("native_parquet_thrift.c", "-O0"),
     ("native_parquet_snappy.c", "-O1"),
     ("native_parquet_decode.c", "-O0"),
     ("native_parquet_stream_plan.c", "-O0"),
     ("native_parquet_stream_exec.c", "-O1"),
+    ("native_fused_pq_bpe.c", "-O1"),
 )
 _NATIVE_SOURCES = tuple(name for name, _ in _NATIVE_SOURCE_SPECS)
 _NATIVE_OPT_BY_NAME: dict[str, str] = dict(_NATIVE_SOURCE_SPECS)
@@ -239,6 +239,30 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.tok_result_fallbacks.restype = ctypes.POINTER(ctypes.c_int64)
     lib.tok_result_fallback_reasons.argtypes = [ctypes.c_void_p]
     lib.tok_result_fallback_reasons.restype = ctypes.POINTER(ctypes.c_uint8)
+    lib.tok_result_fb_str_offs.argtypes = [ctypes.c_void_p]
+    lib.tok_result_fb_str_offs.restype = ctypes.POINTER(ctypes.c_int64)
+    lib.tok_result_fb_str_bytes.argtypes = [ctypes.c_void_p]
+    lib.tok_result_fb_str_bytes.restype = ctypes.POINTER(ctypes.c_uint8)
+    lib.tok_result_fb_str_len.argtypes = [ctypes.c_void_p]
+    lib.tok_result_fb_str_len.restype = ctypes.c_int64
+    lib.parquet_fused_encode_text_column.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_int32,
+    ]
+    lib.parquet_fused_encode_text_column.restype = ctypes.c_void_p
     lib.tok_result_materialize.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int64,
@@ -266,6 +290,19 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.pack_bfd_arrow.restype = ctypes.c_void_p
+    lib.pack_bfd_from_tok_result.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.pack_bfd_from_tok_result.restype = ctypes.c_void_p
+    lib.pack_result_kept_docs.argtypes = [ctypes.c_void_p]
+    lib.pack_result_kept_docs.restype = ctypes.c_int64
     lib.pack_result_num_rows.argtypes = [ctypes.c_void_p]
     lib.pack_result_num_rows.restype = ctypes.c_int64
     lib.pack_result_total_tokens.argtypes = [ctypes.c_void_p]
@@ -502,7 +539,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-selective-16tu-v5\0")
+        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v6\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")
@@ -1328,6 +1365,7 @@ def _encode_fallbacks(
     append_eos: bool,
     eos_id: int | None,
     num_proc: int,
+    total_docs: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     nfb = len(fb_indices)
     texts = [raw_col[int(i)].as_py() for i in fb_indices]
@@ -1521,7 +1559,7 @@ def _encode_fallbacks(
             lib.tok_result_destroy(sub_res)
 
     if hf_positions:
-        ndocs_total = len(raw_col)
+        ndocs_total = len(raw_col) if total_docs is None else total_docs
         if ndocs_total >= 100 and len(hf_positions) * 10 >= ndocs_total:
             _warn_fallback_once(
                 "bpe:hf_row_fallback_high",
@@ -1918,6 +1956,299 @@ def pack_bfd_arrow_table(
     )
     out_cols.append(pa.ListArray.from_arrays(pa.array(sl_offs, type=pa.int32()), sl_vals_arr))
     return pa.Table.from_arrays(out_cols, names=[*table.column_names, "seq_lengths"])
+
+
+def _pack_from_tok_result(
+    lib: ctypes.CDLL,
+    tok_res: int,
+    fb_offs: np.ndarray,
+    fb_vals: np.ndarray,
+    nfb: int,
+    *,
+    seq_length: int,
+    batch_size: int,
+    split_overflow: bool,
+    num_proc: int,
+) -> tuple[Dataset | None, int]:
+    """Pack directly from a ``TokenizeRunResult`` + resolved fallback arrays with zero intermediate token copies."""
+    nthreads = max(1, num_proc)
+    fb_offs_ptr = fb_offs.ctypes.data if nfb > 0 else 0
+    fb_vals_ptr = fb_vals.ctypes.data if (nfb > 0 and len(fb_vals) > 0) else 0
+    pack_res = lib.pack_bfd_from_tok_result(
+        tok_res,
+        nfb,
+        fb_offs_ptr,
+        fb_vals_ptr,
+        seq_length,
+        batch_size,
+        int(split_overflow),
+        nthreads,
+    )
+    try:
+        kept_docs = int(lib.pack_result_kept_docs(pack_res))
+        nrows = int(lib.pack_result_num_rows(pack_res))
+        if kept_docs == 0 or nrows == 0:
+            return None, kept_docs
+        ntoks = int(lib.pack_result_total_tokens(pack_res))
+        nsl = int(lib.pack_result_total_seq_lengths(pack_res))
+
+        val_offs = np.empty(nrows + 1, dtype=np.int64)
+        sl_offs = np.empty(nrows + 1, dtype=np.int32)
+        sl_vals = np.empty(nsl, dtype=np.int32)
+        out_ids = np.empty(ntoks, dtype=np.int32)
+        out_ptrs = (ctypes.c_void_p * 1)(out_ids.ctypes.data if ntoks else 0)
+        lib.pack_result_materialize(
+            pack_res,
+            val_offs.ctypes.data,
+            sl_offs.ctypes.data,
+            sl_vals.ctypes.data if nsl else 0,
+            out_ptrs,
+            nthreads,
+        )
+    finally:
+        lib.pack_result_destroy(pack_res)
+
+    id_col = pa.chunked_array(_list_chunks_from_buffers(val_offs, out_ids, pa.int32()), type=pa.list_(pa.int32()))
+    sl_col = pa.ListArray.from_arrays(pa.array(sl_offs, type=pa.int32()), pa.array(sl_vals, type=pa.int32()))
+    table = pa.Table.from_arrays([id_col, sl_col], names=["input_ids", "seq_lengths"])
+    info = DatasetInfo(features=Features.from_arrow_schema(table.schema))
+    return Dataset(InMemoryTable(table), info=info), kept_docs
+
+
+def fused_parquet_tokenize_and_pack(
+    path: str,
+    tokenizer: Any,
+    *,
+    text_field: str,
+    max_length: int,
+    append_eos: bool,
+    packing_strategy: str,
+    batch_size: int,
+    num_proc: int,
+) -> tuple[Dataset | None, int, int] | None:
+    """Single-pass ``Parquet(text-only) -> BPE slabs -> 2-pass BFD pack`` with deterministic fixed batches.
+
+    Returns ``(packed_dataset, total_input_rows, kept_docs)`` or ``None`` if unsupported (caller falls back).
+    """
+    if max_length < 1 or batch_size < 1 or packing_strategy not in ("bfd", "bfd_split"):
+        return None
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        return None
+    resolved = _get_native_bpe_handle(tokenizer, num_proc)
+    if resolved is None:
+        return None
+    lib, handle = resolved
+    eos_id = tokenizer.eos_token_id
+    c_eos = int(eos_id) if (append_eos and eos_id is not None) else -1
+    add_eos_flag = 1 if c_eos >= 0 else 0
+    nthreads = max(1, num_proc)
+
+    try:
+        with pa.memory_map(path, "r") as mm:
+            pf = pq.ParquetFile(mm)
+            md = pf.metadata
+            if md.num_rows == 0 or md.num_row_groups == 0:
+                return None
+            schema = pf.schema_arrow
+            pq_schema = pf.schema
+            if md.num_columns != len(schema) or text_field not in schema.names:
+                return None
+            if set(schema.names) & {"images", "image", "pixel_values"}:
+                return None
+            ci = schema.get_field_index(text_field)
+            field_type = schema.field(ci).type
+            if not (pa.types.is_string(field_type) or pa.types.is_large_string(field_type)):
+                return None
+            pq_col = pq_schema.column(ci)
+            if pq_col.max_repetition_level != 0 or pq_col.max_definition_level not in (0, 1):
+                return None
+            max_def = int(pq_col.max_definition_level)
+
+            nrg = md.num_row_groups
+            rg_cstarts = (ctypes.c_int64 * nrg)()
+            rg_cends = (ctypes.c_int64 * nrg)()
+            rg_nvals = (ctypes.c_int64 * nrg)()
+            rg_comps = (ctypes.c_int32 * nrg)()
+            for rg_idx in range(nrg):
+                cc = md.row_group(rg_idx).column(ci)
+                if cc.compression not in _PARQUET_COMPRESSIONS:
+                    return None
+                cstart = cc.dictionary_page_offset if cc.has_dictionary_page else cc.data_page_offset
+                rg_cstarts[rg_idx] = cstart
+                rg_cends[rg_idx] = cstart + cc.total_compressed_size
+                rg_nvals[rg_idx] = cc.num_values
+                rg_comps[rg_idx] = _PARQUET_COMPRESSIONS[cc.compression]
+
+            buf = mm.read_buffer()
+            tok_res = lib.parquet_fused_encode_text_column(
+                handle.ptr,
+                buf.address,
+                len(buf),
+                nrg,
+                rg_cstarts,
+                rg_cends,
+                rg_nvals,
+                rg_comps,
+                max_def,
+                max_length,
+                0,  # truncate=False for packed raw-text bakes (BFD handles overflow/splitting).
+                add_eos_flag,
+                c_eos,
+                1,  # check_nfc=True
+                nthreads,
+            )
+            if not tok_res:
+                return None
+            try:
+                nfb = int(lib.tok_result_num_fallbacks(tok_res))
+                if nfb > 0:
+                    fb_reasons = np.ctypeslib.as_array(lib.tok_result_fallback_reasons(tok_res), shape=(nfb,)).copy()
+                    fb_str_offs = np.ctypeslib.as_array(lib.tok_result_fb_str_offs(tok_res), shape=(nfb + 1,)).copy()
+                    fb_str_len = int(lib.tok_result_fb_str_len(tok_res))
+                    if fb_str_len > 0:
+                        fb_str_bytes = np.ctypeslib.as_array(
+                            lib.tok_result_fb_str_bytes(tok_res), shape=(fb_str_len,)
+                        ).copy()
+                    else:
+                        fb_str_bytes = np.empty(0, dtype=np.uint8)
+                    fb_arr = pa.LargeStringArray.from_buffers(
+                        nfb, pa.py_buffer(fb_str_offs), pa.py_buffer(fb_str_bytes)
+                    )
+                    fb_offs, fb_vals = _encode_fallbacks(
+                        lib,
+                        handle,
+                        lambda: tokenizer.backend_tokenizer,
+                        pa.chunked_array([fb_arr]),
+                        _pack_arrow_str_chunks([fb_arr]),
+                        np.arange(nfb, dtype=np.int64),
+                        fb_reasons,
+                        max_length=max_length,
+                        truncate=False,
+                        append_eos=append_eos,
+                        eos_id=eos_id,
+                        num_proc=nthreads,
+                        total_docs=int(md.num_rows),
+                    )
+                else:
+                    fb_offs = np.empty(0, dtype=np.int64)
+                    fb_vals = np.empty(0, dtype=np.int32)
+
+                packed_ds, kept_docs = _pack_from_tok_result(
+                    lib,
+                    tok_res,
+                    fb_offs,
+                    fb_vals,
+                    nfb,
+                    seq_length=max_length,
+                    batch_size=batch_size,
+                    split_overflow=(packing_strategy == "bfd_split"),
+                    num_proc=nthreads,
+                )
+                return packed_ds, int(md.num_rows), kept_docs
+            finally:
+                lib.tok_result_destroy(tok_res)
+    except (OSError, pa.ArrowInvalid, ValueError) as exc:
+        _warn_fallback_once(
+            f"fused_parquet:error:{type(exc).__name__}",
+            "Fused Parquet tokenize+pack failed for %s (%s: %s); falling back to standard load+bake.",
+            path,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
+def fused_arrow_tokenize_and_pack(
+    dataset: Dataset,
+    tokenizer: Any,
+    *,
+    text_field: str,
+    max_length: int,
+    append_eos: bool,
+    packing_strategy: str,
+    batch_size: int,
+    num_proc: int,
+) -> tuple[Dataset | None, int, int] | None:
+    """Fused ``Arrow(text) -> BPE slabs -> 2-pass BFD pack`` skipping intermediate unpacked Arrow buffers."""
+    if max_length < 1 or batch_size < 1 or packing_strategy not in ("bfd", "bfd_split"):
+        return None
+    if len(dataset) == 0 or text_field not in dataset.column_names or type(tokenizer) is GigatokenTokenizerProxy:
+        return None
+    raw_col = dataset.data.column(text_field)
+    if not (pa.types.is_string(raw_col.type) or pa.types.is_large_string(raw_col.type)):
+        return None
+    resolved = _get_native_bpe_handle(tokenizer, num_proc)
+    if resolved is None:
+        return None
+    lib, handle = resolved
+    if dataset._indices is not None:
+        raw_col = pc.take(raw_col, dataset._indices.column(0))
+    non_empty_chunks = [arr for arr in raw_col.chunks if len(arr) > 0]
+    if not non_empty_chunks:
+        return None, len(dataset), 0
+
+    eos_id = tokenizer.eos_token_id
+    c_eos = int(eos_id) if (append_eos and eos_id is not None) else -1
+    add_eos_flag = 1 if c_eos >= 0 else 0
+    nthreads = max(1, num_proc)
+
+    packed_chunks = _pack_arrow_str_chunks(non_empty_chunks)
+    nc, c_rows, c_offs, c_i64, c_aoff, c_data, c_val = packed_chunks
+    tok_res = lib.bpe_encode_arrow_chunks(
+        handle.ptr,
+        nc,
+        c_rows,
+        c_offs,
+        c_i64,
+        c_aoff,
+        c_data,
+        c_val,
+        0,
+        0,
+        max_length,
+        0,
+        add_eos_flag,
+        c_eos,
+        1,
+        nthreads,
+    )
+    try:
+        nfb = int(lib.tok_result_num_fallbacks(tok_res))
+        if nfb > 0:
+            fb_indices = np.ctypeslib.as_array(lib.tok_result_fallbacks(tok_res), shape=(nfb,)).copy()
+            fb_reasons = np.ctypeslib.as_array(lib.tok_result_fallback_reasons(tok_res), shape=(nfb,)).copy()
+            fb_offs, fb_vals = _encode_fallbacks(
+                lib,
+                handle,
+                lambda: tokenizer.backend_tokenizer,
+                raw_col,
+                packed_chunks,
+                fb_indices,
+                fb_reasons,
+                max_length=max_length,
+                truncate=False,
+                append_eos=append_eos,
+                eos_id=eos_id,
+                num_proc=nthreads,
+            )
+        else:
+            fb_offs = np.empty(0, dtype=np.int64)
+            fb_vals = np.empty(0, dtype=np.int32)
+
+        packed_ds, kept_docs = _pack_from_tok_result(
+            lib,
+            tok_res,
+            fb_offs,
+            fb_vals,
+            nfb,
+            seq_length=max_length,
+            batch_size=batch_size,
+            split_overflow=(packing_strategy == "bfd_split"),
+            num_proc=nthreads,
+        )
+        return packed_ds, len(dataset), kept_docs
+    finally:
+        lib.tok_result_destroy(tok_res)
 
 
 _PARQUET_COMPRESSIONS = {"UNCOMPRESSED": 0, "SNAPPY": 1}

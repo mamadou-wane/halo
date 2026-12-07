@@ -16,10 +16,29 @@
 #include <sys/mman.h>
 #endif
 
+#ifndef HALO_COMMON_DEFS
+#define HALO_COMMON_DEFS
 #if defined(__GNUC__) || defined(__clang__)
 #define HALO_EXPORT __attribute__((visibility("default")))
 #else
 #define HALO_EXPORT
+#endif
+
+static inline void hint_hugepage(void *ptr, size_t len) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ptr && len >= (2u << 20)) {
+        uintptr_t p = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
+        uintptr_t end = (uintptr_t)ptr + len;
+        if (end > p) madvise((void *)p, end - p, MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+typedef void (*WorkerFn)(int32_t tid, void *ctx);
+void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx);
 #endif
 
 /* Unicode class nibbles and NFC quick-check bits matching halo/data/pipeline/unicode_tables.py. */
@@ -56,19 +75,6 @@ static const uint8_t ASCII_CLASS[128] = {
     0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0,
 };
-
-static inline void hint_hugepage(void *ptr, size_t len) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (ptr && len >= (2u << 20)) {
-        uintptr_t p = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
-        uintptr_t end = (uintptr_t)ptr + len;
-        if (end > p) madvise((void *)p, end - p, MADV_HUGEPAGE);
-    }
-#else
-    (void)ptr;
-    (void)len;
-#endif
-}
 
 static inline bool is_ascii_letter(uint8_t b) { return (uint8_t)((b | 0x20u) - 'a') < 26u; }
 static inline bool is_letter(uint8_t c) { return c >= C_LU; }
@@ -235,10 +241,6 @@ static inline void i64_push(I64Buf *b, int64_t v) {
     b->data[b->len++] = v;
 }
 static inline void i64_free(I64Buf *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
-
-/* Parallel-for helper (defined in native_bpe_json.c). */
-typedef void (*WorkerFn)(int32_t tid, void *ctx);
-void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx);
 
 /* Minimal RFC-8259 JSON cursor (defined in native_bpe_json.c). */
 typedef struct {
@@ -617,6 +619,8 @@ typedef struct {
     size_t num_chunks;
     I64Buf fallback_indices;
     U8Buf fallback_reasons;
+    I64Buf fb_str_offs;
+    U8Buf fb_str_bytes;
 } TokenizeRunResult;
 
 typedef struct {
@@ -724,6 +728,15 @@ HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
     uint32_t fc_slot,
     ThreadCaches *tc,
     int32_t *op
+);
+int bpe_encode_doc_cl100k_fused(
+    const BpeModel *m,
+    const uint8_t *s,
+    size_t len,
+    bool check_nfc,
+    ThreadCaches *tc,
+    int32_t *op_start,
+    size_t *out_written
 );
 
 #endif /* HALO_NATIVE_BPE_INTERNAL_H */

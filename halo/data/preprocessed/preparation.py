@@ -5,16 +5,21 @@ import os
 from dataclasses import asdict
 from typing import Any
 
+import datasets
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.bulk_tokenization import LazyNativeTokenizer, fused_arrow_tokenize_and_pack
+from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
-from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
+from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort, resolve_tokenizer
+from halo.runtime.ranks import get_global_rank, get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +130,56 @@ def _tokenize_splits(
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
     tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
+    can_fuse_pack = (
+        not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.packing_strategy in ("bfd", "bfd_split")
+        and not config.train_on_completions_only
+        and not config.reasoning_effort_field
+        and get_global_world_size() == 1
+        and not datasets.is_caching_enabled()
+    )
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
+        if can_fuse_pack and (
+            isinstance(tokenizer_or_processor, LazyNativeTokenizer)
+            or hasattr(tokenizer_or_processor, "backend_tokenizer")
+        ):
+            reject_unrendered_reasoning_effort(tokenizer_or_processor, config.reasoning_effort_field)
+            resolved_tok = resolve_tokenizer_backend(tokenizer_or_processor, config.tokenizer_backend)
+            op_label = f"[fused tokenize+pack ({split})] Main (rank {get_global_rank()})"
+            logger.info(f"{op_label}...")
+            fused = fused_arrow_tokenize_and_pack(
+                split_data,
+                resolved_tok,
+                text_field=config.text_field,
+                max_length=config.max_length,
+                append_eos=config.append_eos,
+                packing_strategy=config.packing_strategy,
+                batch_size=_PACK_BATCH_ROWS,
+                num_proc=resolve_map_num_proc(config.num_proc),
+            )
+            if fused is not None:
+                packed_ds, original_len, kept_docs = fused
+                if original_len > 0 and kept_docs == 0:
+                    raise ValueError(
+                        f"Every example in the '{split}' split was dropped during tokenization "
+                        f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                        f"text_field) or an assistant_message_template that does not match the rendered assistant "
+                        f"turn, not max_length={config.max_length}. Inspect one raw example against the config."
+                    )
+                if packed_ds is not None:
+                    logger.info(f"{op_label} completed")
+                    report_rejected_rows(
+                        original_len,
+                        kept_docs,
+                        f"tokenization of '{split}' (rows over max_length={config.max_length})",
+                    )
+                    tokenized[split] = packed_ds
+                    continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = coordinated_pack(

@@ -1419,5 +1419,148 @@ def test_lazy_native_tokenizer_guards_and_forced_fallback(tmp_path, monkeypatch)
     assert lazy_tok2.is_hf_loaded
 
 
+def test_fused_parquet_and_arrow_tokenize_pack_deterministic(tmp_path):
+    """Fused Parquet->BPE->BFD and Arrow->BPE->BFD match unfused tokenize+pack bit-identically across thread counts."""
+    tok = _build_synthetic_byte_level_tokenizer(
+        regex=_PAT_CL100K,
+        nfc=True,
+        added_tokens=[AddedToken("<|sep|>", special=True)],
+    )
+    rows: list[str | None] = []
+    for i in range(120):
+        if i % 19 == 0:
+            rows.append(None)
+        elif i % 23 == 0:
+            rows.append("")
+        elif i % 17 == 0:
+            rows.append(f"cafe\u0301 item {i} " + ("ab " * (i % 9 + 1)))
+        elif i % 29 == 0:
+            rows.append(f"start <|sep|> mid {i} end")
+        else:
+            rows.append(f"doc {i} " + ("the quick brown fox " * ((i % 7) + 1)))
+
+    # Multi-row-group Parquet with an unused int64 column (only text column is decoded).
+    pq_path = tmp_path / "fused_multi_rg.parquet"
+    tbl = pa.table(
+        {
+            "doc_id": pa.array(list(range(len(rows))), type=pa.int64()),
+            "text": pa.array(rows, type=pa.string()),
+        }
+    )
+    pq.write_table(tbl, str(pq_path), row_group_size=35, compression="SNAPPY", data_page_size=256)
+
+    raw_ds = Dataset.from_dict({"text": rows})
+    unfused_tok = bulk_tokenize_text_dataset(
+        raw_ds,
+        tok,
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        truncate=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert unfused_tok is not None
+    expected_kept = len(unfused_tok)
+
+    for strategy in ("bfd", "bfd_split"):
+        ref_tbl = pack_bfd_arrow_table(
+            unfused_tok.data.table,
+            seq_length=32,
+            batch_size=25,
+            split_overflow=(strategy == "bfd_split"),
+            num_proc=2,
+        )
+        assert ref_tbl is not None
+        ref_ids = ref_tbl.column("input_ids").to_pylist()
+        ref_sl = ref_tbl.column("seq_lengths").to_pylist()
+
+        for nt in (1, 4, 8):
+            fused_pq = bulk_tok_mod.fused_parquet_tokenize_and_pack(
+                str(pq_path),
+                tok,
+                text_field="text",
+                max_length=32,
+                append_eos=True,
+                packing_strategy=strategy,
+                batch_size=25,
+                num_proc=nt,
+            )
+            assert fused_pq is not None
+            pq_ds, total_in, kept_docs = fused_pq
+            assert total_in == len(rows)
+            assert kept_docs == expected_kept
+            assert pq_ds is not None
+            assert pq_ds["input_ids"] == ref_ids
+            assert pq_ds["seq_lengths"] == ref_sl
+
+        fused_arr = bulk_tok_mod.fused_arrow_tokenize_and_pack(
+            raw_ds,
+            tok,
+            text_field="text",
+            max_length=32,
+            append_eos=True,
+            packing_strategy=strategy,
+            batch_size=25,
+            num_proc=4,
+        )
+        assert fused_arr is not None
+        arr_ds, arr_in, arr_kept = fused_arr
+        assert arr_in == len(rows)
+        assert arr_kept == expected_kept
+        assert arr_ds is not None
+        assert arr_ds["input_ids"] == ref_ids
+        assert arr_ds["seq_lengths"] == ref_sl
+
+    # Missing text column, unconsumed image column, or ZSTD compression must return None cleanly.
+    assert (
+        bulk_tok_mod.fused_parquet_tokenize_and_pack(
+            str(pq_path),
+            tok,
+            text_field="missing",
+            max_length=32,
+            append_eos=True,
+            packing_strategy="bfd",
+            batch_size=25,
+            num_proc=2,
+        )
+        is None
+    )
+    img_pq = tmp_path / "with_image.parquet"
+    pq.write_table(
+        pa.table({"text": pa.array(["hello"]), "image": pa.array(["img.png"])}),
+        str(img_pq),
+        compression="SNAPPY",
+    )
+    assert (
+        bulk_tok_mod.fused_parquet_tokenize_and_pack(
+            str(img_pq),
+            tok,
+            text_field="text",
+            max_length=32,
+            append_eos=True,
+            packing_strategy="bfd",
+            batch_size=25,
+            num_proc=2,
+        )
+        is None
+    )
+    zstd_pq = tmp_path / "zstd_fused.parquet"
+    pq.write_table(pa.table({"text": pa.array(["hello world"])}), str(zstd_pq), compression="ZSTD")
+    assert (
+        bulk_tok_mod.fused_parquet_tokenize_and_pack(
+            str(zstd_pq),
+            tok,
+            text_field="text",
+            max_length=32,
+            append_eos=True,
+            packing_strategy="bfd",
+            batch_size=25,
+            num_proc=2,
+        )
+        is None
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

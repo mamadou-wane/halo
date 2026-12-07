@@ -35,7 +35,7 @@ static inline size_t match_contraction_ci_hot(const uint8_t *s, size_t len) {
 }
 
 /* Single-pass cl100k pre-tokenizer + added-literal + exact UAX #15 NFC scan + BPE encode. */
-static int encode_doc_cl100k_fused(
+int bpe_encode_doc_cl100k_fused(
     const BpeModel *m,
     const uint8_t *s,
     size_t len,
@@ -279,7 +279,7 @@ void encode_worker_hot(int32_t tid, void *arg) {
                     i32_reserve(slab, before + slen + 2);
                 }
                 size_t doc_len = 0;
-                int fb = encode_doc_cl100k_fused(m, ptr, slen, ctx->check_nfc, &tc, slab->data + before, &doc_len);
+                int fb = bpe_encode_doc_cl100k_fused(m, ptr, slen, ctx->check_nfc, &tc, slab->data + before, &doc_len);
                 if (__builtin_expect(fb != 0, 0)) {
                     lengths[r - start_row] = -2;
                     i64_push(&out->fallbacks, r);

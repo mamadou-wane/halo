@@ -15,6 +15,14 @@
 #include <sys/mman.h>
 #endif
 
+#ifndef HALO_COMMON_DEFS
+#define HALO_COMMON_DEFS
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_EXPORT __attribute__((visibility("default")))
+#else
+#define HALO_EXPORT
+#endif
+
 static inline void hint_hugepage(void *ptr, size_t len) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (ptr && len >= (2u << 20)) {
@@ -28,14 +36,9 @@ static inline void hint_hugepage(void *ptr, size_t len) {
 #endif
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define HALO_EXPORT __attribute__((visibility("default")))
-#else
-#define HALO_EXPORT
-#endif
-
 typedef void (*WorkerFn)(int32_t tid, void *ctx);
 void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx);
+#endif
 
 #define PQ_COMP_UNCOMPRESSED 0
 #define PQ_COMP_SNAPPY 1

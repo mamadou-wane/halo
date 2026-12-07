@@ -168,6 +168,9 @@ HALO_EXPORT int64_t tok_result_total_tokens(void *r) { return ((TokenizeRunResul
 HALO_EXPORT int64_t tok_result_num_fallbacks(void *r) { return (int64_t)((TokenizeRunResult *)r)->fallback_indices.len; }
 HALO_EXPORT const int64_t *tok_result_fallbacks(void *r) { return ((TokenizeRunResult *)r)->fallback_indices.data; }
 HALO_EXPORT const uint8_t *tok_result_fallback_reasons(void *r) { return ((TokenizeRunResult *)r)->fallback_reasons.data; }
+HALO_EXPORT const int64_t *tok_result_fb_str_offs(void *r) { return ((TokenizeRunResult *)r)->fb_str_offs.data; }
+HALO_EXPORT const uint8_t *tok_result_fb_str_bytes(void *r) { return ((TokenizeRunResult *)r)->fb_str_bytes.data; }
+HALO_EXPORT int64_t tok_result_fb_str_len(void *r) { return (int64_t)((TokenizeRunResult *)r)->fb_str_bytes.len; }
 
 typedef struct {
     const TokenizeRunResult *res;
@@ -282,5 +285,7 @@ HALO_EXPORT void tok_result_destroy(void *r_ptr) {
     free(res->chunks);
     i64_free(&res->fallback_indices);
     u8_free(&res->fallback_reasons);
+    i64_free(&res->fb_str_offs);
+    u8_free(&res->fb_str_bytes);
     free(res);
 }
