@@ -6,6 +6,7 @@ import contextlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -184,3 +185,7 @@ def test_bucket_coordinator_waits_for_side_stream_before_reducing():
     assert not coord._streams
     assert not coord.pending
     assert not coord.expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
