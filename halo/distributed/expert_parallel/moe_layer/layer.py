@@ -28,8 +28,7 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Side stream per device for overlapping the shared-expert FFN with the latency-bound dispatch all-to-all.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -275,6 +274,14 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _default_shared_overlap(self) -> bool:
+        """Family default for ``HALO_EP_SHARED_OVERLAP`` when the env var is unset."""
+        return False
+
+    def _uses_shared_overlap(self) -> bool:
+        """Whether the shared-expert FFN runs on a side stream beside dispatch (honors ``HALO_EP_SHARED_OVERLAP``)."""
+        return env_flag("HALO_EP_SHARED_OVERLAP", self._default_shared_overlap())
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -289,7 +296,7 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if self._uses_shared_overlap() and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
@@ -297,6 +304,7 @@ class EPMoELayerBase(
             current = torch.cuda.current_stream()
             side.wait_stream(current)
             with torch.cuda.stream(side):
+                flat.record_stream(side)
                 shared = shared_fn()
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)

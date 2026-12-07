@@ -61,6 +61,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def _default_shared_overlap(self) -> bool:
+        """Overlap the shared-expert MLP with DeepEP dispatch/combine on multi-rank EP unless explicitly disabled."""
+        return self.ep_size > 1
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:

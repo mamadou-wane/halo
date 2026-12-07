@@ -37,6 +37,7 @@ class _EPGradBucketCoordinator:
         self.fp32 = fp32
         self.expected: dict[int, int] = {}
         self.pending: dict[int, torch.Tensor] = {}
+        self._streams: set[torch.cuda.Stream] = set()
         self.defer_callback: bool = False
         self._callback_queued: bool = False
 
@@ -55,7 +56,10 @@ class _EPGradBucketCoordinator:
         if not uses_bucketed_ep_grad_sync() or pid not in self.expected:
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32)
             return
-        self.pending[pid] = param.grad
+        grad = param.grad
+        if grad is not None and grad.is_cuda:
+            self._streams.add(torch.cuda.current_stream(grad.device))
+        self.pending[pid] = grad
         if len(self.pending) >= len(self.expected):
             self.flush()
             return
@@ -71,6 +75,8 @@ class _EPGradBucketCoordinator:
             self.flush()
 
     def flush(self) -> None:
+        streams = list(self._streams)
+        self._streams.clear()
         if not self.pending:
             self.expected.clear()
             self.defer_callback = False
@@ -83,12 +89,25 @@ class _EPGradBucketCoordinator:
         self.expected.clear()
         self.defer_callback = False
         self._callback_queued = False
-        if len(ordered) == 1:
-            reduce_grad(ordered[0], op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32)
+
+        def _reduce() -> None:
+            if len(ordered) == 1:
+                reduce_grad(ordered[0], op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32)
+            else:
+                reduce_grads_bucketed(
+                    ordered, op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32
+                )
+
+        dev = ordered[0].device
+        if dev.type == "cuda":
+            dst = torch.cuda.default_stream(dev)
+            for stream in streams:
+                if stream != dst:
+                    dst.wait_stream(stream)
+            with torch.cuda.stream(dst):
+                _reduce()
         else:
-            reduce_grads_bucketed(
-                ordered, op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32
-            )
+            _reduce()
 
 
 _bucket_coordinators: weakref.WeakKeyDictionary[EPConfig, _EPGradBucketCoordinator] = weakref.WeakKeyDictionary()
