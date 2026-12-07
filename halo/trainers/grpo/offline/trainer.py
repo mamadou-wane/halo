@@ -44,12 +44,15 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
-from halo.runtime.collectives import all_gather_cat
+from halo.models.moe.balancing import iter_balancing_routers
+from halo.runtime.collectives import all_gather_cat, barrier
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -77,6 +80,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -289,6 +293,7 @@ class OfflineGRPOTrainer(
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
+        self._configure_packed_offline_microbatches()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
@@ -297,6 +302,55 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _configure_packed_offline_microbatches(self) -> None:
+        """Enable flattened varlen micro-batch scoring (``_packed_logps``) when chunked multi-row training runs on a
+        document-isolating attention backend and a family that isolates packed multi-document rows."""
+        if (
+            not env_flag("HALO_OFFLINE_GRPO_PACK", True)
+            or not self._use_chunked_grpo_logprobs
+            or self._scores_full_logits
+            or self.parallelism_config.is_cp_mode
+            or self._pp_runner is not None
+            or self.args.per_device_train_batch_size <= 1
+        ):
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        attn_impl = effective_attn_implementation(getattr(unwrapped, "config", None))
+        if not is_document_isolating_attn_implementation(attn_impl):
+            return
+        try:
+            reject_unpackable_model(unwrapped, attn_impl)
+        except ValueError:
+            return
+        self._packs_microbatches = True
+        if torch.cuda.is_available() and any(p.is_cuda for p in unwrapped.parameters()):
+            keep = 4
+            ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+            self._warm_packed_scoring_pass(ids, keep)
+        if is_global_main_process():
+            logger.info(
+                f"Offline GRPO packed micro-batch scoring enabled (attn={attn_impl}, "
+                f"per_device_train_batch_size={self.args.per_device_train_batch_size})"
+            )
+
+    def _warm_packed_scoring_pass(self, input_ids: torch.Tensor, logits_to_keep: int) -> None:
+        """COLLECTIVE. Warm varlen attention and packed linear-attention/conv kernels at construction so step 1
+        does not compile between MoE dispatch and combine; gradients and router load counts are cleared."""
+        model = self.model
+        mask = torch.ones_like(input_ids)
+        was_training = model.training
+        model.train()
+        try:
+            logps = self._get_per_token_logps(model, input_ids, mask, logits_to_keep)
+            logps.sum().backward()
+            self._finish_fsdp2_backward(model)
+        finally:
+            model.zero_grad(set_to_none=True)
+            model.train(was_training)
+            for router in iter_balancing_routers(model):
+                router.expert_load_counter = None
+        barrier()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
