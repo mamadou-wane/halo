@@ -89,15 +89,17 @@ def default_padded_attn_implementation(
     context_parallel: bool = False,
     checkpoint_config=None,
     companion_configs: Sequence = (),
+    packed_rows: bool = False,
 ) -> str | None:
     """Attention for a script that forwards right-padded batches, when the YAML pins none.
 
     On Blackwell ``None``, the loader's pick: FA4 where it applies (it outruns SDPA on these batches), else the
     resolver's FA2 where FA4 does not train the attention (head_dim-256 Gemma 2/3, multi-head latent attention).
-    ``sdpa`` on every other GPU, and on Blackwell where a loaded checkpoint rules that out: a remote-code class the
-    resolver cannot read (Bailing's refuses every flash label), or an attention FA4's varlen kernels are not validated
-    with (:func:`fa4_varlen_refusal`, Gemma 2's softcap), since a padded batch unpads to them. Where that attention is
-    the policy's own and an FA2 build imports, ``flash_attention_2`` replaces ``sdpa``.
+    ``sdpa`` on every other GPU, except when ``packed_rows=True`` on Hopper (FA3 varlen isolates packed documents
+    and outruns non-cuDNN masked SDPA), and on Blackwell where a loaded checkpoint rules that out: a remote-code class
+    the resolver cannot read (Bailing's refuses every flash label), or an attention FA4's varlen kernels are not
+    validated with (:func:`fa4_varlen_refusal`, Gemma 2's softcap), since a padded batch unpads to them. Where that
+    attention is the policy's own and an FA2 build imports, ``flash_attention_2`` replaces ``sdpa``.
 
     ``checkpoint_config`` omitted is fetched (COLLECTIVE); ``companion_configs`` are further models on the same request
     (a distillation teacher). ``sinks_reset=False`` (on-policy gpt-oss, only sink-carrying impls pass) and
@@ -106,7 +108,15 @@ def default_padded_attn_implementation(
         return model_config.attn_implementation
     if context_parallel or not sinks_reset:
         return None
-    if preferred_flash_impl() != "flash_attention_4":
+    preferred = preferred_flash_impl()
+    if preferred == "flash_attention_3" and packed_rows:
+        if checkpoint_config is None:
+            checkpoint_config = fetch_checkpoint_config(model_config, tag="padded_attn_default")
+        loaded = (checkpoint_config, *companion_configs)
+        if all(declares_attention_backends(config) and declares_flash_attention(config) for config in loaded):
+            return None
+        return "sdpa"
+    if preferred != "flash_attention_4":
         return "sdpa"
     if checkpoint_config is None:
         checkpoint_config = fetch_checkpoint_config(model_config, tag="padded_attn_default")

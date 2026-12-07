@@ -31,6 +31,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
@@ -116,9 +117,20 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
+    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts. Chunked multi-row
+    # non-CP/non-PP runs pack inside _chunked_logps_impl, where varlen FlashAttention isolates rows on Hopper too.
+    pack_offline_rows = (
+        env_flag("HALO_OFFLINE_GRPO_PACK", True)
+        and offline_grpo_config.use_chunked_grpo_logprobs
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and offline_grpo_config.per_device_train_batch_size > 1
+    )
     requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+        model_config,
+        sinks_reset=args.reset_sinks,
+        context_parallel=parallelism_config.is_cp_mode,
+        packed_rows=pack_offline_rows,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
