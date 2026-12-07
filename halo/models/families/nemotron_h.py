@@ -263,6 +263,7 @@ def _document_chunk_scan(
                     dt_limit=dt_limit,
                     return_final_states=return_final_states,
                     seq_idx=effective_seq_idx,
+                    out_dtype=hidden_states.dtype if hidden_states.dtype == torch.bfloat16 else torch.float32,
                 )
             _log_kernel_fallback("mamba2_chunk_scan", "Mamba-2 chunk scan", reason)
         layout = None if seq_idx is None else _row_layout(seq_idx)
