@@ -14,6 +14,7 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.activations import ReLUSquaredActivation
 
 from halo.kernels.mamba2_ssd import (
     fused_grouped_gated_rmsnorm,
@@ -22,6 +23,12 @@ from halo.kernels.mamba2_ssd import (
     mamba2_chunk_scan_fallback_reason,
     uses_nemotron_mamba_kernels,
     warm_nemotron_mamba_kernels,
+)
+from halo.kernels.nemotron_relu2 import (
+    fused_relu2,
+    relu2_fallback_reason,
+    uses_nemotron_relu2_kernel,
+    warm_nemotron_relu2_kernels,
 )
 from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
@@ -43,6 +50,7 @@ UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv
 UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMSNORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
+UPSTREAM_RELU2_FORWARD = ReLUSquaredActivation.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -273,9 +281,34 @@ def _patched_rmsnorm_gated_forward(self, hidden_states, gate=None):
     return UPSTREAM_RMSNORM_GATED_FORWARD(self, hidden_states, gate=gate)
 
 
+@functools.wraps(UPSTREAM_RELU2_FORWARD)
+def _patched_relu2_forward(self, input):
+    if uses_nemotron_relu2_kernel() and input.is_cuda:
+        reason = relu2_fallback_reason(input)
+        if reason is None:
+            return fused_relu2(input)
+        _log_kernel_fallback("relu2", "ReLUSquaredActivation", reason)
+    return UPSTREAM_RELU2_FORWARD(self, input)
+
+
 def _warm_nemotron_h_model(model: nn.Module) -> None:
-    """Precompile Mamba-2 SSD and grouped gated RMSNorm kernels for every distinct CUDA mixer geometry on ``model``."""
-    if not uses_nemotron_mamba_kernels() or not torch.cuda.is_available():
+    """Precompile Mamba-2 SSD, grouped gated RMSNorm, and ReLU^2 kernels for every distinct CUDA geometry on ``model``."""
+    if not torch.cuda.is_available():
+        return
+    if uses_nemotron_relu2_kernel():
+        relu2_seen: set[tuple[torch.device, torch.dtype]] = set()
+        for module in model.modules():
+            if not isinstance(module, nemotron_modeling.NemotronHMLP):
+                continue
+            param = next(module.parameters(), None)
+            if param is None or not param.is_cuda:
+                continue
+            dtype = torch.bfloat16 if param.dtype == torch.float32 else param.dtype
+            key = (param.device, dtype)
+            if key not in relu2_seen:
+                relu2_seen.add(key)
+                warm_nemotron_relu2_kernels(param.device, dtype)
+    if not uses_nemotron_mamba_kernels():
         return
     seen: set[tuple] = set()
     for module in model.modules():
@@ -445,6 +478,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
+    verify_upstream_parameters(ReLUSquaredActivation.forward, ("self", "input"), patch)
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -452,11 +486,12 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     patch_layer_forward(nemotron_modeling.NemotronHRMSNormGated, _patched_rmsnorm_gated_forward)
+    patch_layer_forward(ReLUSquaredActivation, _patched_relu2_forward)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_model)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA, per-group/document fallback), grouped gated "
-            "RMSNorm, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "RMSNorm, fused ReLU^2, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

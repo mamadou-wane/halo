@@ -12,6 +12,7 @@ from accelerate import PartialState
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForImageTextToText, NemotronHConfig, NemotronHForCausalLM
+from transformers.activations import ReLUSquaredActivation
 from transformers.models.jamba import JambaConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 from transformers.models.nemotron_h_omni.modeling_nemotron_h_omni import NemotronH_Omni_Reasoning_V3
@@ -33,6 +34,7 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    UPSTREAM_RELU2_FORWARD,
     UPSTREAM_RMSNORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
@@ -46,6 +48,7 @@ _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM = nemotron_modeling.NemotronHRMSNormGated
+_RELU2 = ReLUSquaredActivation
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
@@ -54,6 +57,7 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
     (_NORM, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
+    (_RELU2, "forward"): UPSTREAM_RELU2_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -591,10 +595,19 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
         (_NORM, "forward"),
+        (_RELU2, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "rmsnorm_gated_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "mixer_init",
+        "mixer_forward",
+        "rmsnorm_gated_forward",
+        "relu2_forward",
+        "layer_scale_init",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -624,6 +637,7 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _RELU2.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     )
@@ -632,6 +646,7 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _RELU2.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
