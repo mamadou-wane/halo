@@ -28,10 +28,13 @@ from halo.model_loading.model_preparation import apply_family_patches, auto_load
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
+    UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_MAMBA2_CHUNK_SCAN,
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    UPSTREAM_MLP_FORWARD,
+    UPSTREAM_MOE_INIT,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
     UPSTREAM_RELU2_FORWARD,
@@ -49,6 +52,9 @@ _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM = nemotron_modeling.NemotronHRMSNormGated
 _RELU2 = ReLUSquaredActivation
+_ATTN = nemotron_modeling.NemotronHAttention
+_MLP = nemotron_modeling.NemotronHMLP
+_MOE = nemotron_modeling.NemotronHMoE
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
@@ -58,6 +64,9 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
     (_NORM, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
     (_RELU2, "forward"): UPSTREAM_RELU2_FORWARD,
+    (_ATTN, "forward"): UPSTREAM_ATTENTION_FORWARD,
+    (_MLP, "forward"): UPSTREAM_MLP_FORWARD,
+    (_MOE, "__init__"): UPSTREAM_MOE_INIT,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -596,6 +605,9 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (_MIXER, "forward"),
         (_NORM, "forward"),
         (_RELU2, "forward"),
+        (_ATTN, "forward"),
+        (_MLP, "forward"),
+        (_MOE, "__init__"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
@@ -605,6 +617,9 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         "mixer_forward",
         "rmsnorm_gated_forward",
         "relu2_forward",
+        "attention_forward",
+        "mlp_forward",
+        "moe_init",
         "layer_scale_init",
         "peft_mamba_check",
     ],
@@ -638,6 +653,9 @@ def test_the_patches_apply_once(stock):
         _MIXER.__init__,
         _NORM.forward,
         _RELU2.forward,
+        _ATTN.forward,
+        _MLP.forward,
+        _MOE.__init__,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     )
@@ -647,6 +665,9 @@ def test_the_patches_apply_once(stock):
         _MIXER.__init__,
         _NORM.forward,
         _RELU2.forward,
+        _ATTN.forward,
+        _MLP.forward,
+        _MOE.__init__,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
