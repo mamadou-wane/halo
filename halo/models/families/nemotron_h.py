@@ -34,14 +34,7 @@ from halo.kernels.nemotron_relu2 import (
 )
 from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.families.nemotron_h_sac import (
-    ensure_flash_sac_hook,
-    flash_sac_context,
-    run_shared_mlp_sac,
-    shared_mlp_sac_eligible,
-    uses_nemotron_strict_sac,
-)
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -61,8 +54,6 @@ UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMSNORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_RELU2_FORWARD = ReLUSquaredActivation.forward
 UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
-UPSTREAM_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
-UPSTREAM_MOE_INIT = nemotron_modeling.NemotronHMoE.__init__
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -366,23 +357,6 @@ def _patched_attention_forward(self, hidden_states, attention_mask=None, cache=N
                     "max_length_q": mq_i,
                     "max_length_k": mk_i,
                 }
-    if (
-        uses_nemotron_strict_sac()
-        and hidden_states.is_cuda
-        and cache is None
-        and (not self.training or self.attention_dropout == 0.0)
-        and (scope := active_recompute_scope()) is not None
-        and scope.grad_enabled
-        and ensure_flash_sac_hook(attn_impl)
-    ):
-        with flash_sac_context(self):
-            return UPSTREAM_ATTENTION_FORWARD(
-                self,
-                hidden_states,
-                attention_mask=attention_mask,
-                cache=cache,
-                **kwargs,
-            )
     return UPSTREAM_ATTENTION_FORWARD(
         self,
         hidden_states,
@@ -390,34 +364,6 @@ def _patched_attention_forward(self, hidden_states, attention_mask=None, cache=N
         cache=cache,
         **kwargs,
     )
-
-
-@functools.wraps(UPSTREAM_MLP_FORWARD)
-def _patched_mlp_forward(self, x):
-    scope = active_recompute_scope()
-    if scope is not None and scope.grad_enabled and shared_mlp_sac_eligible(self, x):
-        return run_shared_mlp_sac(self, x, scope)
-    return UPSTREAM_MLP_FORWARD(self, x)
-
-
-def _patch_moe_init() -> None:
-    moe_cls = nemotron_modeling.NemotronHMoE
-    original_init = moe_cls.__init__
-
-    @functools.wraps(original_init)
-    def __init__(self, config, layer_idx=None):
-        original_init(self, config, layer_idx=layer_idx)
-        shared = getattr(self, "shared_experts", None)
-        if isinstance(shared, nemotron_modeling.NemotronHMLP):
-            shared._halo_is_shared_expert = True
-            block_types = getattr(config, "layers_block_type", None) or ()
-            moe_indices = [i for i, btype in enumerate(block_types) if btype == "moe"]
-            if layer_idx is not None and layer_idx in moe_indices:
-                shared._halo_moe_rev_idx = len(moe_indices) - 1 - moe_indices.index(layer_idx)
-            else:
-                shared._halo_moe_rev_idx = 0
-
-    moe_cls.__init__ = __init__
 
 
 def _warm_nemotron_h_model(model: nn.Module) -> None:
@@ -720,8 +666,6 @@ def apply_nemotron_h_patches() -> None:
         ("self", "hidden_states", "attention_mask", "cache", "kwargs"),
         patch,
     )
-    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
-    verify_upstream_parameters(nemotron_modeling.NemotronHMoE.__init__, ("self", "config", "layer_idx"), patch)
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -731,14 +675,12 @@ def apply_nemotron_h_patches() -> None:
     patch_layer_forward(nemotron_modeling.NemotronHRMSNormGated, _patched_rmsnorm_gated_forward)
     patch_layer_forward(ReLUSquaredActivation, _patched_relu2_forward)
     patch_layer_forward(nemotron_modeling.NemotronHAttention, _patched_attention_forward)
-    patch_layer_forward(nemotron_modeling.NemotronHMLP, _patched_mlp_forward)
-    _patch_moe_init()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_model)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA, per-group/document fallback), grouped gated "
-            "RMSNorm, fused ReLU^2, opt-in strict SAC (HALO_NEMOTRON_STRICT_SAC=1), time-step limit, Radio's lambda1, "
-            "and PEFT's Mamba target check to admit out_proj"
+            "RMSNorm, fused ReLU^2, packed varlen memoization, time-step limit, Radio's lambda1, and PEFT's Mamba "
+            "target check to admit out_proj"
         )

@@ -34,7 +34,7 @@ partner_tracks: ["modal"]
 title: "Packed FlashAttention-3 offline GRPO, fused Triton Mamba-2 SSD mixer, 128-bit ReLU^2, and pipelined EP8 for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Accelerates Nemotron-3.5-Lightning offline GRPO (EP=8 full fine-tune) on 8x NVIDIA H100 without skipping gradient checkpointing recompute: (1) packed varlen micro-batch scoring in chunked offline GRPO with Hopper FlashAttention-3 dispatch, rank-uniform bin capping for oversized batches, and version-keyed packed varlen kwargs memoization across attention layers; (2) 14 atomic-free zero-spill Triton Mamba-2 SSD and direct-bf16 grouped gated RMSNorm kernels in halo/kernels/mamba2_ssd.py plus a fused conv1d-to-SSD-to-norm mixer path with in-place backward buffers; (3) 128-bit vectorized fused Triton ReLU^2 for routed and shared MoE experts (bitwise torch.equal); (4) multi-tensor Hopper AdamWBF16 Triton launches (up to 256 tensors/launch, bitwise torch.equal); and (5) coalesced pipelined EP replicated-parameter gradient all-reduce buckets plus default-on Nemotron-H shared-expert side-stream overlap with DeepEP dispatch. Selective activation checkpointing (HALO_NEMOTRON_STRICT_SAC) is off by default pending an organizer ruling. Official 3-repeat compare.py run on 8x NVIDIA H100 (nemotron-3.5-lightning-offline-grpo-ep8, seq 6k batch 8, measured commit 6b3bc948 vs f954f04c) achieves 4.0580x (+305.80%, 4.48 to 18.2 samples/s/GPU; medians 4.4835 to 18.1939 samples/s/GPU, 1,784.3 to 439.7 ms/step) with 8.28 GiB lower peak allocated VRAM (44.13 to 35.85 GiB; 44.1 to 35.9 GiB rounded) and all 4 checks passing (finite_loss, batch_digests, step1_loss, loss_mean)."
+description: "Accelerates Nemotron-3.5-Lightning offline GRPO (EP=8 full fine-tune) on 8x NVIDIA H100 without skipping gradient checkpointing recompute: (1) packed varlen micro-batch scoring in chunked offline GRPO with Hopper FlashAttention-3 dispatch, rank-uniform bin capping for oversized batches, and version-keyed packed varlen kwargs memoization across attention layers; (2) 14 atomic-free zero-spill Triton Mamba-2 SSD and direct-bf16 grouped gated RMSNorm kernels in halo/kernels/mamba2_ssd.py plus a fused conv1d-to-SSD-to-norm mixer path with in-place backward buffers; (3) 128-bit vectorized fused Triton ReLU^2 for routed and shared MoE experts (bitwise torch.equal); (4) multi-tensor Hopper AdamWBF16 Triton launches (up to 256 tensors/launch, bitwise torch.equal); and (5) coalesced pipelined EP replicated-parameter gradient all-reduce buckets plus default-on Nemotron-H shared-expert side-stream overlap with DeepEP dispatch. All gradient checkpointing recompute runs in full. Official 3-repeat compare.py run on 8x NVIDIA H100 (nemotron-3.5-lightning-offline-grpo-ep8, seq 6k batch 8, measured commit 6b3bc948 vs f954f04c) achieves 4.0580x (+305.80%, 4.48 to 18.2 samples/s/GPU; medians 4.4835 to 18.1939 samples/s/GPU, 1,784.3 to 439.7 ms/step) with 8.28 GiB lower peak allocated VRAM (44.13 to 35.85 GiB; 44.1 to 35.9 GiB rounded) and all 4 checks passing (finite_loss, batch_digests, step1_loss, loss_mean)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -186,22 +186,25 @@ notes: >-
   -10.35/-13.10 GiB). One warm 6144x8 launch takes about 1.9 min on head (114.0 to 116.3 s) and about 4.1 min on base
   (247.1 to 248.0 s) on cached model and data; cold download was not timed, and run.minutes (4) is an estimate.
   MEASURED COMMIT VS TIP: the measured commit is 6b3bc948fab291d4357777f848e0bfca1a4ed0a9; the branch tip adds only
-  commit 9ba4a2e2ccb15007484a009a39659bc4ff7de038 (defensive guards) plus this competition/-only result commit. None of
-  the 9ba4a2e2 guards touches the measured Hopper 6144x8 offline GRPO fast path: (1) reverts the SFT-only Liger FLCE
+  commit 9ba4a2e2ccb15007484a009a39659bc4ff7de038 (defensive guards) plus deletion of the dead disabled strict-SAC
+  module and competition/ manifest updates. None of these edits touches the measured Hopper 6144x8 offline GRPO fast
+  path: (1) reverts the SFT-only Liger FLCE
   chunk override in halo/model_loading/liger/cross_entropy.py (affects only Liger FLCE SFT runs; chunked offline GRPO
   never invokes FLCE); (2) guards Hopper FlashAttention-3 packed dispatch in halo/entrypoints/model_setup.py via
   attention_reads_row_positions and reject_multi_document_rows (affects only unpackable families such as Mistral Small 4
   MLA; Nemotron-H still resolves to flash_attention_3); (3) adds static rank-uniform packed bin capping in
   halo/trainers/grpo/offline/trainer.py (affects only batches whose max tokens exceed 56,320 or whose prompt/completion
   lengths are unbounded, splitting into <=32,768-token rank-uniform bins; 6144x8 has max 8*(512+6144)=53,248 <= 56,320
-  and executes the exact same single packed call); and (4) adds an SM12x-only (capability[0]==12) zero-spill launch
-  override for _chunk_scan_fwd_kernel in halo/kernels/mamba2_ssd.py (never runs on Hopper SM90 or Blackwell SM100/103).
-  SELECTIVE ACTIVATION CHECKPOINTING STATUS: strict SAC (HALO_NEMOTRON_STRICT_SAC, halo/models/families/nemotron_h_sac.py)
-  is OFF by default in 6b3bc948 and 9ba4a2e2, kept behind opt-in HALO_NEMOTRON_STRICT_SAC=1 pending an organizer ruling
-  on whether selective activation checkpointing counts under gradient_checkpointing: true. On 1x H200 52L offline GRPO,
-  turning strict SAC off cost -0.65 ms at T=3,928 (mean batch), +7.37 ms at T=4,912 (p90), and +9.46 ms at T=6,503
-  (worst T), with 0 FA3/shared-MLP replay calls verified. Selective MoE checkpointing (earlier experiment) is shelved
-  and not on this branch. SUPERSEDED AND EARLIER RUNS: the earlier 8x H200 3-repeat offline GRPO result (3.7467x /
+  and executes the exact same single packed call); (4) adds an SM12x-only (capability[0]==12) zero-spill launch
+  override for _chunk_scan_fwd_kernel in halo/kernels/mamba2_ssd.py (never runs on Hopper SM90 or Blackwell SM100/103);
+  and (5) deletes the unreachable strict-SAC code path (HALO_NEMOTRON_STRICT_SAC, nemotron_h_sac.py) which was already
+  present-but-disabled by default during the measured 6b3bc948 H100 run (0 FA3/shared-MLP replay calls verified on all
+  4 head launches).
+  SELECTIVE ACTIVATION CHECKPOINTING STATUS: all gradient checkpointing recompute runs in full. Strict SAC was present
+  but disabled by default at measured commit 6b3bc948 (on 1x H200 52L offline GRPO, turning it off cost -0.65 ms at
+  T=3,928, +7.37 ms at T=4,912, and +9.46 ms at T=6,503, with 0 replay calls verified) and its unreachable code has
+  been deleted on this tip for LOC hygiene. Selective MoE checkpointing (earlier experiment) is shelved and not on this
+  branch. SUPERSEDED AND EARLIER RUNS: the earlier 8x H200 3-repeat offline GRPO result (3.7467x /
   +274.67%, 4.99 to 18.7 samples/s/GPU at commit 813ad23d with strict SAC on, archived in
   competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h200_result.json) is SUPERSEDED by the 4.0580x H100 run
   and is not the main result. The full 11-point SFT rows are not measured on this tip (an earlier 11-point 3-repeat
@@ -232,7 +235,7 @@ notes: >-
   torch.equal across 5/5 H200 steps. TRIED AND DROPPED: head log-probs fusion (14.41 ms = 3.36% of 8x H200 step;
   untouched), all-BF16 SSD (16k dA error 5.78x base vs fp64 + SM90 spills; reverted), and selective MoE checkpointing
   (+12.03/+10.07 GiB at T=6,503; shelved).
-limitations: "Scoped to Nemotron-H on CUDA bf16/fp16 (fp32 Mamba scans stay on the eager per-group path and log once on rank 0), Hopper FlashAttention-3 packed micro-batch scoring for chunked multi-row non-CP/non-PP offline GRPO on packable families (capped to <=56,320 max tokens single bin or <=32,768 tokens/bin; other rows and SFT collation/attention are unchanged), and multi-rank Nemotron-H EP shared-expert overlap (other EP families keep their existing default). Selective activation checkpointing is off by default pending an organizer ruling."
+limitations: "Scoped to Nemotron-H on CUDA bf16/fp16 (fp32 Mamba scans stay on the eager per-group path and log once on rank 0), Hopper FlashAttention-3 packed micro-batch scoring for chunked multi-row non-CP/non-PP offline GRPO on packable families (capped to <=56,320 max tokens single bin or <=32,768 tokens/bin; other rows and SFT collation/attention are unchanged), and multi-rank Nemotron-H EP shared-expert overlap (other EP families keep their existing default). All gradient checkpointing recompute runs in full."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
