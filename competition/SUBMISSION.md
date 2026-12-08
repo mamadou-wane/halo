@@ -60,7 +60,7 @@ nothing
 
 ## Limits
 
-Scoped to Muse Glimmer (`muse_glimmer`); in-place logit softcap runs on bf16/fp16 only, while fp32 logits stay eager for Liger CE's in-place backward.
+Scoped to Muse Glimmer (`muse_glimmer`); in-place logit softcap runs on bf16/fp16 only, while fp32 logits stay eager for Liger CE's in-place backward. Trajectories are not submitted.
 
 ## Acknowledgment
 
