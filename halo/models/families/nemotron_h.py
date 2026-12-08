@@ -48,9 +48,18 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
-# Per-step rank-uniform real packed token ceiling for selective MoE checkpoint skipping. Keeps all 23 MoE layers'
-# retained activations bounded within 80 GB H100 headroom while denser packed steps stay on full checkpointing.
-_SELECTIVE_GC_MAX_REAL_TOKENS = 7168
+# Per-step rank-uniform real packed token thresholds for ROI-ordered selective checkpoint skipping
+# (full_attention -> linear_attention -> moe), calibrated for Lightning-scale models (<= 52 layers,
+# hidden_size <= 2688) on >= 75 GiB GPUs so peak VRAM stays bounded inside 80 GB H100 headroom with zero
+# allocator retries while denser steps, larger models, and smaller GPUs stay on full checkpointing.
+_SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS = 5632
+_SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS = 6656
+_SELECTIVE_GC_MAX_REAL_TOKENS = 8192
+_SELECTIVE_GC_PARTIAL_MOE_NUM = 16
+_SELECTIVE_GC_PARTIAL_MOE_DEN = 23
+_SELECTIVE_GC_MAX_LAYERS = 52
+_SELECTIVE_GC_MAX_HIDDEN_SIZE = 2688
+_SELECTIVE_GC_MIN_CUDA_VRAM_BYTES = 75 * (1024**3)
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -72,24 +81,24 @@ _FLASH_ATTN_IMPLS = frozenset({"flash_attention_2", "flash_attention_3", "flash_
 
 
 def uses_nemotron_selective_gc() -> bool:
-    """Read per call so tests and A/Bs toggle selective MoE checkpoint skipping without reinstalling patches."""
+    """Read per call so tests and A/Bs toggle selective checkpoint skipping without reinstalling patches."""
     return env_flag("HALO_NEMOTRON_SELECTIVE_GC", True)
 
 
 def set_selective_gc_enabled(enabled: bool) -> None:
-    """Arm or disarm config-gated selective MoE GC; called rank-uniformly from the script lifecycle."""
+    """Arm or disarm config-gated selective GC; called rank-uniformly from the script lifecycle."""
     global _selective_gc_config_enabled
     _selective_gc_config_enabled = bool(enabled)
 
 
 def set_selective_gc_max_tokens_reducer(reducer: Callable[[int, torch.device], int] | None) -> None:
-    """Register the world MAX int64 reducer used to keep the per-step token ceiling rank-uniform across ranks."""
+    """Register the world MAX int64 reducer used to keep the per-step token tier rank-uniform across ranks."""
     global _selective_gc_max_tokens_reducer
     _selective_gc_max_tokens_reducer = reducer
 
 
 def is_selective_gc_enabled() -> bool:
-    """True when the row config armed selective MoE GC and ``HALO_NEMOTRON_SELECTIVE_GC`` is enabled."""
+    """True when the row config armed selective GC and ``HALO_NEMOTRON_SELECTIVE_GC`` is enabled."""
     return _selective_gc_config_enabled and uses_nemotron_selective_gc()
 
 
@@ -104,12 +113,66 @@ def _resolve_rank_uniform_max_tokens(local_tokens: int, device: torch.device) ->
     return int(reducer(local_tokens, device))
 
 
-def _select_moe_layers_to_skip_gc(layers) -> list[nn.Module]:
-    return [
+def _device_vram_ok_for_selective_gc(device: torch.device) -> bool:
+    """True on non-CUDA devices (for CPU tests) or CUDA devices with at least ``_SELECTIVE_GC_MIN_CUDA_VRAM_BYTES``."""
+    if device.type != "cuda":
+        return True
+    return torch.cuda.get_device_properties(device).total_memory >= _SELECTIVE_GC_MIN_CUDA_VRAM_BYTES
+
+
+def _model_eligible_for_selective_gc(model: nn.Module, device: torch.device) -> bool:
+    """True when model depth, hidden width, and device VRAM fit the calibrated selective-GC activation budget."""
+    layers = getattr(model, "layers", None)
+    if layers is None or len(layers) > _SELECTIVE_GC_MAX_LAYERS:
+        return False
+    hidden_size = getattr(getattr(model, "config", None), "hidden_size", None)
+    if hidden_size is None or int(hidden_size) > _SELECTIVE_GC_MAX_HIDDEN_SIZE:
+        return False
+    return _device_vram_ok_for_selective_gc(device)
+
+
+def _select_layers_to_skip_gc(
+    layers, global_max_tokens: int
+) -> tuple[str, int, list[nn.Module], tuple[int, int, int]]:
+    """Select checkpointed layers to skip in ROI order (full_attention -> linear_attention -> moe) for
+    ``global_max_tokens``:
+      - <= 5,632: skip all attention, Mamba-2, and MoE layers (52/52 on Lightning)
+      - <= 6,656: skip all attention, Mamba-2, and the tail 16/23 MoE layers (45/52 on Lightning)
+      - <= 8,192: skip all attention and Mamba-2 layers, keeping every MoE layer checkpointed (29/52 on Lightning)
+      -  > 8,192: keep full checkpointing on all layers (0 skipped)
+    """
+    if global_max_tokens > _SELECTIVE_GC_MAX_REAL_TOKENS:
+        return "cap_fallback", _SELECTIVE_GC_MAX_REAL_TOKENS, [], (0, 0, 0)
+    attn = [
+        layer
+        for layer in layers
+        if getattr(layer, "block_type", None) == "full_attention" and getattr(layer, "gradient_checkpointing", False)
+    ]
+    mamba = [
+        layer
+        for layer in layers
+        if getattr(layer, "block_type", None) == "linear_attention" and getattr(layer, "gradient_checkpointing", False)
+    ]
+    moe = [
         layer
         for layer in layers
         if getattr(layer, "block_type", None) == "moe" and getattr(layer, "gradient_checkpointing", False)
     ]
+    if global_max_tokens <= _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS:
+        skipped = attn + mamba + moe
+        return "tier_all", _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS, skipped, (len(attn), len(mamba), len(moe))
+    if global_max_tokens <= _SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS:
+        n_moe = (len(moe) * _SELECTIVE_GC_PARTIAL_MOE_NUM) // _SELECTIVE_GC_PARTIAL_MOE_DEN
+        moe_keep = moe[-n_moe:] if n_moe > 0 else []
+        skipped = attn + mamba + moe_keep
+        return (
+            "tier_partial_moe",
+            _SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS,
+            skipped,
+            (len(attn), len(mamba), len(moe_keep)),
+        )
+    skipped = attn + mamba
+    return "tier_non_moe", _SELECTIVE_GC_MAX_REAL_TOKENS, skipped, (len(attn), len(mamba), 0)
 
 
 try:
@@ -641,39 +704,44 @@ def _patched_model_forward(
         and kwargs.get("past_key_values") is None
         and not effective_use_cache
     ):
-        moe_layers = _select_moe_layers_to_skip_gc(self.layers)
-        if moe_layers:
+        total_gc_layers = sum(1 for layer in self.layers if getattr(layer, "gradient_checkpointing", False))
+        if total_gc_layers > 0:
             token_source = input_ids if input_ids is not None else inputs_embeds
             if token_source is not None and token_source.ndim >= 2:
                 local_tokens = int(token_source.shape[0] * token_source.shape[1])
                 seq_idx = kwargs.get("seq_idx")
                 cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
                 is_packed = torch.is_tensor(seq_idx) or (torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.numel() > 2)
-                # Encode non-packed batches above threshold before the collective so every rank stays in lockstep.
-                effective_tokens = local_tokens if is_packed else _SELECTIVE_GC_MAX_REAL_TOKENS + 1
+                eligible = is_packed and _model_eligible_for_selective_gc(self, token_source.device)
+                # Encode ineligible/non-packed ranks above the cap before the collective so every rank stays in lockstep.
+                effective_tokens = local_tokens if eligible else _SELECTIVE_GC_MAX_REAL_TOKENS + 1
                 global_max_tokens = _resolve_rank_uniform_max_tokens(effective_tokens, token_source.device)
-                if global_max_tokens is not None and global_max_tokens <= _SELECTIVE_GC_MAX_REAL_TOKENS:
-                    skipped_layers = moe_layers
-                    if is_global_main_process() and "enabled" not in _logged_selective_gc:
-                        _logged_selective_gc.add("enabled")
+                if global_max_tokens is not None:
+                    tier, cap, skipped_layers, (n_attn, n_mamba, n_moe) = _select_layers_to_skip_gc(
+                        self.layers, global_max_tokens
+                    )
+                    if skipped_layers:
+                        if is_global_main_process() and tier not in _logged_selective_gc:
+                            _logged_selective_gc.add(tier)
+                            logger.info(
+                                "Nemotron-H selective GC enabled (%s, packed offline GRPO, max_tokens=%d <= %d): "
+                                "skipping recompute on %d/%d checkpointed layers (attn=%d, mamba=%d, moe=%d)",
+                                tier,
+                                global_max_tokens,
+                                cap,
+                                len(skipped_layers),
+                                total_gc_layers,
+                                n_attn,
+                                n_mamba,
+                                n_moe,
+                            )
+                    elif is_global_main_process() and "cap_fallback" not in _logged_selective_gc:
+                        _logged_selective_gc.add("cap_fallback")
                         logger.info(
-                            "Nemotron-H selective MoE GC enabled (packed offline GRPO, max_tokens=%d <= %d): "
-                            "skipping recompute on all %d MoE layers",
+                            "Nemotron-H selective GC kept full checkpointing (max_tokens=%d > %d)",
                             global_max_tokens,
                             _SELECTIVE_GC_MAX_REAL_TOKENS,
-                            len(skipped_layers),
                         )
-                elif (
-                    global_max_tokens is not None
-                    and is_global_main_process()
-                    and "cap_fallback" not in _logged_selective_gc
-                ):
-                    _logged_selective_gc.add("cap_fallback")
-                    logger.info(
-                        "Nemotron-H selective MoE GC kept full checkpointing (max_tokens=%d > %d)",
-                        global_max_tokens,
-                        _SELECTIVE_GC_MAX_REAL_TOKENS,
-                    )
     if not skipped_layers:
         return UPSTREAM_MODEL_FORWARD(
             self,
@@ -821,6 +889,6 @@ def apply_nemotron_h_patches() -> None:
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA, per-group/document fallback), grouped gated "
-            "RMSNorm, fused ReLU^2, packed varlen memoization, selective MoE GC, time-step limit, Radio's lambda1, "
+            "RMSNorm, fused ReLU^2, packed varlen memoization, tiered selective GC, time-step limit, Radio's lambda1, "
             "and PEFT's Mamba target check to admit out_proj"
         )

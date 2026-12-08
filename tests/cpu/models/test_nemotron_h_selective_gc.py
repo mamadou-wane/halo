@@ -1,4 +1,4 @@
-"""CPU tests for selective MoE gradient checkpointing on Nemotron-H."""
+"""CPU tests for tiered selective gradient checkpointing on Nemotron-H."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ from transformers import NemotronHConfig, NemotronHForCausalLM
 from halo.entrypoints.script import _SELECTIVE_GC_MAX_CONFIG_TOKENS, allows_nemotron_selective_gc
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
+    _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS,
+    _SELECTIVE_GC_MAX_HIDDEN_SIZE,
+    _SELECTIVE_GC_MAX_LAYERS,
     _SELECTIVE_GC_MAX_REAL_TOKENS,
+    _SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS,
+    _select_layers_to_skip_gc,
     apply_nemotron_h_patches,
     is_selective_gc_enabled,
     set_selective_gc_enabled,
@@ -223,15 +228,14 @@ def test_config_gate_matches_reference_yaml_configs(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("use_reentrant", [True, False])
-def test_selective_gc_skips_all_moe_layers_bit_exact(monkeypatch: pytest.MonkeyPatch, use_reentrant: bool) -> None:
+def test_selective_gc_skips_all_tiers_bit_exact(monkeypatch: pytest.MonkeyPatch, use_reentrant: bool) -> None:
     monkeypatch.delenv("HALO_NEMOTRON_SELECTIVE_GC", raising=False)
 
     base_model = _make_tiny_nemotron(use_reentrant=use_reentrant)
-    opt_model = copy.deepcopy(base_model)
     input_ids = torch.randint(0, 64, (1, 24))
     seq_idx = torch.tensor([[0] * 12 + [1] * 12], dtype=torch.int32)
 
-    # C8 off (default fail-safe): all layers run 2x (forward + recompute).
+    # Selective GC off (default fail-safe): all layers run 2x (forward + recompute).
     base_counts, base_handles = _count_layer_calls(base_model)
     set_selective_gc_enabled(False)
     base_loss = base_model(input_ids=input_ids, seq_idx=seq_idx).logits.square().mean()
@@ -240,22 +244,65 @@ def test_selective_gc_skips_all_moe_layers_bit_exact(monkeypatch: pytest.MonkeyP
         h.remove()
     assert base_counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
 
-    # C8 on (packed within real token cap): all 3 MoE layers run 1x; Mamba & attention stay 2x; flags restored.
-    opt_counts, opt_handles = _count_layer_calls(opt_model)
-    set_selective_gc_enabled(True)
-    assert is_selective_gc_enabled()
-    opt_loss = opt_model(input_ids=input_ids, seq_idx=seq_idx).logits.square().mean()
-    opt_loss.backward()
-    for h in opt_handles:
-        h.remove()
+    # Verify every active tier against full checkpointing for call counts, flag restoration, and bit-exact gradients.
+    monkeypatch.setattr(nemotron_h, "get_global_world_size", lambda: 8)
+    tier_cases = [
+        (
+            _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS,
+            {"linear_attention": [1, 1], "full_attention": [1], "moe": [1, 1, 1]},
+        ),
+        (
+            _SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS,
+            {"linear_attention": [1, 1], "full_attention": [1], "moe": [2, 1, 1]},
+        ),
+        (
+            _SELECTIVE_GC_MAX_REAL_TOKENS,
+            {"linear_attention": [1, 1], "full_attention": [1], "moe": [2, 2, 2]},
+        ),
+    ]
+    for peer_tokens, expected_counts in tier_cases:
+        opt_model = copy.deepcopy(base_model)
+        opt_model.zero_grad(set_to_none=True)
+        opt_counts, opt_handles = _count_layer_calls(opt_model)
+        set_selective_gc_enabled(True)
+        set_selective_gc_max_tokens_reducer(lambda n, _dev, pt=peer_tokens: max(n, pt))
+        assert is_selective_gc_enabled()
+        opt_loss = opt_model(input_ids=input_ids, seq_idx=seq_idx).logits.square().mean()
+        opt_loss.backward()
+        for h in opt_handles:
+            h.remove()
 
-    assert opt_counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [1, 1, 1]}
-    assert all(layer.gradient_checkpointing for layer in opt_model.model.layers)
-    assert torch.equal(opt_loss, base_loss)
-    for (name, bp), (_, op) in zip(base_model.named_parameters(), opt_model.named_parameters(), strict=True):
-        assert (bp.grad is None) == (op.grad is None), name
-        if bp.grad is not None:
-            assert torch.equal(op.grad, bp.grad), f"grad mismatch on {name}"
+        assert opt_counts == expected_counts
+        assert all(layer.gradient_checkpointing for layer in opt_model.model.layers)
+        assert torch.equal(opt_loss, base_loss)
+        for (name, bp), (_, op) in zip(base_model.named_parameters(), opt_model.named_parameters(), strict=True):
+            assert (bp.grad is None) == (op.grad is None), name
+            if bp.grad is not None:
+                assert torch.equal(op.grad, bp.grad), f"grad mismatch on {name} at peer_tokens={peer_tokens}"
+
+
+@pytest.mark.cpu
+def test_lightning_52l_tier_counts() -> None:
+    layers = (
+        [SimpleNamespace(block_type="full_attention", gradient_checkpointing=True, idx=i) for i in range(6)]
+        + [SimpleNamespace(block_type="linear_attention", gradient_checkpointing=True, idx=i) for i in range(23)]
+        + [SimpleNamespace(block_type="moe", gradient_checkpointing=True, idx=i) for i in range(23)]
+    )
+    tier, cap, skipped, counts = _select_layers_to_skip_gc(layers, _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS)
+    assert (tier, cap, len(skipped), counts) == ("tier_all", 5632, 52, (6, 23, 23))
+
+    tier, cap, skipped, counts = _select_layers_to_skip_gc(layers, _SELECTIVE_GC_ALL_LAYERS_MAX_TOKENS + 1)
+    assert (tier, cap, len(skipped), counts) == ("tier_partial_moe", 6656, 45, (6, 23, 16))
+    # Keeps the first 7 MoE layers checkpointed and skips the tail 16.
+    moe_layers = [layer for layer in layers if layer.block_type == "moe"]
+    assert all(layer not in skipped for layer in moe_layers[:7])
+    assert all(layer in skipped for layer in moe_layers[7:])
+
+    tier, cap, skipped, counts = _select_layers_to_skip_gc(layers, _SELECTIVE_GC_PARTIAL_MOE_MAX_TOKENS + 1)
+    assert (tier, cap, len(skipped), counts) == ("tier_non_moe", 8192, 29, (6, 23, 0))
+
+    tier, cap, skipped, counts = _select_layers_to_skip_gc(layers, _SELECTIVE_GC_MAX_REAL_TOKENS + 1)
+    assert (tier, cap, len(skipped), counts) == ("cap_fallback", 8192, 0, (0, 0, 0))
 
 
 @pytest.mark.cpu
@@ -308,7 +355,7 @@ def test_selective_gc_rank_uniform_real_token_cap_and_fail_safe(monkeypatch: pyt
     model(input_ids=input_ids).logits.sum().backward()
     for h in handles:
         h.remove()
-    assert counts["moe"] == [2, 2, 2]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
     model.zero_grad(set_to_none=True)
 
     # Multi-rank without a registered reducer fails safe to full checkpointing.
@@ -317,10 +364,10 @@ def test_selective_gc_rank_uniform_real_token_cap_and_fail_safe(monkeypatch: pyt
     model(input_ids=input_ids, seq_idx=seq_idx).logits.sum().backward()
     for h in handles:
         h.remove()
-    assert counts["moe"] == [2, 2, 2]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
     model.zero_grad(set_to_none=True)
 
-    # Multi-rank with peer MAX == cap (7,168) arms all MoE layers.
+    # Multi-rank with peer MAX == top tier cap (8,192) skips attn + mamba while keeping MoE checkpointed.
     seen: list[int] = []
     set_selective_gc_max_tokens_reducer(lambda n, _dev: (seen.append(n) or max(n, _SELECTIVE_GC_MAX_REAL_TOKENS)))
     counts, handles = _count_layer_calls(model)
@@ -328,7 +375,7 @@ def test_selective_gc_rank_uniform_real_token_cap_and_fail_safe(monkeypatch: pyt
     for h in handles:
         h.remove()
     assert seen == [24]
-    assert counts["moe"] == [1, 1, 1]
+    assert counts == {"linear_attention": [1, 1], "full_attention": [1], "moe": [2, 2, 2]}
     model.zero_grad(set_to_none=True)
 
     # Multi-rank with any peer above cap (e.g., dense 53,248-token step) uniformly falls back to full checkpointing.
@@ -339,7 +386,7 @@ def test_selective_gc_rank_uniform_real_token_cap_and_fail_safe(monkeypatch: pyt
     for h in handles:
         h.remove()
     assert seen == [24]
-    assert counts["moe"] == [2, 2, 2]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
     model.zero_grad(set_to_none=True)
 
     # Non-packed rank still enters the reducer in lockstep with a sentinel above the cap.
@@ -350,7 +397,30 @@ def test_selective_gc_rank_uniform_real_token_cap_and_fail_safe(monkeypatch: pyt
     for h in handles:
         h.remove()
     assert seen == [_SELECTIVE_GC_MAX_REAL_TOKENS + 1]
-    assert counts["moe"] == [2, 2, 2]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
+    model.zero_grad(set_to_none=True)
+
+    # Larger geometry (e.g., Super-120B hidden_size > 2,688) or smaller GPU VRAM (< 75 GiB) sends lockstep sentinel.
+    seen.clear()
+    monkeypatch.setattr(model.model.config, "hidden_size", _SELECTIVE_GC_MAX_HIDDEN_SIZE + 1)
+    counts, handles = _count_layer_calls(model)
+    model(input_ids=input_ids, seq_idx=seq_idx).logits.sum().backward()
+    for h in handles:
+        h.remove()
+    assert seen == [_SELECTIVE_GC_MAX_REAL_TOKENS + 1]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
+    model.zero_grad(set_to_none=True)
+
+    seen.clear()
+    monkeypatch.setattr(model.model.config, "hidden_size", 32)
+    monkeypatch.setattr(nemotron_h, "_device_vram_ok_for_selective_gc", lambda _dev: False)
+    counts, handles = _count_layer_calls(model)
+    model(input_ids=input_ids, seq_idx=seq_idx).logits.sum().backward()
+    for h in handles:
+        h.remove()
+    assert seen == [_SELECTIVE_GC_MAX_REAL_TOKENS + 1]
+    assert counts == {"linear_attention": [2, 2], "full_attention": [2], "moe": [2, 2, 2]}
+    assert _SELECTIVE_GC_MAX_LAYERS == 52
 
 
 @pytest.mark.cpu
