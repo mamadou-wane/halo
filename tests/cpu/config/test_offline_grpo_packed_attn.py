@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 import torch
 import yaml
-from transformers import NemotronHConfig, PretrainedConfig, Qwen3Config
+from transformers import Mistral3Config, Mistral4Config, NemotronHConfig, PretrainedConfig, Qwen3Config
 
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.padded import DataCollatorForCompletionOnlyLM
@@ -58,6 +58,20 @@ def test_hopper_packed_rows_fall_back_to_sdpa_for_remote_code():
     p1, p2, p3 = _hopper(_RemoteCodeConfig())
     with p1, p2, p3:
         assert default_padded_attn_implementation(model_config, sinks_reset=True, packed_rows=True) == "sdpa"
+
+
+def test_hopper_packed_rows_keep_sdpa_for_unpackable_families():
+    """Families that reject packing at trainer setup (e.g. Mistral Small 4 MLA with llama_4_scaling_beta > 0 in
+    rope_parameters) stay on Hopper's stock sdpa default instead of switching to unpacked FA3."""
+    model_config = types.SimpleNamespace(attn_implementation=None)
+    row_pos_cfg = Qwen3Config()
+    row_pos_cfg.rope_parameters = {"llama_4_scaling_beta": 0.1}
+    mistral4_cfg = Mistral4Config(rope_parameters={"llama_4_scaling_beta": 0.1})
+    mistral3_cfg = Mistral3Config(text_config=mistral4_cfg)
+    for cfg in (row_pos_cfg, mistral4_cfg, mistral3_cfg):
+        p1, p2, p3 = _hopper(cfg)
+        with p1, p2, p3:
+            assert default_padded_attn_implementation(model_config, sinks_reset=True, packed_rows=True) == "sdpa"
 
 
 def test_hopper_packed_rows_respect_explicit_pin():

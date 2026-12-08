@@ -259,6 +259,76 @@ def test_configure_packed_offline_microbatches_guards(monkeypatch):
     host._configure_packed_offline_microbatches()
     assert host._packs_microbatches is False
 
+    # 5. Bin-cap guards: 6144x8 stays single-bin (8); 6144x16 splits evenly to 4 rows/bin (<= 32k tokens/bin);
+    # 16384x8 (1 row/bin) and unbounded prompt/completion lengths disable packing cleanly.
+    with mock.patch("torch.cuda.is_available", return_value=False):
+        host._packs_microbatches = False
+        host.args.per_device_train_batch_size = 8
+        host.args.max_prompt_length = 512
+        host.max_completion_length = 6144
+        host._configure_packed_offline_microbatches()
+        assert host._packs_microbatches is True
+        assert host._packed_max_rows_per_bin == 8
+
+        host._packs_microbatches = False
+        host.args.per_device_train_batch_size = 16
+        host._configure_packed_offline_microbatches()
+        assert host._packs_microbatches is True
+        assert host._packed_max_rows_per_bin == 4
+
+        host._packs_microbatches = False
+        host.args.per_device_train_batch_size = 8
+        host.max_completion_length = 16384
+        host._configure_packed_offline_microbatches()
+        assert host._packs_microbatches is False
+
+        host._packs_microbatches = False
+        host.max_completion_length = None
+        host._configure_packed_offline_microbatches()
+        assert host._packs_microbatches is False
+
+        host._packs_microbatches = False
+        host.max_completion_length = 6144
+        host.args.max_prompt_length = None
+        host._configure_packed_offline_microbatches()
+        assert host._packs_microbatches is False
+
+
+def test_packed_scoring_binned_matches_padded_and_single_bin():
+    """Rank-uniform multi-bin packed scoring (max_rows_per_bin=2 on a 4-row batch) matches padded scoring identically."""
+    model_pad = _make_tiny_nemotron_model(seed=41)
+    model_bin = _make_tiny_nemotron_model(seed=41)
+    model_bin.load_state_dict(model_pad.state_dict())
+
+    inputs = _sample_batch(include_empty_completion=False)
+    host_pad = _make_trainer_host(model_pad, packed=False)
+    host_bin = _make_trainer_host(model_bin, packed=True)
+    host_bin._packed_max_rows_per_bin = 2
+
+    backbone_calls = 0
+    orig_packed_hidden = host_bin._packed_hidden_state
+
+    def counting_packed_hidden(unwrapped, rows):
+        nonlocal backbone_calls
+        backbone_calls += 1
+        return orig_packed_hidden(unwrapped, rows)
+
+    host_bin._packed_hidden_state = counting_packed_hidden
+    with mock.patch.object(
+        nm.NemotronHAttention,
+        "forward",
+        _build_document_isolated_attention_wrapper(nm.NemotronHAttention.forward),
+    ):
+        loss_pad = host_pad.compute_loss(model_pad, {k: v.clone() for k, v in inputs.items()})
+        loss_bin = host_bin.compute_loss(model_bin, {k: v.clone() for k, v in inputs.items()})
+        assert backbone_calls == 2, f"expected 2 packed bins for 4 rows with max_rows_per_bin=2, got {backbone_calls}"
+        assert torch.allclose(loss_bin, loss_pad, atol=1e-5, rtol=1e-4)
+        loss_pad.backward()
+        loss_bin.backward()
+        for (name, p_pad), (_, p_bin) in zip(model_pad.named_parameters(), model_bin.named_parameters(), strict=True):
+            if p_pad.grad is not None:
+                assert torch.allclose(p_bin.grad, p_pad.grad, atol=2e-4, rtol=2e-3), f"grad mismatch on {name}"
+
 
 def test_warm_packed_scoring_pass_runs_and_clears_grads():
     """Construction warmup runs packed fwd+bwd through OfflineGRPOTrainer._get_per_token_logps and clears grads."""

@@ -85,6 +85,13 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
+# Cap one packed offline-GRPO forward below DeepEP's ~64k elastic barrier limit and Blackwell FA4 activation
+# limits while keeping 6144x8 (max 53,248 tokens) in a single packed call. Larger hidden points split rank-uniformly
+# into bins of at most _PACKED_OFFLINE_BIN_TARGET_TOKENS max tokens (or fall back to dense per-row if a single row
+# exceeds the bin cap or lengths are unbounded).
+_MAX_SINGLE_PACKED_OFFLINE_TOKENS = 56320
+_PACKED_OFFLINE_BIN_TARGET_TOKENS = 32768
+
 
 class OfflineGRPOTrainer(
     LogprobScoringMixin,
@@ -303,9 +310,63 @@ class OfflineGRPOTrainer(
                 self.ref_model.to("cpu")
                 self.ref_model = None
 
+    def _resolve_packed_offline_max_rows_per_bin(self) -> int | None:
+        """Rank-uniform static row cap per packed forward, derived strictly from config so every EP/FSDP rank
+        executes the same number of backbone calls per step without collectives. Returns ``None`` to leave dense
+        per-row scoring active when row lengths are unbounded or a single row exceeds the bin cap."""
+        batch_size = self.args.per_device_train_batch_size
+        if not is_bounded_length(self.max_completion_length):
+            return None
+        if hasattr(self.args, "max_prompt_length") and not is_bounded_length(self.args.max_prompt_length):
+            return None
+        prompt_cap = int(getattr(self.args, "max_prompt_length", 0))
+        row_cap = prompt_cap + int(self.max_completion_length)
+        if row_cap <= 0:
+            return None
+        if batch_size * row_cap <= _MAX_SINGLE_PACKED_OFFLINE_TOKENS:
+            return batch_size
+        max_rows = _PACKED_OFFLINE_BIN_TARGET_TOKENS // row_cap
+        return max_rows if max_rows >= 2 else None
+
+    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+        max_rows = getattr(self, "_packed_max_rows_per_bin", None)
+        num_rows = input_ids.size(0)
+        if max_rows is None or num_rows <= max_rows:
+            return super()._packed_logps(
+                unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
+            )
+        if self._armed_completion_term is not None:
+            raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
+        spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
+        prev_given = self._given_row_spans
+        prev_cand = self._armed_candidate_ids
+        all_logps, all_entropies = [], []
+        try:
+            for start in range(0, num_rows, max_rows):
+                end = min(start + max_rows, num_rows)
+                self._given_row_spans = (spans[start:end], n_comps[start:end])
+                if prev_cand is not None:
+                    self._armed_candidate_ids = prev_cand[start:end]
+                sub_logps, sub_ent = super()._packed_logps(
+                    unwrapped_model,
+                    input_ids[start:end],
+                    attention_mask[start:end],
+                    logits_to_keep,
+                    compute_entropy,
+                    head,
+                )
+                all_logps.append(sub_logps)
+                if compute_entropy:
+                    all_entropies.append(sub_ent)
+        finally:
+            self._given_row_spans = prev_given
+            self._armed_candidate_ids = prev_cand
+        return torch.cat(all_logps, dim=0), (torch.cat(all_entropies, dim=0) if compute_entropy else None)
+
     def _configure_packed_offline_microbatches(self) -> None:
         """Enable flattened varlen micro-batch scoring (``_packed_logps``) when chunked multi-row training runs on a
         document-isolating attention backend and a family that isolates packed multi-document rows."""
+        self._packed_max_rows_per_bin: int | None = None
         if (
             not env_flag("HALO_OFFLINE_GRPO_PACK", True)
             or not self._use_chunked_grpo_logprobs
@@ -314,6 +375,9 @@ class OfflineGRPOTrainer(
             or self._pp_runner is not None
             or self.args.per_device_train_batch_size <= 1
         ):
+            return
+        max_rows_per_bin = self._resolve_packed_offline_max_rows_per_bin()
+        if max_rows_per_bin is None:
             return
         unwrapped = self.accelerator.unwrap_model(self.model)
         attn_impl = effective_attn_implementation(getattr(unwrapped, "config", None))
@@ -324,6 +388,7 @@ class OfflineGRPOTrainer(
         except ValueError:
             return
         self._packs_microbatches = True
+        self._packed_max_rows_per_bin = max_rows_per_bin
         if torch.cuda.is_available() and any(p.is_cuda for p in unwrapped.parameters()):
             keep = 4
             ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
@@ -331,7 +396,8 @@ class OfflineGRPOTrainer(
         if is_global_main_process():
             logger.info(
                 f"Offline GRPO packed micro-batch scoring enabled (attn={attn_impl}, "
-                f"per_device_train_batch_size={self.args.per_device_train_batch_size})"
+                f"per_device_train_batch_size={self.args.per_device_train_batch_size}, "
+                f"max_rows_per_bin={max_rows_per_bin})"
             )
 
     def _warm_packed_scoring_pass(self, input_ids: torch.Tensor, logits_to_keep: int) -> None:

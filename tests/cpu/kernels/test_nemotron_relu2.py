@@ -82,9 +82,10 @@ def test_relu2_kernels_match_reference_interpreted():
     assert probe_findings(_INTERP_PROBE, _MARKER) == []
 
 
-@pytest.mark.parametrize("arch", [90, 103], ids=["sm90", "sm103"])
+@pytest.mark.parametrize("arch", [90, 100, 103, 120], ids=["sm90", "sm100", "sm103", "sm120"])
 @pytest.mark.parametrize("aligned_8", [True, False], ids=["aligned8", "tail"])
 def test_relu2_kernels_compile_with_zero_spills(arch, aligned_8):
+    smem_limit = 101_376 if arch == 120 else 232_448
     target = GPUTarget("cuda", arch, 32)
     ptxas = get_ptxas().path if not inspect.signature(get_ptxas).parameters else get_ptxas(arch).path
     specs = [
@@ -124,6 +125,9 @@ def test_relu2_kernels_compile_with_zero_spills(arch, aligned_8):
             attrs=attrs,
         )
         compiled = triton.compile(src, target=target, options={"num_warps": _NUM_WARPS})
+        assert int(compiled.metadata.shared) <= smem_limit, (
+            f"{name} sm_{arch} shared={compiled.metadata.shared}B > limit={smem_limit}B"
+        )
         ptx = compiled.asm["ptx"]
         if aligned_8:
             assert "ld.global.v4.b32" in ptx and "st.global.v4.b32" in ptx, (

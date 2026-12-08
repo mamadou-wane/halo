@@ -1016,6 +1016,11 @@ _SM10X_MAXNREG: dict[object, int] = {
     _bwd_dcb_kernel: 255,
     _bwd_db_kernel: 128,
 }
+# On SM12x (101 KiB SMEM), _chunk_scan_fwd_kernel spills 64 B at (4, 2); (8, 1, maxnreg=255) compiles with 0 spills
+# and 24 KiB SMEM without touching SM90/SM10x.
+_SM12X_OVERRIDES: dict[object, dict[str, int]] = {
+    _chunk_scan_fwd_kernel: {"num_warps": 8, "num_stages": 1, "maxnreg": 255},
+}
 
 
 def _resolve_launch_cfg(
@@ -1030,6 +1035,8 @@ def _resolve_launch_cfg(
         if device is None or device.type != "cuda":
             return cfg
         capability = torch.cuda.get_device_capability(device)
+    if capability[0] == 12 and base_cfg is None and kernel in _SM12X_OVERRIDES:
+        return _SM12X_OVERRIDES[kernel]
     maxnreg = _SM10X_MAXNREG.get(kernel)
     if capability[0] == 10 and maxnreg is not None and "maxnreg" not in cfg:
         return {**cfg, "maxnreg": maxnreg}

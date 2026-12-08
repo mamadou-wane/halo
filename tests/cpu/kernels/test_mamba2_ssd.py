@@ -303,7 +303,7 @@ def _compile_and_check_ptxas(
     *,
     stride_type: str = "i64",
     extra_ptxas_args: tuple[str, ...] = (),
-) -> tuple[list[int], tuple[int, int, int]]:
+) -> tuple[list[int], int, tuple[int, int, int]]:
     sig = {name: _arg_type(name, const, stride_type=stride_type) for name in fn.arg_names}
     attrs = {
         (i,): [["tt.divisibility", 16]]
@@ -313,6 +313,7 @@ def _compile_and_check_ptxas(
     src = ASTSource(fn, signature=sig, constexprs=const, attrs=attrs)
     comp = triton.compile(src, target=GPUTarget("cuda", cc, 32), options=opts)
     pendings = [int(m) for m in _WGMMA_WAIT_RE.findall(comp.asm.get("ttgir", ""))]
+    shared_bytes = int(comp.metadata.shared)
     ptxas_bin = get_ptxas().path if not inspect.signature(get_ptxas).parameters else get_ptxas(cc).path
     with tempfile.NamedTemporaryFile("w", suffix=".ptx", delete=False) as f:
         f.write(comp.asm["ptx"])
@@ -331,7 +332,7 @@ def _compile_and_check_ptxas(
                 os.unlink(p)
     m = _SPILL_RE.search(res.stderr)
     assert m is not None, f"{fn.__name__} sm_{cc}a ptxas stderr missing stack/spill summary:\n{res.stderr}"
-    return pendings, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return pendings, shared_bytes, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
@@ -388,12 +389,16 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
         ),
     )  # fmt: skip
     for fn, const, base_cfg, stride_type in (*((f, c, None, "i64") for f, c in specs), *extra_specs):
-        for cc in (90, 103):
+        for cc in (90, 100, 103, 120):
+            smem_limit = 101_376 if cc == 120 else 232_448
             opts = mamba2_ssd._resolve_launch_cfg(fn, capability=(cc // 10, cc % 10), base_cfg=base_cfg)
-            ptxas_modes = ((), ("--regAllocOptLevel=2",)) if cc == 103 else ((),)
+            ptxas_modes = ((), ("--regAllocOptLevel=2",)) if cc >= 100 else ((),)
             for extra_args in ptxas_modes:
-                pendings, (stack_bytes, spill_st, spill_ld) = _compile_and_check_ptxas(
+                pendings, shared_bytes, (stack_bytes, spill_st, spill_ld) = _compile_and_check_ptxas(
                     fn, const, opts, cc, stride_type=stride_type, extra_ptxas_args=extra_args
+                )
+                assert shared_bytes <= smem_limit, (
+                    f"{fn.__name__} sm_{cc}a shared={shared_bytes}B > limit={smem_limit}B with opts={opts}"
                 )
                 assert (stack_bytes, spill_st, spill_ld) == (0, 0, 0), (
                     f"{fn.__name__} sm_{cc}a {extra_args} spilled with opts={opts}: "
@@ -406,7 +411,7 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
 
     # Negative control: verify the SM90 TTGIR pendings check catches the pipelined wgmma register-A UB on (8, 2).
     scan_const = base | {"HAS_D": True, "OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}
-    bad_pendings, _ = _compile_and_check_ptxas(
+    bad_pendings, _, _ = _compile_and_check_ptxas(
         mamba2_ssd._chunk_scan_fwd_kernel, scan_const, {"num_warps": 8, "num_stages": 2}, 90
     )
     assert any(p > 0 for p in bad_pendings), f"expected non-zero SM90 wgmma pendings at (8,2), got {bad_pendings}"
@@ -436,6 +441,17 @@ def test_resolve_launch_cfg_gates_maxnreg_to_sm10x():
         "num_stages": 2,
         "maxnreg": 255,
     }
+
+    # SM12x uses zero-spill override for _chunk_scan_fwd_kernel without altering SM90/SM10x.
+    assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_fwd_kernel, capability=(12, 0)) == {
+        "num_warps": 8,
+        "num_stages": 1,
+        "maxnreg": 255,
+    }
+    assert (
+        mamba2_ssd._resolve_launch_cfg(mamba2_ssd._bwd_dc_kernel, capability=(12, 0))
+        == (mamba2_ssd._LAUNCH_CFGS[mamba2_ssd._bwd_dc_kernel])
+    )
 
     # Device-query path and fp32 base_cfg overrides respect compute capability major 10.
     cuda0 = torch.device("cuda", 0)

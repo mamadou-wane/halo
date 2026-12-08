@@ -25,6 +25,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.collator_rules import (
     evaluation_batch_size,
     reject_fa4_varlen_training,
+    reject_multi_document_rows,
     rows_reach_varlen_kernel,
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
@@ -56,6 +57,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
+from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.mtp.spec import MtpHeadRequest
 from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types
 from halo.runtime.consensus import rank_consensus
@@ -80,6 +82,28 @@ class RowAttentionPlan(NamedTuple):
 
     attn_default: str | None
     varlen_rows: bool
+
+
+def _supports_hopper_packed_fa3(config) -> bool:
+    """Whether ``config`` can actually isolate packed multi-document rows on Hopper FlashAttention-3.
+
+    Mirrors ``reject_unpackable_model`` so families that refuse packing at trainer setup (e.g. Mistral Small 4 MLA
+    whose ``llama_4_scaling_beta`` reads row positions, or compressed-KV / unmarked linear-attention models) stay on
+    Hopper's stock ``sdpa`` default instead of switching to unpacked FA3."""
+    if attention_reads_row_positions(config):
+        return False
+    try:
+        reject_multi_document_rows(
+            config,
+            "packing",
+            attn_impl="flash_attention_3",
+            allow_cross_document_linear_attention=False,
+            keeps_packed_rows=False,
+            varlen_rows=True,
+        )
+    except ValueError:
+        return False
+    return True
 
 
 def default_padded_attn_implementation(
@@ -113,7 +137,12 @@ def default_padded_attn_implementation(
         if checkpoint_config is None:
             checkpoint_config = fetch_checkpoint_config(model_config, tag="padded_attn_default")
         loaded = (checkpoint_config, *companion_configs)
-        if all(declares_attention_backends(config) and declares_flash_attention(config) for config in loaded):
+        if all(
+            declares_attention_backends(config)
+            and declares_flash_attention(config)
+            and _supports_hopper_packed_fa3(config)
+            for config in loaded
+        ):
             return None
         return "sdpa"
     if preferred != "flash_attention_4":
