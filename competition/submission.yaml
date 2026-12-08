@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Packed FA3 offline GRPO, fused Triton Mamba-2 SSD mixer, 128-bit ReLU^2, pipelined EP8, and bounded selective MoE GC for Nemotron-H"
+title: "Packed FA3 offline GRPO, fused Triton Mamba-2 SSD mixer, 128-bit ReLU^2, pipelined EP8, and tiered selective GC for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Accelerates Nemotron-3.5-Lightning offline GRPO (EP=8 full fine-tune) on 8x NVIDIA H100: (1) packed varlen micro-batch scoring in chunked offline GRPO with Hopper FlashAttention-3 dispatch, rank-uniform bin capping for oversized batches, and version-keyed packed varlen kwargs memoization across attention layers; (2) 14 atomic-free zero-spill Triton Mamba-2 SSD and direct-bf16 grouped gated RMSNorm kernels in halo/kernels/mamba2_ssd.py plus a fused conv1d-to-SSD-to-norm mixer path with in-place backward buffers; (3) 128-bit vectorized fused Triton ReLU^2 for routed and shared MoE experts (bitwise torch.equal); (4) multi-tensor Hopper AdamWBF16 Triton launches (up to 256 tensors/launch, bitwise torch.equal); (5) coalesced pipelined EP replicated-parameter gradient all-reduce buckets plus default-on Nemotron-H shared-expert side-stream overlap with DeepEP dispatch; and (6) bounded selective MoE gradient checkpointing (HALO_NEMOTRON_SELECTIVE_GC, default on; =0 restores full checkpointing) that skips MoE block recompute across all 23 Nemotron-H MoE layers on single-bin packed non-CP/non-PP chunked offline GRPO (<=56,320 config tokens and <=7,168 rank-uniform real packed tokens per forward) while keeping Mamba-2 and attention blocks checkpointed. Official 3-repeat compare.py run on 8x NVIDIA H100 (nemotron-3.5-lightning-offline-grpo-ep8, seq 6k batch 8, measured commit b81800b1 vs f954f04c) achieves 4.4589x (+345.89%, 4.47 to 19.9 samples/s/GPU; medians 4.4657 to 19.9121 samples/s/GPU, 1,791.4 to 401.8 ms/step) at 46.78 GiB peak allocated VRAM (44.14 base; 44.1 to 46.8 GiB rounded; 62.77 GiB max reserved on 80 GB H100) with all 4 checks passing (finite_loss, batch_digests, step1_loss, loss_mean)."
+description: "Accelerates Nemotron-3.5-Lightning offline GRPO (EP=8 full fine-tune) on 8x NVIDIA H100: (1) packed varlen micro-batch scoring in chunked offline GRPO with Hopper FlashAttention-3 dispatch, rank-uniform bin capping for oversized batches, and version-keyed packed varlen kwargs memoization across attention layers; (2) 14 atomic-free zero-spill Triton Mamba-2 SSD and direct-bf16 grouped gated RMSNorm kernels in halo/kernels/mamba2_ssd.py plus a fused conv1d-to-SSD-to-norm mixer path with in-place backward buffers; (3) 128-bit vectorized fused Triton ReLU^2 for routed and shared MoE experts (bitwise torch.equal); (4) multi-tensor Hopper AdamWBF16 Triton launches (up to 256 tensors/launch, bitwise torch.equal); (5) coalesced pipelined EP replicated-parameter gradient all-reduce buckets plus default-on Nemotron-H shared-expert side-stream overlap with DeepEP dispatch; and (6) ROI-ordered tiered selective gradient checkpointing (HALO_NEMOTRON_SELECTIVE_GC, default on; =0 restores full checkpointing) on single-bin packed non-CP/non-PP chunked offline GRPO (<=56,320 config tokens, <=52 layers, hidden_size <=2,688, CUDA VRAM >=75 GiB) gated per step by a rank-uniform world-MAX real packed token count (<=5,632 skips all 52 layers; 5,633-6,656 skips 45 layers keeping 7 MoE blocks checkpointed; 6,657-8,192 skips 29 attention+Mamba-2 layers keeping all 23 MoE blocks checkpointed; >8,192 keeps full checkpointing). Official 3-repeat compare.py run on 8x NVIDIA H100 (nemotron-3.5-lightning-offline-grpo-ep8, seq 6k batch 8, measured commit f51af5e2 vs f954f04c) achieves 4.8183x (+381.83%, 4.46 to 21.5 samples/s/GPU; medians 4.4647 to 21.5122 samples/s/GPU, 1,791.8 to 371.9 ms/step) at 55.62 GiB peak allocated VRAM (44.12 base; 44.1 to 55.6 GiB rounded; 69.13 GiB max reserved on 80 GB H100) with all 4 checks passing (finite_loss, batch_digests, step1_loss, loss_mean)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,22 +72,22 @@ result:
   unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 4.47
-  value: 19.9
+  baseline: 4.46
+  value: 21.5
   conditions: 'reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps,
     one discarded warm-up launch per side per point, 3 interleaved repeats per side, base f954f04cc568610049f7ce008da531ad5d620661,
-    gain 4.4589 (+345.89%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    gain 4.8183 (+381.83%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
     as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
-    allocated GiB, base/head: seq 6k, batch 8 44.1/46.8. Median seconds from launch to the end of step 1, base/head: seq 6k,
-    batch 8 61.8/62.6. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 69.4/64.5.
+    allocated GiB, base/head: seq 6k, batch 8 44.1/55.6. Median seconds from launch to the end of step 1, base/head: seq 6k,
+    batch 8 63.3/63.4. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 71.0/65.1.
     Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 6k, batch 8 0.5
     (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
     held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k, batch
     8 378/378, as the first base repeat.'
   points:
   - label: seq 6k, batch 8
-    baseline: 4.47
-    value: 19.9
+    baseline: 4.46
+    value: 21.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -166,6 +166,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_result.json"
+  - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_b81800b1_result.json"
   - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_6b3bc948_result.json"
   - "competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h200_result.json"
   - "competition/artifacts/nemotron-3.5-lightning-sft-lora-ep8_h200_result.json"
@@ -176,44 +177,54 @@ agents:
   - {name: "Antigravity", model: "Gemini 4 Carbon"}
 notes: >-
   MAIN RESULT (8x NVIDIA H100): section 3 holds the verbatim compare.py report block from the unmodified 3-repeat run
-  of nemotron-3.5-lightning-offline-grpo-ep8 at measured commit b81800b19d5e4fca932de234999a352ddab04f49 against base
-  f954f04cc568610049f7ce008da531ad5d620661 on 8x NVIDIA H100 80GB HBM3 (halo:hopper-1.3.0; wall_seconds=1509.7,
-  launch_seconds=1494.7, launches=8, kit_modified=false, head_changed_during_run=false, gain 4.4589x / +345.89%, all 4
+  of nemotron-3.5-lightning-offline-grpo-ep8 at measured commit f51af5e2c96aab17d5e703e7984ec432734e0591 against base
+  f954f04cc568610049f7ce008da531ad5d620661 on 8x NVIDIA H100 80GB HBM3 (halo:hopper-1.3.0; wall_seconds=1511.0,
+  launch_seconds=1487.7, launches=8, kit_modified=false, head_changed_during_run=false, gain 4.8183x / +381.83%, all 4
   checks passing: finite_loss, batch_digests, step1_loss, loss_mean). Per-repeat steady rates (samples/s/GPU): base
-  [4.4635, 4.4657, 4.4664] (median 4.4657; 1,791.4 ms/step), head [19.7478, 19.9159, 19.9121] (median 19.9121; 401.8
+  [4.4643, 4.4660, 4.4647] (median 4.4647; 1,791.8 ms/step), head [21.5193, 21.5122, 21.5085] (median 21.5122; 371.9
   ms/step). Loss checks: step1_loss -0.120644 (all 3 base) vs -0.120627 (all 3 head, 0.0139% vs 1.00% band; step1_gn
-  0.5297 vs 0.5310); loss_mean base -0.159524 vs head -0.159108 (abs 0.000416 vs allowed 0.003533, 8.5x inside band).
-  Peak memory base/head: allocated 44.14/46.78 GiB (+2.64 GiB vs base; +10.93 GiB vs C8-off 35.85 GiB), reserved median
-  56.81/62.74 GiB (max 57.26/62.77 GiB, leaving 16.3 GiB headroom on 80 GB H100). One warm 6144x8 launch takes about
-  1.9 min on head (111.3 to 112.8 s) and about 4.1 min on base (248.1 to 248.7 s) on cached model and data; cold
-  download was not timed, and run.minutes (4) is an estimate.
-  MEASURED COMMIT VS TIP: the measured commit is b81800b19d5e4fca932de234999a352ddab04f49; the submission commit on top
+  0.5296 vs 0.5310); loss_mean base -0.157845 vs head -0.160207 (abs 0.002361 vs allowed 0.005451, 2.3x inside band).
+  Peak memory base/head: allocated 44.12/55.62 GiB (+11.50 GiB vs base; +19.77 GiB vs full-GC 6b3bc948 35.85 GiB),
+  reserved median 56.09/68.88 GiB (max 57.02/69.13 GiB, leaving 10.0 GiB headroom on 80 GB H100). One warm 6144x8
+  launch takes about 1.8 min on head (108.4 to 109.1 s) and about 4.2 min on base (249.6 to 250.6 s) on cached model
+  and data; cold download was not timed, and run.minutes (4) is an estimate.
+  MEASURED COMMIT VS TIP: the measured commit is f51af5e2c96aab17d5e703e7984ec432734e0591; the submission commit on top
   updates only competition/ manifest, SUBMISSION.md, and archived result JSONs (zero code or test changes).
-  DIFFERENCE FROM BASE (SELECTIVE MOE GRADIENT CHECKPOINTING): under gradient_checkpointing: true, base recomputes all
-  52 Nemotron-H layers during backward. On this submission, NemotronHModel.forward (halo/models/families/nemotron_h.py)
-  skips checkpoint recompute on all 23 Nemotron-H MoE layers while keeping all 23 Mamba-2 and 6 attention layers
-  checkpointed. Arming requires two conditions: (1) halo/entrypoints/script.py arms only single-bin packed non-CP/non-PP
-  chunked OfflineGRPOTrainer rows (use_peft false, HALO_OFFLINE_GRPO_PACK on, per_device_train_batch_size > 1,
-  document-isolating attention, bounded prompt and completion lengths with batch*(max_prompt+max_completion) <= 56,320
-  matching OfflineGRPOTrainer._MAX_SINGLE_PACKED_OFFLINE_TOKENS) and disarms if the trainer does not run single-bin
-  packed micro-batches; and (2) each forward runs a 1-element world-MAX int64 all-reduce of the actual packed token
-  count and skips MoE recompute only when global_max_tokens <= 7,168 (_SELECTIVE_GC_MAX_REAL_TOKENS). All SFT, LoRA,
-  CP/PP, multi-bin (>56,320 config tokens), non-packed, and denser packed steps (>7,168 real tokens) stay on stock full
-  checkpointing across all ranks. Memory cost: on 8x H100 80GB HBM3 at 6144x8 (worst real packed step T=6,503, 90.7% of
-  the 7,168 cap), peak allocated rises from 35.85 GiB (6b3bc948, MoE checkpointed) to 46.78 GiB (+10.93 GiB; +2.64 GiB
-  above base 44.14 GiB) and max reserved rises from 45.82 to 62.77 GiB (+16.95 GiB; 16.3 GiB free on 80 GB H100).
-  Measured marginal cost across T=3,928..6,503 on 1x H100 is 3.32 MiB/token across 23 MoE layers, putting the 7,168 cap
-  at ~48.9 GiB allocated and ~65 GiB reserved (~14 GiB headroom), while any denser step (>7,168 tokens) pays 0.00 GiB
-  extra memory. Switch: HALO_NEMOTRON_SELECTIVE_GC defaults to 1; setting HALO_NEMOTRON_SELECTIVE_GC=0 restores full
-  checkpointing on all 52 layers with zero collectives (verified bit-exact in CPU tests). Bitwise torch.equal on loss
-  and 378/378 grads (0.0 max diff) and 0.0 GiB drift across 10 steps were verified on 1x H100; on 8x H100 6144x8 it
-  cut step time by 37.9 ms (439.7 to 401.8 ms/step, 4.0580x to 4.4589x) with identical step1_loss (-0.120627).
-  SUPERSEDED AND EARLIER RUNS: (1) earlier 8x H100 3-repeat offline GRPO run at 6b3bc948 with all 52 layers checkpointed
-  (4.0580x / +305.80%, 4.48 to 18.2 samples/s/GPU, medians 4.4835 to 18.1939, 44.13 to 35.85 GiB alloc, 58.92 to 45.82
-  GiB max res, archived in competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_6b3bc948_result.json) is
-  SUPERSEDED; (2) earlier 8x H200 3-repeat offline GRPO run at 813ad23d (3.7467x / +274.67%, 4.99 to 18.7 samples/s/GPU,
+  DIFFERENCE FROM BASE (TIERED SELECTIVE GRADIENT CHECKPOINTING): under gradient_checkpointing: true, base recomputes
+  all 52 Nemotron-H layers during backward. On this submission, NemotronHModel.forward (halo/models/families/nemotron_h.py)
+  skips checkpoint recompute in ROI order (full_attention -> linear_attention -> moe) under three guards: (1)
+  halo/entrypoints/script.py arms only single-bin packed non-CP/non-PP chunked OfflineGRPOTrainer rows (use_peft false,
+  HALO_OFFLINE_GRPO_PACK on, per_device_train_batch_size > 1, document-isolating attention, bounded prompt and
+  completion lengths with batch*(max_prompt+max_completion) <= 56,320 matching
+  OfflineGRPOTrainer._MAX_SINGLE_PACKED_OFFLINE_TOKENS) and disarms if the trainer does not run single-bin packed
+  micro-batches; (2) geometry and device guards require <= 52 layers, hidden_size <= 2,688, and CUDA VRAM >= 75 GiB
+  (larger models such as 88-layer Super-120B and smaller GPUs send an above-cap sentinel so every rank stays in lockstep
+  on full checkpointing); and (3) each forward runs a 1-element world-MAX int64 all-reduce of the actual packed token
+  count and selects one of four tiers: <= 5,632 tokens skips all 52 layers (6 attention, 23 Mamba-2, 23 MoE; 93 of 100
+  steps on 6144x8), 5,633-6,656 tokens skips 45 layers (6 attention, 23 Mamba-2, tail 16 MoE, keeping the first 7 MoE
+  layers checkpointed; 7 of 100 steps on 6144x8), 6,657-8,192 tokens skips 29 layers (6 attention, 23 Mamba-2, keeping
+  all 23 MoE layers checkpointed), and > 8,192 tokens keeps full checkpointing on all 52 layers. All SFT, LoRA, CP/PP,
+  multi-bin (>56,320 config tokens), non-packed, larger-model, smaller-GPU, and > 8,192-token steps stay on full
+  checkpointing (0.00 GiB extra memory). Memory cost: on 8x H100 80GB HBM3 at 6144x8 (worst real packed step T=6,503),
+  peak allocated rises from 35.85 GiB (6b3bc948, all 52 layers checkpointed) to 55.62 GiB (+19.77 GiB; +11.50 GiB above
+  base 44.12 GiB) and max reserved rises from 45.82 to 69.13 GiB (+23.31 GiB; 10.0 GiB free on 80 GB H100). On a 1x
+  H200 52-layer test capped to 85.0 GiB (2.7 GiB stricter than 8x H100 headroom), the 20-step non-monotonic GRPO
+  schedule and dense hidden steps at T=7,168 (est 40.51 GiB 8x alloc), T=8,192 (est 42.70 GiB), and T=12,288 (est 35.73
+  GiB) all ran with 0 allocator retries and 0 OOMs. Switch: HALO_NEMOTRON_SELECTIVE_GC defaults to 1; setting
+  HALO_NEMOTRON_SELECTIVE_GC=0 restores full checkpointing on all 52 layers with zero collectives (verified bit-exact
+  in CPU tests). Bitwise torch.equal on loss and all 378/378 parameter grads (0.0 max diff) was verified for all-52-layer
+  skipping on 1x H200; on 8x H100 6144x8 tiered selective GC cut step time by 67.8 ms vs full-GC 6b3bc948 (439.7 to
+  371.9 ms/step, 4.0580x to 4.8183x) and by 29.9 ms vs MoE-only b81800b1 (401.8 to 371.9 ms/step, 4.4589x to 4.8183x)
+  with bit-identical step1_loss (-0.120627).
+  SUPERSEDED AND EARLIER RUNS: (1) earlier 8x H100 3-repeat offline GRPO run at b81800b1 with MoE-only selective GC
+  (4.4589x / +345.89%, 4.47 to 19.9 samples/s/GPU, medians 4.4657 to 19.9121, 44.14 to 46.78 GiB alloc, 57.26 to 62.77
+  GiB max res, archived in competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_b81800b1_result.json) is
+  SUPERSEDED; (2) earlier 8x H100 3-repeat offline GRPO run at 6b3bc948 with all 52 layers checkpointed (4.0580x /
+  +305.80%, 4.48 to 18.2 samples/s/GPU, medians 4.4835 to 18.1939, 44.13 to 35.85 GiB alloc, 58.92 to 45.82 GiB max
+  res, archived in competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h100_6b3bc948_result.json) is
+  SUPERSEDED; (3) earlier 8x H200 3-repeat offline GRPO run at 813ad23d (3.7467x / +274.67%, 4.99 to 18.7 samples/s/GPU,
   strict SAC on, archived in competition/artifacts/nemotron-3.5-lightning-offline-grpo-ep8_h200_result.json) is
-  SUPERSEDED; and (3) full 11-point SFT rows are not measured on this tip (earlier 11-point 3-repeat SFT LoRA sweep at
+  SUPERSEDED; and (4) full 11-point SFT rows are not measured on this tip (earlier 11-point 3-repeat SFT LoRA sweep at
   dd167d74 scored 1.4776x / +47.76%, archived in
   competition/artifacts/nemotron-3.5-lightning-sft-lora-ep8_h200_result.json).
   SENSITIVE PATHS: across f954f04c..HEAD, exactly 5 paths listed in .github/sensitive-paths are modified:
@@ -222,7 +233,7 @@ notes: >-
   halo/distributed/expert_parallel/moe_layer/layer.py (bucket registration + side-stream input record_stream + family
   default hook), halo/distributed/expert_parallel/moe_layer/grad_sync.py (coalesced EP replicated-param gradient sync
   buckets + cross-stream flush barrier), and halo/distributed/expert_parallel/families/nemotron_h.py (default-on
-  shared-expert DeepEP overlap on multi-rank Nemotron-H EP). Selective MoE GC touches only non-sensitive files
+  shared-expert DeepEP overlap on multi-rank Nemotron-H EP). Tiered selective GC touches only non-sensitive files
   (halo/entrypoints/script.py and halo/models/families/nemotron_h.py). halo/kernels/head_logprobs.py is untouched.
   DISCLOSED PRECISION & VERIFICATION: (1) Mamba-2 SSD kernels (halo/kernels/mamba2_ssd.py) run raw C@B^T in native input
   dtype, use split-dot BF16 off-block / TF32 intra-chunk contractions (OFF_PREC=1, INTRA_PREC=3) with fp32 accumulation
@@ -235,13 +246,13 @@ notes: >-
   test_family_packing_isolation --family nemotron_h --attn flash_attention_3 7/7 with 0.000e+00 drift/vs-alone/vs-sdpa).
   Offline ptxas verifies 0 register spills and SMEM under hardware limits across all 14 kernels + 5 extra specs on
   sm_90 (max 114,688 B), sm_100 (max 102,416 B), sm_103 (max 102,416 B), and sm_120 (max 73,728 B <= 101,376 B); live
-  Blackwell runtime on b81800b1 has not been re-run (earlier dd167d74 passed 22/22 on B300 SM103 and 3/3 on RTX PRO 6000
+  Blackwell runtime on f51af5e2 has not been re-run (earlier dd167d74 passed 22/22 on B300 SM103 and 3/3 on RTX PRO 6000
   SM120). (2) Fused 128-bit v4.b32 Triton ReLU^2 (halo/kernels/nemotron_relu2.py) is bitwise torch.equal across 5/5
   shapes on H200 with 0 spills on sm_90/100/103/120. (3) Multi-tensor Hopper AdamWBF16 (up to 256 tensors/launch) is
   bitwise torch.equal across 4/4 modes; coalesced EP grad sync + shared-expert overlap is bitwise torch.equal across 5/5
   H200 steps. TRIED AND DROPPED: head log-probs fusion (14.41 ms = 3.36% of 8x H200 step; untouched), all-BF16 SSD (16k
   dA error 5.78x base vs fp64 + SM90 spills; reverted), and strict SAC (nemotron_h_sac.py; removed).
-limitations: "Scoped to Nemotron-H on CUDA bf16/fp16 (fp32 Mamba scans stay on the eager per-group path and log once on rank 0), Hopper FlashAttention-3 packed micro-batch scoring for chunked multi-row non-CP/non-PP offline GRPO on packable families (capped to <=56,320 max tokens single bin or <=32,768 tokens/bin; other rows and SFT collation/attention are unchanged), multi-rank Nemotron-H EP shared-expert overlap (other EP families keep their existing default), and bounded selective MoE gradient checkpointing on single-bin packed offline GRPO (<=56,320 config tokens and <=7,168 rank-uniform real packed tokens per forward; disable with HALO_NEMOTRON_SELECTIVE_GC=0)."
+limitations: "Scoped to Nemotron-H on CUDA bf16/fp16 (fp32 Mamba scans stay on the eager per-group path and log once on rank 0), Hopper FlashAttention-3 packed micro-batch scoring for chunked multi-row non-CP/non-PP offline GRPO on packable families (capped to <=56,320 max tokens single bin or <=32,768 tokens/bin; other rows and SFT collation/attention are unchanged), multi-rank Nemotron-H EP shared-expert overlap (other EP families keep their existing default), and tiered selective gradient checkpointing on single-bin packed offline GRPO (<=56,320 config tokens, <=52 layers, hidden_size <=2,688, CUDA VRAM >=75 GiB, tiered real-token ceilings 5,632 / 6,656 / 8,192; disable with HALO_NEMOTRON_SELECTIVE_GC=0)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
