@@ -6,8 +6,7 @@ static inline bool buf_eq_lit(const U8Buf *b, const char *lit) {
     return b->len == n && (n == 0 || memcmp(b->data, lit, n) == 0);
 }
 
-/* Parse tokenizer.json directly; verifies model BPE fields and added_tokens flags inline without Python json.loads. */
-HALO_EXPORT void *bpe_create(
+static void *bpe_create_impl(
     const char *json_str,
     size_t json_len,
     const uint8_t *uclass_table,
@@ -16,7 +15,8 @@ HALO_EXPORT void *bpe_create(
     int regex_kind,
     int is_byte_level,
     int needs_nfc,
-    int num_threads
+    int num_threads,
+    bool allow_fast_merges_tail
 ) {
     ensure_byte_level_inv();
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
@@ -38,7 +38,7 @@ HALO_EXPORT void *bpe_create(
     if (cur.pos >= cur.len || cur.s[cur.pos++] != '{') { bpe_destroy(m); return NULL; }
 
     size_t merges_pos = 0, merges_end = 0;
-    bool has_merges = false, has_vocab = false, is_bpe = false, has_unk_token = false;
+    bool has_merges = false, has_vocab = false, is_bpe = false, has_unk_token = false, used_fast_merges_tail = false;
     U8Buf key = {0}, val = {0}, dec_a = {0}, unk_str = {0};
 
     bool ok = true;
@@ -175,8 +175,34 @@ HALO_EXPORT void *bpe_create(
                 } else if (buf_eq_lit(&mk, "merges")) {
                     merges_pos = cur.pos;
                     has_merges = true;
-                    if (!jc_skip_value(&cur)) ok = false;
-                    merges_end = cur.pos;
+                    /* Fast path: merges is normally the final field of model & root (ends with ] } }).
+                       Verified in bpe_parse_merges_parallel (any inner ']' fails and retries strictly). */
+                    bool jumped = false;
+                    if (allow_fast_merges_tail) {
+                        size_t tail = cur.len;
+                        while (tail > cur.pos && (cur.s[tail - 1] == ' ' || cur.s[tail - 1] == '\n' ||
+                                                  cur.s[tail - 1] == '\r' || cur.s[tail - 1] == '\t')) --tail;
+                        if (tail > cur.pos + 2 && cur.s[tail - 1] == '}') {
+                            --tail;
+                            while (tail > cur.pos && (cur.s[tail - 1] == ' ' || cur.s[tail - 1] == '\n' ||
+                                                      cur.s[tail - 1] == '\r' || cur.s[tail - 1] == '\t')) --tail;
+                            if (tail > cur.pos + 1 && cur.s[tail - 1] == '}') {
+                                --tail;
+                                while (tail > cur.pos && (cur.s[tail - 1] == ' ' || cur.s[tail - 1] == '\n' ||
+                                                          cur.s[tail - 1] == '\r' || cur.s[tail - 1] == '\t')) --tail;
+                                if (tail > cur.pos && cur.s[tail - 1] == ']') {
+                                    merges_end = tail;
+                                    cur.pos = tail;
+                                    used_fast_merges_tail = true;
+                                    jumped = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!jumped) {
+                        if (!jc_skip_value(&cur)) ok = false;
+                        merges_end = cur.pos;
+                    }
                 } else {
                     if (!jc_skip_value(&cur)) ok = false;
                 }
@@ -260,16 +286,21 @@ HALO_EXPORT void *bpe_create(
         }
     }
 
-    if (!bpe_parse_merges_parallel(m, json_str, merges_pos, merges_end, num_threads)) goto fail;
+    if (!bpe_parse_merges_parallel(m, json_str, merges_pos, merges_end, num_threads)) {
+        if (used_fast_merges_tail) {
+            u8_free(&key); u8_free(&val); u8_free(&dec_a); u8_free(&unk_str);
+            bpe_destroy(m);
+            return bpe_create_impl(
+                json_str, json_len, uclass_table, nfc_detail_blob, nfc_detail_len,
+                regex_kind, is_byte_level, needs_nfc, num_threads, false
+            );
+        }
+        goto fail;
+    }
 
-    if (m->is_byte_level) {
-        if (m->ignore_merges) {
-            for (size_t i = 0; i < m->vocab.cap; ++i) {
-                if (m->vocab.slots[i].hash32 != 0) m->vocab.slots[i].len_flags |= CANONICAL_BIT;
-            }
-        } else {
-            int32_t nt = num_threads < 1 ? 1 : (num_threads > 16 ? 16 : num_threads);
-            bpe_mark_canonical_parallel(m, nt);
+    if (m->is_byte_level && m->ignore_merges) {
+        for (size_t i = 0; i < m->vocab.cap; ++i) {
+            if (m->vocab.slots[i].hash32 != 0) m->vocab.slots[i].len_flags |= (CANONICAL_BIT | CANONICAL_KNOWN_BIT);
         }
     }
 
@@ -279,5 +310,29 @@ HALO_EXPORT void *bpe_create(
 fail:
     u8_free(&key); u8_free(&val); u8_free(&dec_a); u8_free(&unk_str);
     bpe_destroy(m);
+    if (used_fast_merges_tail) {
+        return bpe_create_impl(
+            json_str, json_len, uclass_table, nfc_detail_blob, nfc_detail_len,
+            regex_kind, is_byte_level, needs_nfc, num_threads, false
+        );
+    }
     return NULL;
+}
+
+/* Parse tokenizer.json directly; verifies model BPE fields and added_tokens flags inline without Python json.loads. */
+HALO_EXPORT void *bpe_create(
+    const char *json_str,
+    size_t json_len,
+    const uint8_t *uclass_table,
+    const uint8_t *nfc_detail_blob,
+    size_t nfc_detail_len,
+    int regex_kind,
+    int is_byte_level,
+    int needs_nfc,
+    int num_threads
+) {
+    return bpe_create_impl(
+        json_str, json_len, uclass_table, nfc_detail_blob, nfc_detail_len,
+        regex_kind, is_byte_level, needs_nfc, num_threads, true
+    );
 }

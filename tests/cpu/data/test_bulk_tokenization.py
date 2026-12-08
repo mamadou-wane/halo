@@ -1637,5 +1637,68 @@ def test_parallel_save_artifact_loads_identically_via_load_from_disk_and_trainin
     assert auto_dd["train"].data.table.equals(ref_loaded.data.table)
 
 
+def test_fast_merges_tail_fallback_and_swar_ascii_edges():
+    """Verify fast-merges-tail safely falls back when a trailing sibling ends with ']}}', lazy canonicalization
+    rejects non-canonical vocab entries, and the SWAR 8-byte ASCII scanner matches HF across lengths 1..20."""
+    import ctypes  # noqa: PLC0415
+
+    lib = get_native_bpe_lib()
+    assert lib is not None
+
+    # Build a valid synthetic cl100k byte-level BPE tokenizer, inject a non-canonical vocab entry ("xyz" with no merges),
+    # and append a trailing sibling object ending with "]}}" so the fast-tail check triggers and falls back cleanly.
+    base_tok = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+    raw_obj = json.loads(base_tok.backend_tokenizer.to_str())
+    raw_obj["model"]["vocab"]["xyz"] = len(raw_obj["model"]["vocab"]) + 100
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_str(json.dumps(raw_obj)),
+        eos_token=base_tok.eos_token,
+    )
+
+    reordered = {k: v for k, v in raw_obj.items() if k != "model"}
+    reordered["model"] = raw_obj["model"]
+    reordered["trailing_obj"] = {"items": [1, 2, 3]}
+    tricky = json.dumps(reordered).encode("utf-8")
+    assert tricky.rstrip().endswith(b"]}}")
+
+    uclass = get_unicode_class_table()
+    nfc = get_nfc_detail_tables()
+    uptr = ctypes.cast(ctypes.c_char_p(uclass), ctypes.c_void_p).value
+    nptr = ctypes.cast(ctypes.c_char_p(nfc), ctypes.c_void_p).value
+    ptr = lib.bpe_create(tricky, len(tricky), uptr, nptr, len(nfc), 1, 1, 1, 2)
+    assert ptr
+    lib.bpe_destroy(ptr)
+
+    # Edge cases for SWAR ASCII scanner (len 1..20, space+letter, bare letter, non-ASCII after ASCII, non-canonical "xyz").
+    samples = [
+        "a",
+        "ab",
+        " ab",
+        " the",
+        " abcdefg",
+        " abcdefgh",
+        " abcdefghi",
+        " abcdefghijklmnopqrst",
+        "abcdefgh",
+        "abcdefghi",
+        " xyz xyz abc ab the do",
+        " abé cdé abcdefgé",
+        " a1 b2 c! d? e's f're",
+    ]
+    ds = Dataset.from_dict({"text": samples})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        tok,
+        text_field="text",
+        max_length=256,
+        truncate=False,
+        append_eos=False,
+        include_attention_mask=False,
+        num_proc=2,
+    )
+    assert got is not None
+    assert got["input_ids"] == [tok.encode(s, add_special_tokens=False) for s in samples]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

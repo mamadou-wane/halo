@@ -63,7 +63,8 @@ void run_parallel(int32_t nthreads, WorkerFn fn, void *ctx);
 #define REGEX_GPT2 4
 
 #define CANONICAL_BIT 0x80000000u
-#define LEN_MASK 0x7FFFFFFFu
+#define CANONICAL_KNOWN_BIT 0x40000000u
+#define LEN_MASK 0x3FFFFFFFu
 
 static const uint8_t ASCII_CLASS[128] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
@@ -306,20 +307,6 @@ static inline int32_t vocab_find(const VocabMap *v, const uint8_t *data, uint32_
     return -1;
 }
 
-static inline int32_t vocab_find_direct(const VocabMap *v, const uint8_t *data, uint32_t len, uint64_t h) {
-    uint32_t t = tag32(h);
-    size_t pos = h & v->mask;
-    uint32_t want = len | CANONICAL_BIT;
-    while (v->slots[pos].hash32 != 0) {
-        if (v->slots[pos].hash32 == t && v->slots[pos].len_flags == want &&
-            bytes_eq(v->arena.data + v->slots[pos].offset, data, len)) {
-            return v->slots[pos].id;
-        }
-        pos = (pos + 1) & v->mask;
-    }
-    return -1;
-}
-
 /* Flat read-only hash map: (id_a << 32 | id_b) -> (rank, merged_id). */
 typedef struct {
     uint64_t key;
@@ -366,8 +353,8 @@ typedef struct {
     size_t heap_cap;
 } HeapScratch;
 
-/* Thread-local L2-resident 1-way direct-mapped caches (1+2-token branchless emit; 320 KB/core). */
-#define FC_BITS 13u
+/* Thread-local L2/L3-resident 1-way direct-mapped caches (1+2-token branchless emit). */
+#define FC_BITS 16u
 #define FC_SLOTS (1u << FC_BITS)
 #define FC_MAX_ID 0x00FFFFFFu
 
@@ -377,7 +364,7 @@ typedef struct {
     int32_t id1;      /* -1 for 1-token piece, >= 0 for 2-token piece */
 } FastPieceSlot;
 
-#define FLC_BITS 12u
+#define FLC_BITS 15u
 #define FLC_SLOTS (1u << FLC_BITS)
 
 typedef struct {
@@ -387,7 +374,7 @@ typedef struct {
     int32_t id1;      /* -1 for 1-token piece, >= 0 for 2-token piece */
 } FastLongSlot;
 
-#define WC_SLOTS 4096u
+#define WC_SLOTS 16384u
 #define WC_MASK (WC_SLOTS - 1u)
 #define WC_MAX_KEY 64u
 #define WC_MAX_ARENA (2u * 1024u * 1024u)
@@ -651,7 +638,7 @@ typedef struct {
 } LazyNfcState;
 
 /* Internal cross-TU functions (hidden visibility when compiled with -fvisibility=hidden). */
-void bpe_mark_canonical_parallel(BpeModel *m, int32_t num_threads);
+int32_t hot_vocab_find_direct(const BpeModel *m, const uint8_t *data, uint32_t len, uint64_t h);
 void bpe_heap_run(const BpeModel *m, HeapScratch *hs);
 void encode_doc_general(
     const BpeModel *m, const uint8_t *s, size_t len, WordCache *cache, I32Buf *out, HeapScratch *hs

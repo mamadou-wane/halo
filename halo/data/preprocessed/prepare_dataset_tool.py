@@ -444,6 +444,11 @@ def _try_fused_parquet_bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
+    if not args.dry_run and not config.is_vlm and int(os.environ.get("WORLD_SIZE", "1") or "1") <= 1:
+        prefetch_native_bpe_lib(
+            config.model_name_or_path if not getattr(config, "trust_remote_code", False) else None,
+            num_proc=getattr(config, "num_proc", None) or available_cpu_count(),
+        )
     state = PartialState()
     if state.num_processes > 1:
         # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
@@ -457,11 +462,6 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    if not args.dry_run and not config.is_vlm:
-        prefetch_native_bpe_lib(
-            config.model_name_or_path if not getattr(config, "trust_remote_code", False) else None,
-            num_proc=getattr(config, "num_proc", None) or available_cpu_count(),
-        )
     if config.pack_sequences:
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
         reject_unpackable_family(

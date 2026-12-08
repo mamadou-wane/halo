@@ -90,15 +90,15 @@ _NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
     ("native_bpe_init_merges.c", "-O1"),
     ("native_bpe_regex_cl100k.c", "-O0"),
     ("native_bpe_regex_nfc.c", "-O0"),
-    ("native_bpe_regex_alt.c", "-O1"),
+    ("native_bpe_regex_alt.c", "-O0"),
     ("native_bpe_hot_piece.c", "-O1"),
     ("native_bpe_hot_worker.c", "-O1"),
-    ("native_bpe_encode_gen.c", "-O1"),
+    ("native_bpe_encode_gen.c", "-O0"),
     ("native_bpe_encode_api.c", "-O0"),
     ("native_bfd_pack.c", "-O1"),
     ("native_parquet_snappy.c", "-O1"),
     ("native_parquet_stream_plan.c", "-O0"),
-    ("native_parquet_stream_exec.c", "-O1"),
+    ("native_parquet_stream_exec.c", "-O0"),
     ("native_fused_pq_bpe.c", "-O1"),
 )
 _NATIVE_SOURCES = tuple(name for name, _ in _NATIVE_SOURCE_SPECS)
@@ -420,7 +420,8 @@ def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool
         ]
         wait_cmds = [f"wait $p{idx} || rc=1" for idx in range(len(c_srcs))]
         qobjs = " ".join(shlex.quote(str(obj)) for obj in objs)
-        link_cmd = f"{qcc} -shared -pthread {qobjs} -o {shlex.quote(str(out_so))}"
+        link_flags = "-shared -pthread -Wl,--build-id=none" if sys.platform.startswith("linux") else "-shared -pthread"
+        link_cmd = f"{qcc} {link_flags} {qobjs} -o {shlex.quote(str(out_so))}"
         # Single sh -c invocation runs all 16 C compiles in parallel in the OS without competing for the Python GIL.
         script = "rc=0; " + "; ".join(compile_cmds) + "; " + "; ".join(wait_cmds) + f"; [ $rc -eq 0 ] && {link_cmd}"
         proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
@@ -539,7 +540,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v7\0")
+        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v8\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")

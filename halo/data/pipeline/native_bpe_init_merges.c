@@ -45,7 +45,8 @@ static void merges_parse_worker(int32_t tid, void *arg) {
 
     while (mcur.pos < mcur.len) {
         jc_skip_ws(&mcur);
-        if (mcur.pos >= mcur.len || mcur.s[mcur.pos] == ']') break;
+        if (mcur.pos >= mcur.len) break;
+        if (mcur.s[mcur.pos] == ']') { part->failed = 1; break; }
         if (mcur.s[mcur.pos] == '[') {
             ++mcur.pos;
             if (!jc_parse_string(&mcur, &tok_a)) { part->failed = 1; break; }

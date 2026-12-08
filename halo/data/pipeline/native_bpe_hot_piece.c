@@ -106,6 +106,40 @@ static void bpe_short_hot(const BpeModel *m, int32_t *syms, size_t *n_ptr) {
     *n_ptr = n;
 }
 
+/* Lazy thread-safe canonical check: verifies vocab slot canonicality on first hit via relaxed atomic bitmask. */
+int32_t hot_vocab_find_direct(const BpeModel *m, const uint8_t *data, uint32_t len, uint64_t h) {
+    const VocabMap *v = &m->vocab;
+    uint32_t t = tag32(h);
+    size_t pos = h & v->mask;
+    while (v->slots[pos].hash32 != 0) {
+        if (v->slots[pos].hash32 == t) {
+            uint32_t lf = __atomic_load_n(&v->slots[pos].len_flags, __ATOMIC_RELAXED);
+            if ((lf & LEN_MASK) == len && bytes_eq(v->arena.data + v->slots[pos].offset, data, len)) {
+                if (__builtin_expect((lf & CANONICAL_KNOWN_BIT) != 0, 1)) {
+                    return (lf & CANONICAL_BIT) ? v->slots[pos].id : -1;
+                }
+                bool is_can = false;
+                if (len == 1) {
+                    is_can = (m->byte_to_id[data[0]] == v->slots[pos].id);
+                } else if (len <= 64) {
+                    int32_t syms[64];
+                    size_t n = len;
+                    for (size_t i = 0; i < len; ++i) syms[i] = m->byte_to_id[data[i]];
+                    bpe_short_hot(m, syms, &n);
+                    is_can = (n == 1 && syms[0] == v->slots[pos].id);
+                } else {
+                    return -1;
+                }
+                uint32_t bits = CANONICAL_KNOWN_BIT | (is_can ? CANONICAL_BIT : 0u);
+                __atomic_fetch_or(&((VocabSlot *)v->slots)[pos].len_flags, bits, __ATOMIC_RELAXED);
+                return is_can ? v->slots[pos].id : -1;
+            }
+        }
+        pos = (pos + 1) & v->mask;
+    }
+    return -1;
+}
+
 void hot_hs_init(HeapScratch *hs) {
     memset(hs, 0, sizeof(*hs));
     i32_reserve(&hs->syms, 512);
@@ -133,7 +167,7 @@ HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
         uint64_t h8 = hash_u64(k8 ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL));
         h8 = h8 ? h8 : 1ULL;
         FastPieceSlot *fs = &tc->fc[fc_slot];
-        int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h8);
+        int32_t direct = hot_vocab_find_direct(m, ptr, (uint32_t)len, h8);
         if (__builtin_expect(direct >= 0, 1)) {
             if ((uint32_t)direct <= FC_MAX_ID) {
                 fs->key8 = k8;
@@ -180,7 +214,7 @@ HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
             return op + 1 + (fl->id1 >= 0);
         }
         uint64_t h = hash_bytes(ptr, len);
-        int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h);
+        int32_t direct = hot_vocab_find_direct(m, ptr, (uint32_t)len, h);
         if (direct >= 0) {
             if ((uint32_t)direct <= FC_MAX_ID) {
                 fl->k0 = k0;
@@ -222,7 +256,7 @@ HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
     uint64_t h = hash_bytes(ptr, len);
     if (len <= WC_MAX_KEY) {
         if (wc_lookup_raw(tc->wc, ptr, (uint32_t)len, h, &op)) return op;
-        int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h);
+        int32_t direct = hot_vocab_find_direct(m, ptr, (uint32_t)len, h);
         if (direct >= 0) {
             wc_store(tc->wc, ptr, (uint32_t)len, h, &direct, 1);
             *op++ = direct;
@@ -238,7 +272,7 @@ HALO_NOINLINE int32_t *hot_emit_byte_level_piece_slow(
         return op;
     }
 
-    int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h);
+    int32_t direct = hot_vocab_find_direct(m, ptr, (uint32_t)len, h);
     if (direct >= 0) {
         *op++ = direct;
         return op;

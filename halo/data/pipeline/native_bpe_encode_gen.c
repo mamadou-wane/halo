@@ -182,7 +182,7 @@ static inline void emit_byte_level_piece(
     }
     uint64_t h = hash_bytes(ptr, len);
     if (len <= WC_MAX_KEY && wc_lookup_buf(cache, ptr, (uint32_t)len, h, out)) return;
-    int32_t direct = vocab_find_direct(&m->vocab, ptr, (uint32_t)len, h);
+    int32_t direct = hot_vocab_find_direct(m, ptr, (uint32_t)len, h);
     if (direct >= 0) {
         if (len <= WC_MAX_KEY) wc_store_buf(cache, ptr, (uint32_t)len, h, &direct, 1);
         i32_push(out, direct);
@@ -319,46 +319,4 @@ void encode_doc_general(
     }
 }
 
-/* Parallel canonical-vocab marker. */
-typedef struct { BpeModel *m; int32_t nt; } MarkCtx;
-
-static void mark_canonical_worker(int32_t tid, void *arg) {
-    MarkCtx *ctx = (MarkCtx *)arg;
-    BpeModel *m = ctx->m;
-    size_t nslots = m->vocab.cap;
-    size_t start = (nslots * (size_t)tid) / (size_t)ctx->nt;
-    size_t end = (nslots * (size_t)(tid + 1)) / (size_t)ctx->nt;
-    HeapScratch hs;
-    hs_init(&hs);
-    for (size_t idx = start; idx < end; ++idx) {
-        VocabSlot *s = &m->vocab.slots[idx];
-        if (s->hash32 == 0) continue;
-        uint32_t len = s->len_flags & LEN_MASK;
-        if (len == 0) continue;
-        if (len == 1) {
-            if (m->byte_to_id[m->vocab.arena.data[s->offset]] == s->id) s->len_flags |= CANONICAL_BIT;
-            continue;
-        }
-        const uint8_t *ptr = m->vocab.arena.data + s->offset;
-        if (len <= 64) {
-            int32_t syms[64];
-            size_t n = len;
-            for (size_t i = 0; i < len; ++i) syms[i] = m->byte_to_id[ptr[i]];
-            bpe_short(m, syms, &n);
-            if (n == 1 && syms[0] == s->id) s->len_flags |= CANONICAL_BIT;
-        } else {
-            i32_reserve(&hs.syms, len);
-            hs.syms.len = len;
-            for (size_t i = 0; i < len; ++i) hs.syms.data[i] = m->byte_to_id[ptr[i]];
-            bpe_heap_run(m, &hs);
-            if (hs.syms.len == 1 && hs.syms.data[0] == s->id) s->len_flags |= CANONICAL_BIT;
-        }
-    }
-    hs_free(&hs);
-}
-
-void bpe_mark_canonical_parallel(BpeModel *m, int32_t num_threads) {
-    MarkCtx mctx = {m, num_threads};
-    run_parallel(num_threads, mark_canonical_worker, &mctx);
-}
 

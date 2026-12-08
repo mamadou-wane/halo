@@ -1,6 +1,25 @@
 /* Hot fused cl100k doc scanner & worker loop (-O1). */
 #include "native_bpe_internal.h"
 
+static inline uint64_t swar_non_ascii_letter_mask(uint64_t w) {
+    uint64_t a = (w & 0x7F7F7F7F7F7F7F7FULL) | 0x2020202020202020ULL;
+    uint64_t is_let = (a + 0x1F1F1F1F1F1F1F1FULL) & ~(a + 0x0505050505050505ULL) & ~w & 0x8080808080808080ULL;
+    return is_let ^ 0x8080808080808080ULL;
+}
+
+static inline int32_t *emit_fc_k8_inline(
+    const BpeModel *m, const uint8_t *ptr, size_t len, const uint8_t *doc_end, uint64_t k, ThreadCaches *tc, int32_t *op
+) {
+    uint32_t slot = fc_index(k, len);
+    const FastPieceSlot *fs = &tc->fc[slot];
+    if (__builtin_expect(fs->key8 == k && (fs->len_id0 >> 24) == (uint32_t)len, 1)) {
+        op[0] = (int32_t)(fs->len_id0 & FC_MAX_ID);
+        op[1] = fs->id1;
+        return op + 1 + (fs->id1 >= 0);
+    }
+    return hot_emit_byte_level_piece_slow(m, ptr, len, doc_end, k, slot, tc, op);
+}
+
 static inline int32_t *emit_byte_level_piece_fast(
     const BpeModel *m, const uint8_t *ptr, size_t len, const uint8_t *doc_end, ThreadCaches *tc, int32_t *op
 ) {
@@ -58,6 +77,44 @@ int bpe_encode_doc_cl100k_fused(
         uint8_t b0 = s[i];
         if (__builtin_expect(b0 < 0x80, 1)) {
             if (b0 == ' ' && i + 1 < len && is_ascii_letter(s[i + 1])) {
+                if (__builtin_expect(i + 8 <= len, 1)) {
+                    uint64_t w;
+                    memcpy(&w, s + i, 8);
+                    uint64_t nl = swar_non_ascii_letter_mask(w) >> 8;
+                    if (__builtin_expect(nl != 0, 1)) {
+                        size_t plen = 1u + (size_t)(__builtin_ctzll(nl) >> 3);
+                        size_t cur = i + plen;
+                        if (__builtin_expect(s[cur] < 0x80, 1)) {
+                            uint64_t k = w & (UINT64_MAX >> (64u - (unsigned)(plen << 3)));
+                            op = emit_fc_k8_inline(m, s + i, plen, s_end, k, tc, op);
+                            i = cur;
+                            continue;
+                        }
+                        int fb = bpe_consume_letters_checked(m, s, len, &cur, do_nfc, &st);
+                        if (fb) return fb;
+                        end = cur;
+                        goto emit_piece;
+                    }
+                    size_t cur = i + 8;
+                    while (cur + 8 <= len) {
+                        uint64_t w2;
+                        memcpy(&w2, s + cur, 8);
+                        uint64_t nl2 = swar_non_ascii_letter_mask(w2);
+                        if (nl2) {
+                            cur += (size_t)(__builtin_ctzll(nl2) >> 3);
+                            goto sp_let_done;
+                        }
+                        cur += 8;
+                    }
+                    while (cur < len && is_ascii_letter(s[cur])) ++cur;
+                sp_let_done:
+                    if (__builtin_expect(cur < len && s[cur] >= 0x80, 0)) {
+                        int fb = bpe_consume_letters_checked(m, s, len, &cur, do_nfc, &st);
+                        if (fb) return fb;
+                    }
+                    end = cur;
+                    goto emit_piece;
+                }
                 size_t cur = i + 2;
                 while (cur < len && is_ascii_letter(s[cur])) ++cur;
                 if (__builtin_expect(cur < len && s[cur] >= 0x80, 0)) {
@@ -68,6 +125,48 @@ int bpe_encode_doc_cl100k_fused(
                 goto emit_piece;
             }
             if (is_ascii_letter(b0)) {
+                if (__builtin_expect(i + 8 <= len, 1)) {
+                    uint64_t w;
+                    memcpy(&w, s + i, 8);
+                    uint64_t nl = swar_non_ascii_letter_mask(w);
+                    if (__builtin_expect(nl != 0, 1)) {
+                        size_t plen = (size_t)(__builtin_ctzll(nl) >> 3);
+                        size_t cur = i + plen;
+                        if (__builtin_expect(s[cur] < 0x80, 1)) {
+                            if (plen >= 2) {
+                                uint64_t k = w & (UINT64_MAX >> (64u - (unsigned)(plen << 3)));
+                                op = emit_fc_k8_inline(m, s + i, plen, s_end, k, tc, op);
+                            } else {
+                                *op++ = m->byte_to_id[b0];
+                            }
+                            i = cur;
+                            continue;
+                        }
+                        int fb = bpe_consume_letters_checked(m, s, len, &cur, do_nfc, &st);
+                        if (fb) return fb;
+                        end = cur;
+                        goto emit_piece;
+                    }
+                    size_t cur = i + 8;
+                    while (cur + 8 <= len) {
+                        uint64_t w2;
+                        memcpy(&w2, s + cur, 8);
+                        uint64_t nl2 = swar_non_ascii_letter_mask(w2);
+                        if (nl2) {
+                            cur += (size_t)(__builtin_ctzll(nl2) >> 3);
+                            goto let_done;
+                        }
+                        cur += 8;
+                    }
+                    while (cur < len && is_ascii_letter(s[cur])) ++cur;
+                let_done:
+                    if (__builtin_expect(cur < len && s[cur] >= 0x80, 0)) {
+                        int fb = bpe_consume_letters_checked(m, s, len, &cur, do_nfc, &st);
+                        if (fb) return fb;
+                    }
+                    end = cur;
+                    goto emit_piece;
+                }
                 size_t cur = i + 1;
                 while (cur < len && is_ascii_letter(s[cur])) ++cur;
                 if (__builtin_expect(cur < len && s[cur] >= 0x80, 0)) {
