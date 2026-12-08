@@ -4,6 +4,7 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+from collections.abc import Callable
 from types import ModuleType
 from typing import NamedTuple
 
@@ -17,6 +18,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.activations import ReLUSquaredActivation
 
+from halo.env import env_flag
 from halo.kernels.mamba2_ssd import (
     fused_grouped_gated_rmsnorm,
     fused_mamba2_chunk_scan,
@@ -34,18 +36,21 @@ from halo.kernels.nemotron_relu2 import (
 )
 from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+# Per-step rank-uniform real packed token ceiling for selective MoE checkpoint skipping. Keeps all 23 MoE layers'
+# retained activations bounded within 80 GB H100 headroom while denser packed steps stay on full checkpointing.
+_SELECTIVE_GC_MAX_REAL_TOKENS = 7168
 # The upstream originals, read here before apply_nemotron_h_patches replaces them.
 UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
 UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
@@ -54,12 +59,58 @@ UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMSNORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_RELU2_FORWARD = ReLUSquaredActivation.forward
 UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
+UPSTREAM_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
 _warned_fallbacks: set[str] = set()
+_logged_selective_gc: set[str] = set()
+_selective_gc_config_enabled: bool = False
+_selective_gc_max_tokens_reducer: Callable[[int, torch.device], int] | None = None
 _POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen_kwargs"
 _FLASH_ATTN_IMPLS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
+
+
+def uses_nemotron_selective_gc() -> bool:
+    """Read per call so tests and A/Bs toggle selective MoE checkpoint skipping without reinstalling patches."""
+    return env_flag("HALO_NEMOTRON_SELECTIVE_GC", True)
+
+
+def set_selective_gc_enabled(enabled: bool) -> None:
+    """Arm or disarm config-gated selective MoE GC; called rank-uniformly from the script lifecycle."""
+    global _selective_gc_config_enabled
+    _selective_gc_config_enabled = bool(enabled)
+
+
+def set_selective_gc_max_tokens_reducer(reducer: Callable[[int, torch.device], int] | None) -> None:
+    """Register the world MAX int64 reducer used to keep the per-step token ceiling rank-uniform across ranks."""
+    global _selective_gc_max_tokens_reducer
+    _selective_gc_max_tokens_reducer = reducer
+
+
+def is_selective_gc_enabled() -> bool:
+    """True when the row config armed selective MoE GC and ``HALO_NEMOTRON_SELECTIVE_GC`` is enabled."""
+    return _selective_gc_config_enabled and uses_nemotron_selective_gc()
+
+
+def _resolve_rank_uniform_max_tokens(local_tokens: int, device: torch.device) -> int | None:
+    """World MAX of ``local_tokens``. Single-rank runs use ``local_tokens`` directly; multi-rank runs call the
+    registered collective reducer and fail safe (``None``, keeping full checkpointing) if none is registered."""
+    if get_global_world_size() <= 1:
+        return local_tokens
+    reducer = _selective_gc_max_tokens_reducer
+    if reducer is None:
+        return None
+    return int(reducer(local_tokens, device))
+
+
+def _select_moe_layers_to_skip_gc(layers) -> list[nn.Module]:
+    return [
+        layer
+        for layer in layers
+        if getattr(layer, "block_type", None) == "moe" and getattr(layer, "gradient_checkpointing", False)
+    ]
+
 
 try:
     from causal_conv1d.causal_conv1d_interface import (
@@ -569,6 +620,89 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patched_model_forward(
+    self,
+    input_ids=None,
+    inputs_embeds=None,
+    position_ids=None,
+    cache=None,
+    use_cache=None,
+    attention_mask=None,
+    **kwargs,
+):
+    skipped_layers: list[nn.Module] = []
+    effective_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
+    if (
+        is_selective_gc_enabled()
+        and self.training
+        and torch.is_grad_enabled()
+        and not in_backward_pass()
+        and cache is None
+        and kwargs.get("past_key_values") is None
+        and not effective_use_cache
+    ):
+        moe_layers = _select_moe_layers_to_skip_gc(self.layers)
+        if moe_layers:
+            token_source = input_ids if input_ids is not None else inputs_embeds
+            if token_source is not None and token_source.ndim >= 2:
+                local_tokens = int(token_source.shape[0] * token_source.shape[1])
+                seq_idx = kwargs.get("seq_idx")
+                cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+                is_packed = torch.is_tensor(seq_idx) or (torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.numel() > 2)
+                # Encode non-packed batches above threshold before the collective so every rank stays in lockstep.
+                effective_tokens = local_tokens if is_packed else _SELECTIVE_GC_MAX_REAL_TOKENS + 1
+                global_max_tokens = _resolve_rank_uniform_max_tokens(effective_tokens, token_source.device)
+                if global_max_tokens is not None and global_max_tokens <= _SELECTIVE_GC_MAX_REAL_TOKENS:
+                    skipped_layers = moe_layers
+                    if is_global_main_process() and "enabled" not in _logged_selective_gc:
+                        _logged_selective_gc.add("enabled")
+                        logger.info(
+                            "Nemotron-H selective MoE GC enabled (packed offline GRPO, max_tokens=%d <= %d): "
+                            "skipping recompute on all %d MoE layers",
+                            global_max_tokens,
+                            _SELECTIVE_GC_MAX_REAL_TOKENS,
+                            len(skipped_layers),
+                        )
+                elif (
+                    global_max_tokens is not None
+                    and is_global_main_process()
+                    and "cap_fallback" not in _logged_selective_gc
+                ):
+                    _logged_selective_gc.add("cap_fallback")
+                    logger.info(
+                        "Nemotron-H selective MoE GC kept full checkpointing (max_tokens=%d > %d)",
+                        global_max_tokens,
+                        _SELECTIVE_GC_MAX_REAL_TOKENS,
+                    )
+    if not skipped_layers:
+        return UPSTREAM_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+    for layer in skipped_layers:
+        layer.gradient_checkpointing = False
+    try:
+        return UPSTREAM_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+    finally:
+        for layer in skipped_layers:
+            layer.gradient_checkpointing = True
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -666,6 +800,11 @@ def apply_nemotron_h_patches() -> None:
         ("self", "hidden_states", "attention_mask", "cache", "kwargs"),
         patch,
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHModel.forward,
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -675,12 +814,13 @@ def apply_nemotron_h_patches() -> None:
     patch_layer_forward(nemotron_modeling.NemotronHRMSNormGated, _patched_rmsnorm_gated_forward)
     patch_layer_forward(ReLUSquaredActivation, _patched_relu2_forward)
     patch_layer_forward(nemotron_modeling.NemotronHAttention, _patched_attention_forward)
+    patch_layer_forward(nemotron_modeling.NemotronHModel, _patched_model_forward)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_model)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA, per-group/document fallback), grouped gated "
-            "RMSNorm, fused ReLU^2, packed varlen memoization, time-step limit, Radio's lambda1, and PEFT's Mamba "
-            "target check to admit out_proj"
+            "RMSNorm, fused ReLU^2, packed varlen memoization, selective MoE GC, time-step limit, Radio's lambda1, "
+            "and PEFT's Mamba target check to admit out_proj"
         )

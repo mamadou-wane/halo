@@ -33,6 +33,7 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    UPSTREAM_MODEL_FORWARD,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
     UPSTREAM_RELU2_FORWARD,
@@ -51,6 +52,7 @@ _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM = nemotron_modeling.NemotronHRMSNormGated
 _RELU2 = ReLUSquaredActivation
 _ATTN = nemotron_modeling.NemotronHAttention
+_MODEL = nemotron_modeling.NemotronHModel
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
@@ -61,6 +63,7 @@ _STOCK_ATTRIBUTES = {
     (_NORM, "forward"): UPSTREAM_RMSNORM_GATED_FORWARD,
     (_RELU2, "forward"): UPSTREAM_RELU2_FORWARD,
     (_ATTN, "forward"): UPSTREAM_ATTENTION_FORWARD,
+    (_MODEL, "forward"): UPSTREAM_MODEL_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }

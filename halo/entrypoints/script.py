@@ -30,19 +30,63 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
+from halo.models.families.nemotron_h import set_selective_gc_enabled, set_selective_gc_max_tokens_reducer
+from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, collective_device
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
 from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# Matches OfflineGRPOTrainer._MAX_SINGLE_PACKED_OFFLINE_TOKENS so selective MoE GC only arms in the single-bin packed
+# offline GRPO regime (covering 6144x8 at 53,248 tokens; multi-bin and unbounded configs stay on full checkpointing).
+_SELECTIVE_GC_MAX_CONFIG_TOKENS = 56320
+_SELECTIVE_GC_UNPACKED_ATTN = frozenset({"eager", "sdpa", "sdpa_flex_sliding"})
+
+
+def allows_nemotron_selective_gc(
+    trainer_cls: type, training_config, model_config, parallelism_config: ParallelismConfig
+) -> bool:
+    """True iff the row config runs single-bin packed non-CP/non-PP chunked offline GRPO within the bounded per-rank
+    token cap. Decided statically from row config; each forward also checks a rank-uniform real token cap."""
+    if trainer_cls.__name__ != "OfflineGRPOTrainer":
+        return False
+    if bool(getattr(model_config, "use_peft", False)):
+        return False
+    if not env_flag("HALO_OFFLINE_GRPO_PACK", True):
+        return False
+    if parallelism_config.is_cp_mode or parallelism_config.is_pp_mode:
+        return False
+    if not bool(getattr(training_config, "use_chunked_grpo_logprobs", False)):
+        return False
+    batch = int(getattr(training_config, "per_device_train_batch_size", 1) or 1)
+    if batch <= 1:
+        return False
+    attn = getattr(model_config, "attn_implementation", None)
+    if attn in _SELECTIVE_GC_UNPACKED_ATTN:
+        return False
+    max_prompt = getattr(training_config, "max_prompt_length", None)
+    max_completion = getattr(training_config, "max_completion_length", None)
+    if not is_bounded_length(max_prompt) or not is_bounded_length(max_completion):
+        return False
+    return batch * (int(max_prompt) + int(max_completion)) <= _SELECTIVE_GC_MAX_CONFIG_TOKENS
+
+
+def _reduce_world_max_tokens(local_tokens: int, _device: torch.device) -> int:
+    """COLLECTIVE over the default group: world MAX of one packed forward's real token count."""
+    if not has_process_group():
+        return local_tokens
+    tensor = torch.tensor(local_tokens, dtype=torch.int64, device=collective_device())
+    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    return int(tensor.item())
 
 
 class EarlyStopExit(SystemExit):
@@ -164,6 +208,9 @@ def init_training_script(
         supports_init_from_scratch=supports_init_from_scratch,
         row_sources=row_sources,
     )
+    selective_gc_allowed = allows_nemotron_selective_gc(trainer_cls, training_config, model_config, parallelism_config)
+    set_selective_gc_enabled(selective_gc_allowed)
+    set_selective_gc_max_tokens_reducer(_reduce_world_max_tokens if selective_gc_allowed else None)
 
     # Before the resume resolves, the run reads its weights from the base.
     context = ScriptContext(parallelism_config, local_rank, None, model_config.model_name_or_path, trainer_cls)
@@ -268,6 +315,14 @@ def run_trainer(
     # Integrations add themselves at the HEAD and would consume `logs` before our callbacks' on_log.
     reorder_integration_callbacks_last(trainer)
     carry_image_refusal_above_adapters(trainer.model)
+    # Disarm selective MoE GC if the constructed trainer fell back off single-bin packed micro-batches.
+    batch_size = getattr(getattr(trainer, "args", None), "per_device_train_batch_size", None)
+    if (
+        not bool(getattr(trainer, "_packs_microbatches", False))
+        or getattr(trainer, "_packed_max_rows_per_bin", None) != batch_size
+    ):
+        set_selective_gc_enabled(False)
+        set_selective_gc_max_tokens_reducer(None)
 
     parallelism_config = context.parallelism_config
     if parallelism_config.is_pp_mode:
@@ -295,7 +350,11 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
-    trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    try:
+        trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    finally:
+        set_selective_gc_enabled(False)
+        set_selective_gc_max_tokens_reducer(None)
 
     trainer.cleanup_ep()
 
