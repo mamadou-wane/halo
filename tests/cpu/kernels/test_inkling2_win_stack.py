@@ -213,5 +213,42 @@ def test_graph_flat_slab_allocation_packs_by_dtype():
     assert all(torch.all(g == 0.0) for g in grads)
 
 
+def test_carbon_wave1_robustness_guards(monkeypatch):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from halo.kernels import inkling2_router as rtr  # noqa: PLC0415
+    from halo.kernels.lowp import frozen_fp8_moe as fp8m  # noqa: PLC0415
+    from halo.models.segment_markers import cached_positions_restart  # noqa: PLC0415
+
+    # I1: sm_120 101 KiB opt-in SMEM selects (32, 2); sm_103 228 KiB selects (64, 3).
+    rtr._router_device_cfg.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _i: SimpleNamespace(shared_memory_per_block_optin=101_376)
+    )
+    assert rtr._router_device_cfg(0) == (32, 2)
+    rtr._router_device_cfg.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _i: SimpleNamespace(shared_memory_per_block_optin=232_448)
+    )
+    assert rtr._router_device_cfg(0) == (64, 3)
+    rtr._router_device_cfg.cache_clear()
+
+    # I2: B200 (178 GiB) is rejected by 220 GiB B300-only threshold; T=0 rejected.
+    fp8m._device_supports_frozen_fp8_moe.cache_clear()
+    monkeypatch.setattr(fp8m, "deepgemm_available", lambda: True)
+    monkeypatch.setattr(fp8m, "verify_deepgemm", lambda: None)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _i: SimpleNamespace(major=10, total_memory=178 << 30)
+    )
+    assert fp8m._device_supports_frozen_fp8_moe(0) is False
+    fp8m._device_supports_frozen_fp8_moe.cache_clear()
+
+    # I5: cached_positions_restart invalidates on in-place .copy_().
+    pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    assert cached_positions_restart(pos) is False
+    pos.copy_(torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]], dtype=torch.long))
+    assert cached_positions_restart(pos) is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

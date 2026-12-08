@@ -3,6 +3,8 @@ Inkling 2 MoE routers on CUDA."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -15,24 +17,41 @@ from halo.kernels.triton_launch import CachedTritonLauncher
 FUSED_ROUTER_ENV = "HALO_INKLING2_FUSED_ROUTER"
 _BM_SMALL = 16
 _BM_LARGE = 64
+_BM_LOW_SMEM = 32
 _LARGE_ROWS_THRESHOLD = 2048
 _BK = 64
 _NUM_STAGES = 3
+_LOW_SMEM_STAGES = 2
+# BM=64, E_PAD=128, BK=64, 3 stages in fp32 needs ~144 KiB SMEM (> 101 KiB sm_120 optin ceiling).
+_HIGH_SMEM_BYTES = 148_000
 _BWD_BLOCK_H = 256
 _MAX_EXPERTS = 256
 _MAX_TOP_K = 16
 _W_CACHE_ATTR = "_halo_router_w_fp32"
 
 
-def _router_fwd_tile(n_rows: int, e_pad: int, bm_override: int | None = None) -> tuple[int, int]:
-    """Choose ``(BM, num_warps)`` so large sequences reuse weights 4x more while staying under Blackwell SMEM."""
+@functools.lru_cache(maxsize=8)
+def _router_device_cfg(device_index: int) -> tuple[int, int]:
+    """Return ``(bm_large, num_stages)`` that fits within the device's opt-in shared-memory ceiling."""
+    props = torch.cuda.get_device_properties(device_index)
+    smem = getattr(props, "shared_memory_per_block_optin", getattr(props, "shared_memory_per_block", 0))
+    if smem >= _HIGH_SMEM_BYTES:
+        return _BM_LARGE, _NUM_STAGES
+    return _BM_LOW_SMEM, _LOW_SMEM_STAGES
+
+
+def _router_fwd_tile(
+    n_rows: int, e_pad: int, device_index: int, bm_override: int | None = None
+) -> tuple[int, int, int]:
+    """Choose ``(BM, num_warps, num_stages)`` so large sequences reuse weights while staying under device SMEM."""
+    bm_large, stages = _router_device_cfg(device_index)
     if bm_override is not None:
-        bm = bm_override
+        bm = min(bm_override, bm_large)
     elif n_rows >= _LARGE_ROWS_THRESHOLD and e_pad <= 128:
-        bm = _BM_LARGE
+        bm = bm_large
     else:
         bm = _BM_SMALL
-    return bm, 8 if bm >= 64 else 4
+    return bm, 8 if bm >= 64 else 4, stages
 
 
 @triton.jit(do_not_specialize=["n_rows", "flat_stride"])
@@ -180,11 +199,12 @@ class _FusedFrozenRouter(torch.autograd.Function):
         denom = torch.empty((n_rows,), device=flat.device, dtype=torch.float32)
 
         if n_rows > 0:
-            bm, warps = _router_fwd_tile(n_rows, e_pad, bm_override)
+            dev_idx = flat.device.index or 0
+            bm, warps, stages = _router_fwd_tile(n_rows, e_pad, dev_idx, bm_override)
             _launch_router_fwd(
-                flat.device.index or 0,
+                dev_idx,
                 (triton.cdiv(n_rows, bm),),
-                (flat.dtype, bias_c.dtype, hidden, num_experts, has_bias, top_k, k_pad, e_pad, bm, warps),
+                (flat.dtype, bias_c.dtype, hidden, num_experts, has_bias, top_k, k_pad, e_pad, bm, warps, stages),
                 (
                     flat,
                     w_fp32,
@@ -206,7 +226,7 @@ class _FusedFrozenRouter(torch.autograd.Function):
                     bm,
                     _BK,
                 ),
-                {"num_warps": warps, "num_stages": _NUM_STAGES},
+                {"num_warps": warps, "num_stages": stages},
             )
         ctx.save_for_backward(topk_idx, topk_scores, denom, w_fp32)
         ctx.meta = (flat.dtype, top_k, k_pad, route_scale)
@@ -280,7 +300,9 @@ def uses_fused_inkling2_router(layer, flat: torch.Tensor) -> bool:
     """True when ``EPInkling2MoELayer`` can run its frozen sigmoid router through the fused ``tf32x3`` kernel."""
     if not env_flag(FUSED_ROUTER_ENV, True):
         return False
-    if not flat.is_cuda or flat.dtype is torch.float64:
+    if type(flat) is not torch.Tensor or not flat.is_cuda or flat.dtype is torch.float64:
+        return False
+    if flat.ndim != 2 or flat.shape[0] == 0:
         return False
     if layer.ep_size != 1 or layer.n_group != 1 or not layer.norm_topk_prob:
         return False
@@ -291,8 +313,16 @@ def uses_fused_inkling2_router(layer, flat: torch.Tensor) -> bool:
     gate = layer.gate
     if gate._forward_hooks or gate._forward_pre_hooks or gate._backward_hooks or gate._backward_pre_hooks:
         return False
+    if getattr(gate, "bias", None) is not None:
+        return False
     weight = getattr(gate, "weight", None)
-    if weight is None or weight.requires_grad or not weight.is_cuda or weight.ndim != 2:
+    if (
+        weight is None
+        or type(weight.data) is not torch.Tensor
+        or weight.requires_grad
+        or not weight.is_cuda
+        or weight.ndim != 2
+    ):
         return False
     num_experts = weight.shape[0]
     if not (1 <= num_experts <= _MAX_EXPERTS and 1 <= layer.top_k <= _MAX_TOP_K and layer.top_k <= num_experts):
@@ -320,7 +350,8 @@ def warm_inkling2_router_kernels(
     w = torch.zeros((num_experts, hidden), device=device, dtype=torch.float32)
     bias = torch.zeros((num_experts,), device=device, dtype=bias_dtype) if bias_dtype is not None else None
     e_pad = max(16, triton.next_power_of_2(num_experts))
-    bms = (_BM_SMALL, _BM_LARGE) if e_pad <= 128 else (_BM_SMALL,)
+    bm_large, _ = _router_device_cfg(device.index or 0)
+    bms = (_BM_SMALL, bm_large) if e_pad <= 128 else (_BM_SMALL,)
     for bm in bms:
         _, weights = _FusedFrozenRouter.apply(flat, w, bias, int(top_k), 1.0, 1e-20, bm)
         torch.autograd.grad(weights.sum(), (flat,))

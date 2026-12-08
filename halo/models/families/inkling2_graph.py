@@ -21,8 +21,9 @@ logger = logging.getLogger(__name__)
 
 INKLING2_CUDA_GRAPH_ENV = "HALO_INKLING2_CUDA_GRAPH"
 MAX_GRAPH_TOKENS = 8192
-# Shapes up to 4096 tokens always capture; 4097..8192 capture when live free VRAM comfortably fits the graph pool.
+# Always verify live free VRAM before graph capture (guards 80-96 GiB GPUs even at <=4096 tokens).
 _BASE_GRAPH_TOKENS = 4096
+_BASE_BYTES_PER_GRAPH_TOKEN = 3 << 20
 _BYTES_PER_GRAPH_TOKEN = 5 << 20
 _GRAPH_VRAM_HEADROOM = 16 << 30
 # Each graph pins a private pool sized to its shape; later shapes and recaptures past this stay eager.
@@ -355,10 +356,11 @@ def _capture_entry(
 ) -> _GraphEntry | None:
     device = prepared.input_ids.device
     tokens = prepared.input_ids.numel()
-    if device.type == "cuda" and tokens > _BASE_GRAPH_TOKENS:
+    if device.type == "cuda":
         torch.cuda.empty_cache()
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        required = tokens * _BYTES_PER_GRAPH_TOKEN + _GRAPH_VRAM_HEADROOM
+        per_token = _BASE_BYTES_PER_GRAPH_TOKEN if tokens <= _BASE_GRAPH_TOKENS else _BYTES_PER_GRAPH_TOKEN
+        required = tokens * per_token + _GRAPH_VRAM_HEADROOM
         if free_bytes < required:
             logger.info(
                 "Skipping Inkling 2 CUDA graph capture for shape=%s restarts=%s: %.1f GiB free < %.1f GiB required",

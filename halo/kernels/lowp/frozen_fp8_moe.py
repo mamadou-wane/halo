@@ -20,7 +20,7 @@ from halo.env import env_flag
 from halo.kernels.fused_glu import _SOFTCAPPED_SWIGLU, GluCombine
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.inkling2_norms import device_placeholder
-from halo.kernels.lowp.deepgemm import _deep_gemm, deepgemm_available, ensure_contiguous_alignment
+from halo.kernels.lowp.deepgemm import _deep_gemm, deepgemm_available, ensure_contiguous_alignment, verify_deepgemm
 from halo.kernels.lowp.deepgemm_cast_triton import (
     GRADIENT_AMAX_FLOOR,
     REFERENCE_AMAX_FLOOR,
@@ -37,8 +37,8 @@ from halo.kernels.triton_launch import CachedTritonLauncher
 logger = logging.getLogger(__name__)
 
 FROZEN_FP8_MOE_ENV = "HALO_INKLING2_FROZEN_FP8_MOE"
-# Only cache ~23 GiB of FP8 expert weights on >=128 GiB GPUs (B200/B300) so 80-96 GiB cards keep full headroom.
-_MIN_TOTAL_VRAM_BYTES = 128 << 30
+# Only cache ~23 GiB of FP8 expert weights on >=220 GiB GPUs (B300) so B200 (178 GiB) & 80-96 GiB cards keep headroom.
+_MIN_TOTAL_VRAM_BYTES = 220 << 30
 _SORT_BLOCK_SLOTS = 256
 _SORT_LANE_BITS = (_SORT_BLOCK_SLOTS - 1).bit_length()
 _SORT_SCAN_TILE = 2048
@@ -55,14 +55,22 @@ def _device_supports_frozen_fp8_moe(device_index: int) -> bool:
     if not deepgemm_available():
         return False
     props = torch.cuda.get_device_properties(device_index)
-    return props.major == 10 and props.total_memory >= _MIN_TOTAL_VRAM_BYTES
+    if not (props.major == 10 and props.total_memory >= _MIN_TOTAL_VRAM_BYTES):
+        return False
+    try:
+        verify_deepgemm()
+    except Exception:
+        return False
+    return True
 
 
 def uses_frozen_fp8_moe(layer, tokens: torch.Tensor) -> bool:
     """True when ``layer`` can run its frozen softcapped-SwiGLU experts on the sync-free DeepGEMM FP8 path."""
     if not env_flag(FROZEN_FP8_MOE_ENV, True):
         return False
-    if not tokens.is_cuda or tokens.dtype is not torch.bfloat16:
+    if type(tokens) is not torch.Tensor or not tokens.is_cuda or tokens.dtype is not torch.bfloat16:
+        return False
+    if tokens.ndim != 2 or tokens.shape[0] == 0:
         return False
     if layer.ep_size != 1 or not layer._use_grouped_mm or not layer._stores_fused_glu:
         return False
@@ -74,7 +82,11 @@ def uses_frozen_fp8_moe(layer, tokens: torch.Tensor) -> bool:
     w_dn = getattr(layer, "down_proj", None)
     if w_gu is None or w_dn is None or w_gu.requires_grad or w_dn.requires_grad:
         return False
-    if not (w_gu.is_cuda and w_dn.is_cuda):
+    if type(w_gu.data) is not torch.Tensor or type(w_dn.data) is not torch.Tensor:
+        return False
+    if not (w_gu.is_cuda and w_dn.is_cuda and w_gu.dtype is torch.bfloat16 and w_dn.dtype is torch.bfloat16):
+        return False
+    if w_gu.ndim != 3 or w_dn.ndim != 3:
         return False
     combine = getattr(layer, "_fused_glu_mul", None)
     if not isinstance(combine, GluCombine) or combine.activation != _SOFTCAPPED_SWIGLU:

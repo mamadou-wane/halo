@@ -232,11 +232,13 @@ def positions_restart(position_ids: torch.Tensor) -> bool:
 
 
 def cached_positions_restart(position_ids: torch.Tensor) -> bool:
-    """``positions_restart(position_ids)``, cached on the tensor so layers after the first do not sync again."""
-    restarts = getattr(position_ids, _POSITIONS_RESTART_ATTR, None)
-    if restarts is None:
-        restarts = positions_restart(position_ids)
-        setattr(position_ids, _POSITIONS_RESTART_ATTR, restarts)
+    """``positions_restart(position_ids)``, cached per tensor version so layers after the first do not sync again."""
+    version = position_ids._version
+    cached = getattr(position_ids, _POSITIONS_RESTART_ATTR, None)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    restarts = positions_restart(position_ids)
+    setattr(position_ids, _POSITIONS_RESTART_ATTR, (version, restarts))
     return restarts
 
 

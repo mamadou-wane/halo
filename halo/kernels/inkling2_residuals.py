@@ -24,7 +24,6 @@ _MAX_K = 16
 _MIX_BLOCK = 512
 _MIX_ROWS = 4
 _MIX_NORM_SINGLE_MAX = 4096
-_MIX_NORM_LOOP_BD = 1024
 
 
 def _col_block(hidden: int) -> int:
@@ -709,79 +708,8 @@ def _message_mix_rmsnorm_single_bwd_kernel(
     tl.store(dml_ptr + out_off, (dmix * msg * (1.0 - m * m)).to(dml_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
-def _message_mix_rmsnorm_loop_fwd_kernel(
-    h_ptr, msg_ptr, fl_ptr, ml_ptr, w_ptr, out_ptr, r_ptr,
-    n_rows, width, h_stride, m_stride, fl_stride, ml_stride, eps, BD: tl.constexpr,
-):  # fmt: skip
-    row = tl.program_id(0).to(tl.int64)
-    acc = tl.zeros((BD,), dtype=tl.float32)
-    for start in range(0, width, BD):
-        cols = start + tl.arange(0, BD)
-        mask = cols < width
-        h = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        msg = tl.load(msg_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        f = _fast_tanh(tl.load(fl_ptr + row * fl_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        m = _fast_tanh(tl.load(ml_ptr + row * ml_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        mix = (1.0 - f) * h + m * msg
-        acc += mix * mix
-    r = tl.rsqrt(tl.sum(acc, axis=0) / width + eps)
-    tl.store(r_ptr + row, r)
-    for start in range(0, width, BD):
-        cols = start + tl.arange(0, BD)
-        mask = cols < width
-        h = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        msg = tl.load(msg_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        f = _fast_tanh(tl.load(fl_ptr + row * fl_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        m = _fast_tanh(tl.load(ml_ptr + row * ml_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        mix = (1.0 - f) * h + m * msg
-        tl.store(out_ptr + row * width + cols, (mix * r * w).to(out_ptr.dtype.element_ty), mask=mask)
-
-
-@triton.jit(do_not_specialize=["n_rows"])
-def _message_mix_rmsnorm_loop_bwd_kernel(
-    h_ptr, msg_ptr, fl_ptr, ml_ptr, w_ptr, r_ptr, dy_ptr,
-    dh_ptr, dmsg_ptr, dfl_ptr, dml_ptr,
-    n_rows, width, h_stride, m_stride, fl_stride, ml_stride, BD: tl.constexpr,
-):  # fmt: skip
-    row = tl.program_id(0).to(tl.int64)
-    r = tl.load(r_ptr + row)
-    dot = tl.zeros((BD,), dtype=tl.float32)
-    for start in range(0, width, BD):
-        cols = start + tl.arange(0, BD)
-        mask = cols < width
-        h = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        msg = tl.load(msg_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        f = _fast_tanh(tl.load(fl_ptr + row * fl_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        m = _fast_tanh(tl.load(ml_ptr + row * ml_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dy_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-        mix = (1.0 - f) * h + m * msg
-        dot += dy * w * mix
-    coeff = r * r * r * tl.sum(dot, axis=0) / width
-    for start in range(0, width, BD):
-        cols = start + tl.arange(0, BD)
-        mask = cols < width
-        out_off = row * width + cols
-        h = tl.load(h_ptr + row * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        msg = tl.load(msg_ptr + row * m_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        f = _fast_tanh(tl.load(fl_ptr + row * fl_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        m = _fast_tanh(tl.load(ml_ptr + row * ml_stride + cols, mask=mask, other=0.0).to(tl.float32))
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dy_ptr + out_off, mask=mask, other=0.0).to(tl.float32)
-        mix = (1.0 - f) * h + m * msg
-        dmix = dy * w * r - mix * coeff
-        tl.store(dh_ptr + out_off, (dmix * (1.0 - f)).to(dh_ptr.dtype.element_ty), mask=mask)
-        tl.store(dmsg_ptr + out_off, (dmix * m).to(dmsg_ptr.dtype.element_ty), mask=mask)
-        tl.store(dfl_ptr + out_off, (-dmix * h * (1.0 - f * f)).to(dfl_ptr.dtype.element_ty), mask=mask)
-        tl.store(dml_ptr + out_off, (dmix * msg * (1.0 - m * m)).to(dml_ptr.dtype.element_ty), mask=mask)
-
-
 _launch_mix_norm_single_fwd = CachedTritonLauncher(_message_mix_rmsnorm_single_fwd_kernel)
 _launch_mix_norm_single_bwd = CachedTritonLauncher(_message_mix_rmsnorm_single_bwd_kernel)
-_launch_mix_norm_loop_fwd = CachedTritonLauncher(_message_mix_rmsnorm_loop_fwd_kernel)
-_launch_mix_norm_loop_bwd = CachedTritonLauncher(_message_mix_rmsnorm_loop_bwd_kernel)
 
 
 class _FusedMessageMixRMSNorm(torch.autograd.Function):
@@ -808,16 +736,11 @@ class _FusedMessageMixRMSNorm(torch.autograd.Function):
         out = torch.empty((n_rows, width), device=h_v.device, dtype=out_dtype)
         r = torch.empty((n_rows,), device=h_v.device, dtype=torch.float32)
         if n_rows > 0:
-            if width <= _MIX_NORM_SINGLE_MAX:
-                bd = max(64, triton.next_power_of_2(width))
-                warps = 8 if bd >= 2048 else 4
-                key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, out_dtype, width, *strides, bd, warps)
-                args = (h_v, m_v, fl_v, ml_v, w_c, out, r, n_rows, width, *strides, eps, bd)
-                _launch_mix_norm_single_fwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": warps})
-            else:
-                key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, out_dtype, width, *strides)
-                args = (h_v, m_v, fl_v, ml_v, w_c, out, r, n_rows, width, *strides, eps, _MIX_NORM_LOOP_BD)
-                _launch_mix_norm_loop_fwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": 8})
+            bd = max(64, triton.next_power_of_2(width))
+            warps = 8 if bd >= 2048 else 4
+            key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, out_dtype, width, *strides, bd, warps)
+            args = (h_v, m_v, fl_v, ml_v, w_c, out, r, n_rows, width, *strides, eps, bd)
+            _launch_mix_norm_single_fwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": warps})
         ctx.save_for_backward(h_v, m_v, fl_v, ml_v, w_c, r)
         ctx.meta = (shape, n_rows, width, strides)
         return out.view(shape)
@@ -833,32 +756,11 @@ class _FusedMessageMixRMSNorm(torch.autograd.Function):
         dfl = torch.empty((n_rows, width), device=fl_v.device, dtype=fl_v.dtype)
         dml = torch.empty((n_rows, width), device=ml_v.device, dtype=ml_v.dtype)
         if n_rows > 0:
-            if width <= _MIX_NORM_SINGLE_MAX:
-                bd = max(64, triton.next_power_of_2(width))
-                warps = 8 if bd >= 2048 else 4
-                key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, dy.dtype, width, *strides, bd, warps)
-                args = (h_v, m_v, fl_v, ml_v, w_c, r, dy, dh, dmsg, dfl, dml, n_rows, width, *strides, bd)
-                _launch_mix_norm_single_bwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": warps})
-            else:
-                key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, dy.dtype, width, *strides)
-                args = (
-                    h_v,
-                    m_v,
-                    fl_v,
-                    ml_v,
-                    w_c,
-                    r,
-                    dy,
-                    dh,
-                    dmsg,
-                    dfl,
-                    dml,
-                    n_rows,
-                    width,
-                    *strides,
-                    _MIX_NORM_LOOP_BD,
-                )
-                _launch_mix_norm_loop_bwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": 8})
+            bd = max(64, triton.next_power_of_2(width))
+            warps = 8 if bd >= 2048 else 4
+            key = (h_v.dtype, m_v.dtype, fl_v.dtype, ml_v.dtype, w_c.dtype, dy.dtype, width, *strides, bd, warps)
+            args = (h_v, m_v, fl_v, ml_v, w_c, r, dy, dh, dmsg, dfl, dml, n_rows, width, *strides, bd)
+            _launch_mix_norm_single_bwd(h_v.device.index or 0, (n_rows,), key, args, {"num_warps": warps})
         dw = None
         if ctx.needs_input_grad[4]:
             dw_fp32 = torch.zeros((width,), device=h_v.device, dtype=torch.float32)
@@ -887,6 +789,12 @@ def fused_message_mix_rmsnorm(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Fused ``rmsnorm((1 - tanh(fl)) * h + tanh(ml) * msg, norm_weight).to(out_dtype)`` in one pass."""
+    if hidden_states.shape[-1] > _MIX_NORM_SINGLE_MAX:
+        mix = (1.0 - torch.tanh(forget_logit.float())) * hidden_states.float() + torch.tanh(
+            message_logit.float()
+        ) * message.float()
+        y = mix * torch.rsqrt(mix.pow(2).mean(dim=-1, keepdim=True) + float(eps)) * norm_weight.float()
+        return y.to(out_dtype)
     return _FusedMessageMixRMSNorm.apply(
         hidden_states, message, forget_logit, message_logit, norm_weight, float(eps), out_dtype
     )
@@ -902,7 +810,9 @@ def warm_message_mix_rmsnorm_kernels(
     out_dtype: torch.dtype,
     hidden: int,
 ) -> None:
-    """Compile the fused message-mix + weighted RMSNorm kernels for both unpacked and 2H-packed logits."""
+    """Compile the fused message-mix + weighted RMSNorm kernels (no-op above 4096) for unpacked and 2H-packed logits."""
+    if hidden > _MIX_NORM_SINGLE_MAX:
+        return
     h = torch.zeros(1, 4, hidden, device=device, dtype=h_dtype, requires_grad=True)
     m_buf = torch.zeros(1, 4, 4, hidden, device=device, dtype=m_dtype, requires_grad=True)
     m = m_buf[:, :, 0, :]

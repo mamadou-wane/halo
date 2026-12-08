@@ -694,7 +694,7 @@ def _run_fused_attention(
         k_lin = _apply_frozen_linear_spec(key_hidden_states, k_spec)
         v_lin = _apply_frozen_linear_spec(value_hidden_states, v_spec)
 
-    position_ids = kwargs["position_ids"]
+    position_ids = kwargs.get("position_ids")
     query_states = q_proj.norm(q_lin.reshape(*input_shape, -1, q_proj.head_dim), position_ids).transpose(1, 2)
 
     if k_dyn_w is not None:
