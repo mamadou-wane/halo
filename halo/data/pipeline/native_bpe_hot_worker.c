@@ -42,17 +42,6 @@ static inline int32_t *emit_byte_level_piece_fast(
     return hot_emit_byte_level_piece_slow(m, ptr, len, doc_end, 0, 0, tc, op);
 }
 
-static inline size_t match_contraction_ci_hot(const uint8_t *s, size_t len) {
-    if (len < 2 || s[0] != '\'') return 0;
-    uint8_t c1 = s[1] | 0x20u;
-    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
-    if (len >= 3) {
-        uint8_t c2 = s[2] | 0x20u;
-        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
-    }
-    return 0;
-}
-
 /* Single-pass cl100k pre-tokenizer + added-literal + exact UAX #15 NFC scan + BPE encode. */
 int bpe_encode_doc_cl100k_fused(
     const BpeModel *m,
@@ -180,7 +169,7 @@ int bpe_encode_doc_cl100k_fused(
 
             uint8_t c0 = ASCII_CLASS[b0];
             if (b0 == '\'') {
-                size_t clen = match_contraction_ci_hot(s + i, len - i);
+                size_t clen = match_contraction_ci(s + i, len - i);
                 if (clen) {
                     end = i + clen;
                     goto emit_piece;

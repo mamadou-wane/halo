@@ -1,17 +1,6 @@
 /* Cold non-ASCII / lazy UAX #15 NFC checked helpers (-O0). */
 #include "native_bpe_internal.h"
 
-static inline size_t match_contraction_ci(const uint8_t *s, size_t len) {
-    if (len < 2 || s[0] != '\'') return 0;
-    uint8_t c1 = s[1] | 0x20u;
-    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
-    if (len >= 3) {
-        uint8_t c2 = s[2] | 0x20u;
-        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
-    }
-    return 0;
-}
-
 int bpe_check_utf8_nfc(
     const BpeModel *m,
     const uint8_t *s,
@@ -23,6 +12,7 @@ int bpe_check_utf8_nfc(
     bool do_nfc,
     LazyNfcState *st
 ) {
+    if (__builtin_expect(cp == 0xFFFD && (cp_end - cp_start) == 1 && s[cp_start] >= 0x80, 0)) return 1;
     if (!do_nfc) return 0;
     if (st->non_ascii_end != cp_start) {
         st->last_starter = (cp_start > 0) ? (int32_t)s[cp_start - 1] : -1;

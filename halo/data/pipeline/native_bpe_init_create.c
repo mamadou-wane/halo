@@ -298,6 +298,7 @@ static void *bpe_create_impl(
         goto fail;
     }
 
+    if (m->ignore_merges && !m->is_byte_level) goto fail;
     if (m->is_byte_level && m->ignore_merges) {
         for (size_t i = 0; i < m->vocab.cap; ++i) {
             if (m->vocab.slots[i].hash32 != 0) m->vocab.slots[i].len_flags |= (CANONICAL_BIT | CANONICAL_KNOWN_BIT);

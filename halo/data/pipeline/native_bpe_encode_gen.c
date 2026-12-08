@@ -44,19 +44,6 @@ static inline void wc_store_buf(
     }
 }
 
-static void hs_init(HeapScratch *hs) {
-    memset(hs, 0, sizeof(*hs));
-    i32_reserve(&hs->syms, 512);
-}
-
-static void hs_free(HeapScratch *hs) {
-    i32_free(&hs->syms);
-    i32_free(&hs->prev);
-    i32_free(&hs->next);
-    u8_free(&hs->alive);
-    free(hs->heap);
-}
-
 static inline void hs_push(HeapScratch *hs, HeapItem it) {
     if (hs->heap_len >= hs->heap_cap) {
         size_t nc = hs->heap_cap ? hs->heap_cap * 2 : 256;

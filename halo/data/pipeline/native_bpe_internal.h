@@ -169,22 +169,40 @@ static inline size_t decode_utf8(const uint8_t *s, size_t len, uint32_t *cp) {
         *cp = b0;
         return 1;
     }
-    if ((b0 & 0xE0) == 0xC0 && len >= 2) {
-        *cp = (((uint32_t)(b0 & 0x1F)) << 6) | (s[1] & 0x3F);
-        return 2;
-    }
-    if ((b0 & 0xF0) == 0xE0 && len >= 3) {
-        *cp = (((uint32_t)(b0 & 0x0F)) << 12) | (((uint32_t)(s[1] & 0x3F)) << 6) | (s[2] & 0x3F);
-        return 3;
-    }
-    if ((b0 & 0xF8) == 0xF0 && len >= 4) {
+    if ((b0 & 0xE0) == 0xC0 && len >= 2 && (s[1] & 0xC0) == 0x80) {
+        uint32_t v = (((uint32_t)(b0 & 0x1F)) << 6) | (s[1] & 0x3F);
+        if (v >= 0x80) {
+            *cp = v;
+            return 2;
+        }
+    } else if ((b0 & 0xF0) == 0xE0 && len >= 3 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        uint32_t v = (((uint32_t)(b0 & 0x0F)) << 12) | (((uint32_t)(s[1] & 0x3F)) << 6) | (s[2] & 0x3F);
+        if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) {
+            *cp = v;
+            return 3;
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && len >= 4 &&
+               (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
         uint32_t v = (((uint32_t)(b0 & 0x07)) << 18) | (((uint32_t)(s[1] & 0x3F)) << 12) |
                      (((uint32_t)(s[2] & 0x3F)) << 6) | (s[3] & 0x3F);
-        *cp = v < 0x110000 ? v : 0xFFFD;
-        return 4;
+        if (v >= 0x10000 && v < 0x110000) {
+            *cp = v;
+            return 4;
+        }
     }
     *cp = 0xFFFD;
     return 1;
+}
+
+static inline size_t match_contraction_ci(const uint8_t *s, size_t len) {
+    if (len < 2 || s[0] != '\'') return 0;
+    uint8_t c1 = s[1] | 0x20u;
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (len >= 3) {
+        uint8_t c2 = s[2] | 0x20u;
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+    }
+    return 0;
 }
 
 /* Growable buffers. */

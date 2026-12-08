@@ -455,26 +455,54 @@ def _ensure_unicode_tables() -> tuple[bytes, bytes]:
         return _uclass_buf, _nfc_detail_buf
 
 
-def _extract_top_level_json_field(prefix_text: str, field_name: str) -> Any:
-    """Decode one top-level JSON field value from the header prefix of ``tokenizer.json`` without full-file parse."""
-    needle = f'"{field_name}"'
-    idx = prefix_text.find(needle)
-    if idx < 0:
-        return None
-    colon = prefix_text.find(":", idx + len(needle))
-    if colon < 0:
-        return None
-    pos = colon + 1
-    n = len(prefix_text)
-    while pos < n and prefix_text[pos] in " \t\r\n":
+def _extract_tokenizer_header_fields(raw: bytes) -> tuple[Any, Any] | None:
+    """Walk top-level keys of ``tokenizer.json`` before ``"model"`` and return ``(normalizer, pre_tokenizer)``.
+
+    Returns ``None`` unless BOTH top-level keys are explicitly encountered before ``"model"`` (never silently treats a
+    missing or post-``"model"`` ``"normalizer"`` as ``None`` / ``needs_nfc=False``).
+    """
+    limit = min(len(raw), 2 * 1024 * 1024)
+    text = raw[:limit].decode("utf-8", errors="ignore")
+    decoder = json.JSONDecoder()
+    n = len(text)
+    pos = 0
+    while pos < n and text[pos] in " \t\r\n":
         pos += 1
-    if pos >= n:
+    if pos >= n or text[pos] != "{":
         return None
-    try:
-        val, _end = json.JSONDecoder().raw_decode(prefix_text, pos)
-        return val
-    except ValueError:
-        return None
+    pos += 1
+    found: dict[str, Any] = {}
+    while pos < n:
+        while pos < n and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or text[pos] == "}":
+            break
+        if text[pos] != '"':
+            return None
+        try:
+            key, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            return None
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n or text[pos] != ":":
+            return None
+        pos += 1
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        if key == "model":
+            break
+        try:
+            val, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            return None
+        if key in ("normalizer", "pre_tokenizer"):
+            found[key] = val
+            if len(found) == 2:
+                return found["normalizer"], found["pre_tokenizer"]
+    if "normalizer" in found and "pre_tokenizer" in found:
+        return found["normalizer"], found["pre_tokenizer"]
+    return None
 
 
 def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc: int) -> None:
@@ -488,12 +516,10 @@ def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc
         raw = tok_path.read_bytes()
     except OSError:
         return
-    # Normalizer and pre_tokenizer live in the header before "model"; inspect only the prefix.
-    model_pos = raw.find(b'"model"')
-    prefix_bytes = raw[: model_pos if 0 < model_pos <= 1_048_576 else min(len(raw), 1_048_576)]
-    prefix_text = prefix_bytes.decode("utf-8", errors="ignore")
-    norm_json = _extract_top_level_json_field(prefix_text, "normalizer")
-    pre_json = _extract_top_level_json_field(prefix_text, "pre_tokenizer")
+    header = _extract_tokenizer_header_fields(raw)
+    if header is None:
+        return
+    norm_json, pre_json = header
     spec = resolve_native_bpe_spec(norm_json, pre_json)
     if spec is None:
         return
@@ -540,7 +566,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v8\0")
+        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v9\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")
@@ -966,9 +992,26 @@ def try_load_lazy_native_tokenizer(
     if tc.get("auto_map") or tc.get("use_fast") is False or tc.get("fix_mistral_regex"):
         return None
 
-    ok_eos, tc_eos = _extract_special_token_str(tc.get("eos_token"))
-    ok_pad, tc_pad = _extract_special_token_str(tc.get("pad_token"))
-    ok_bos, tc_bos = _extract_special_token_str(tc.get("bos_token"))
+    stm: dict[str, Any] = {}
+    stm_path = model_dir / "special_tokens_map.json"
+    if stm_path.is_file():
+        try:
+            loaded_stm = json.loads(stm_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(loaded_stm, dict):
+            return None
+        stm = loaded_stm
+
+    ok_eos, tc_eos = _extract_special_token_str(
+        tc.get("eos_token") if tc.get("eos_token") is not None else stm.get("eos_token")
+    )
+    ok_pad, tc_pad = _extract_special_token_str(
+        tc.get("pad_token") if tc.get("pad_token") is not None else stm.get("pad_token")
+    )
+    ok_bos, tc_bos = _extract_special_token_str(
+        tc.get("bos_token") if tc.get("bos_token") is not None else stm.get("bos_token")
+    )
     if not (ok_eos and ok_pad and ok_bos):
         return None
 
@@ -1001,11 +1044,12 @@ def try_load_lazy_native_tokenizer(
             raw = tok_path.read_bytes()
         except OSError:
             return None
-        model_pos = raw.find(b'"model"')
-        prefix_bytes = raw[: model_pos if 0 < model_pos <= 1_048_576 else min(len(raw), 1_048_576)]
-        prefix_text = prefix_bytes.decode("utf-8", errors="ignore")
-        norm_json = _extract_top_level_json_field(prefix_text, "normalizer")
-        pre_json = _extract_top_level_json_field(prefix_text, "pre_tokenizer")
+        header = _extract_tokenizer_header_fields(raw)
+        if header is None:
+            with _lib_lock:
+                _model_cache[lazy_cache_key] = None
+            return None
+        norm_json, pre_json = header
         spec = resolve_native_bpe_spec(norm_json, pre_json)
         if spec is None:
             with _lib_lock:
@@ -1061,6 +1105,32 @@ def try_load_lazy_native_tokenizer(
     bos_ok, bos_id = _resolve_id(eff_bos)
     if not (eos_ok and pad_ok and bos_ok):
         return None
+
+    # Verify every added_tokens_decoder entry in tokenizer_config.json matches the native handle's token table.
+    atd = tc.get("added_tokens_decoder")
+    if isinstance(atd, dict):
+        for raw_tid, entry in atd.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+                return None
+            try:
+                expected_tid = int(raw_tid)
+            except (TypeError, ValueError):
+                return None
+            enc = entry["content"].encode("utf-8")
+            got_tid = int(lib.bpe_model_token_to_id(handle.ptr, enc, len(enc)))
+            if got_tid != expected_tid:
+                return None
+    for extra_key in ("additional_special_tokens", "extra_special_tokens"):
+        extra_toks = tc.get(extra_key) if tc.get(extra_key) is not None else stm.get(extra_key)
+        if isinstance(extra_toks, list):
+            for entry in extra_toks:
+                ok_t, tok_s = _extract_special_token_str(entry)
+                if not ok_t:
+                    return None
+                if tok_s is not None:
+                    enc = tok_s.encode("utf-8")
+                    if int(lib.bpe_model_token_to_id(handle.ptr, enc, len(enc))) < 0:
+                        return None
 
     return LazyNativeTokenizer(
         model_dir=model_name_or_path,
@@ -1918,6 +1988,8 @@ def pack_bfd_arrow_table(
         nrows = lib.pack_result_num_rows(res)
         ntoks = lib.pack_result_total_tokens(res)
         nsl = lib.pack_result_total_seq_lengths(res)
+        if nsl > _MAX_I32_LIST_ELEMS:
+            return None
 
         val_offs = np.empty(nrows + 1, dtype=np.int64)
         sl_offs = np.empty(nrows + 1, dtype=np.int32)
@@ -1993,6 +2065,8 @@ def _pack_from_tok_result(
             return None, kept_docs
         ntoks = int(lib.pack_result_total_tokens(pack_res))
         nsl = int(lib.pack_result_total_seq_lengths(pack_res))
+        if nsl > _MAX_I32_LIST_ELEMS:
+            return None, kept_docs
 
         val_offs = np.empty(nrows + 1, dtype=np.int64)
         sl_offs = np.empty(nrows + 1, dtype=np.int32)
@@ -2137,9 +2211,13 @@ def fused_parquet_tokenize_and_pack(
                     fb_vals = np.empty(0, dtype=np.int32)
 
                 stat = os.stat(path)
+                tok_id_tag = (
+                    f"{getattr(tokenizer, 'name_or_path', '')}:{eos_id}:"
+                    f"{lib.bpe_model_total_vocab_size(handle.ptr)}:{handle.spec}"
+                )
                 fp = hashlib.sha256(
                     f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}:{text_field}:"
-                    f"{max_length}:{append_eos}:{packing_strategy}:{batch_size}".encode()
+                    f"{max_length}:{append_eos}:{packing_strategy}:{batch_size}:{tok_id_tag}".encode()
                 ).hexdigest()[:16]
                 packed_ds, kept_docs = _pack_from_tok_result(
                     lib,
@@ -2244,8 +2322,12 @@ def fused_arrow_tokenize_and_pack(
             fb_offs = np.empty(0, dtype=np.int64)
             fb_vals = np.empty(0, dtype=np.int32)
 
+        tok_id_tag = (
+            f"{getattr(tokenizer, 'name_or_path', '')}:{eos_id}:"
+            f"{lib.bpe_model_total_vocab_size(handle.ptr)}:{handle.spec}"
+        )
         fp = hashlib.sha256(
-            f"{dataset._fingerprint}:{text_field}:{max_length}:{append_eos}:{packing_strategy}:{batch_size}".encode()
+            f"{dataset._fingerprint}:{text_field}:{max_length}:{append_eos}:{packing_strategy}:{batch_size}:{tok_id_tag}".encode()
         ).hexdigest()[:16]
         packed_ds, kept_docs = _pack_from_tok_result(
             lib,

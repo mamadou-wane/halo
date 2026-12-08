@@ -1,17 +1,6 @@
 /* Native C11 pre-tokenizer regex matchers for O200K, Tekken, and GPT-2 ByteLevel models. */
 #include "native_bpe_internal.h"
 
-static inline size_t match_contraction_ci(const uint8_t *s, size_t len) {
-    if (len < 2 || s[0] != '\'') return 0;
-    uint8_t c1 = s[1] | 0x20u;
-    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
-    if (len >= 3) {
-        uint8_t c2 = s[2] | 0x20u;
-        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
-    }
-    return 0;
-}
-
 static inline size_t match_contraction_cs(const uint8_t *s, size_t len) {
     if (len < 2 || s[0] != '\'') return 0;
     uint8_t c1 = s[1];

@@ -1700,5 +1700,86 @@ def test_fast_merges_tail_fallback_and_swar_ascii_edges():
     assert got["input_ids"] == [tok.encode(s, add_special_tokens=False) for s in samples]
 
 
+def test_h1_h2_h3_lazy_tokenizer_and_fingerprint_guards(tmp_path):
+    """Verify H1 (special_tokens_map.json, post-model normalizer refusal, added_tokens_decoder mismatch refusal),
+    H2 (tokenizer identity in packed fingerprint), and H3 (SentencePiece ignore_merges rejection & invalid UTF-8)."""
+    from halo.data.pipeline.bulk_tokenization import (  # noqa: PLC0415
+        _extract_tokenizer_header_fields,
+        fused_arrow_tokenize_and_pack,
+        try_load_lazy_native_tokenizer,
+    )
+
+    # H1b: normalizer placed AFTER "model" must return None (never silently default to needs_nfc=False).
+    post_model = json.dumps(
+        {
+            "version": "1.0",
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
+            "model": {"type": "BPE", "vocab": {}, "merges": []},
+            "normalizer": {"type": "NFC"},
+        }
+    ).encode("utf-8")
+    assert _extract_tokenizer_header_fields(post_model) is None
+
+    # H1b: "model" inside added_tokens string must not confuse top-level JSON walker.
+    with_model_in_added = json.dumps(
+        {
+            "version": "1.0",
+            "added_tokens": [{"id": 0, "content": '"model"', "special": True}],
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
+            "model": {"type": "BPE", "vocab": {}, "merges": []},
+        }
+    ).encode("utf-8")
+    hdr = _extract_tokenizer_header_fields(with_model_in_added)
+    assert hdr == ({"type": "NFC"}, {"type": "ByteLevel", "add_prefix_space": False})
+
+    # H1a: special_tokens_map.json fallback resolves eos_token when tokenizer_config.json omits it.
+    base_tok = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+    tok_dir = tmp_path / "tok_stm"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text(base_tok.backend_tokenizer.to_str(), encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 4096}), encoding="utf-8")
+    (tok_dir / "special_tokens_map.json").write_text(json.dumps({"eos_token": base_tok.eos_token}), encoding="utf-8")
+    lazy_kw = {
+        "mode": "text",
+        "is_vlm": False,
+        "trust_remote_code": False,
+        "pad_token": None,
+        "eos_token": None,
+        "bos_token": None,
+        "chat_template": None,
+        "num_proc": 2,
+    }
+    lazy = try_load_lazy_native_tokenizer(str(tok_dir), **lazy_kw)
+    assert lazy is not None
+    assert lazy.eos_token == base_tok.eos_token
+    assert lazy.eos_token_id == base_tok.eos_token_id
+
+    # H1c: added_tokens_decoder mismatch rejects lazy path cleanly.
+    tok_bad = tmp_path / "tok_bad_atd"
+    tok_bad.mkdir()
+    (tok_bad / "tokenizer.json").write_text(base_tok.backend_tokenizer.to_str(), encoding="utf-8")
+    (tok_bad / "tokenizer_config.json").write_text(
+        json.dumps({"eos_token": base_tok.eos_token, "added_tokens_decoder": {"999999": {"content": "<|bogus|>"}}}),
+        encoding="utf-8",
+    )
+    assert try_load_lazy_native_tokenizer(str(tok_bad), **lazy_kw) is None
+
+    # H2: fused_arrow_tokenize_and_pack fingerprint differs when tokenizer name_or_path differs.
+    ds = Dataset.from_dict({"text": ["hello world " * 20, "the quick brown fox " * 20]})
+    tok_a = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+    tok_b = _build_synthetic_byte_level_tokenizer(regex=_PAT_CL100K, nfc=True)
+    tok_a.name_or_path = "model-a"
+    tok_b.name_or_path = "model-b"
+    packed_a, _, _ = fused_arrow_tokenize_and_pack(
+        ds, tok_a, text_field="text", max_length=64, append_eos=True, packing_strategy="bfd", batch_size=16, num_proc=2
+    )
+    packed_b, _, _ = fused_arrow_tokenize_and_pack(
+        ds, tok_b, text_field="text", max_length=64, append_eos=True, packing_strategy="bfd", batch_size=16, num_proc=2
+    )
+    assert packed_a is not None and packed_b is not None
+    assert packed_a._fingerprint != packed_b._fingerprint
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -11,7 +11,7 @@ from datasets import Dataset, DatasetDict, DatasetInfo, Features, concatenate_da
 from datasets.table import InMemoryTable
 
 from halo.data.pipeline.bulk_tokenization import read_parquet_table_fast
-from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
+from halo.data.pipeline.coordinated_map import dataset_num_proc_override, datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
@@ -69,7 +69,8 @@ _DIRECT_PARQUET_MULTI_RANK_MAX_BYTES = 128 * 1024 * 1024
 
 def _load_local_parquet_direct(path: str) -> DatasetDict:
     """Read a local Parquet file straight into an Arrow-backed ``DatasetDict({'train': ...})``."""
-    num_cpus = max(1, min(available_cpu_count(), 32))
+    override = dataset_num_proc_override()
+    num_cpus = max(1, override if override is not None else min(available_cpu_count(), 32))
     table = read_parquet_table_fast(path, num_proc=num_cpus)
     if table is None:
         pa.set_cpu_count(min(num_cpus, 16))
