@@ -43,17 +43,19 @@ def _short_conv_fwd_kernel(
     w_ptr,
     mask_ptr,
     pos_ptr,
+    res_ptr,
     out_ptr,
     seq_len,
     channels,
     inv_scale,
     has_mask,
     has_pos,
+    HAS_RES: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
-    """Fused [B, T, C] depthwise causal conv + residual + scale without transposing."""
+    """Fused [B, T, C] depthwise causal conv + residual + scale (+ optional post-conv residual add & out_dtype cast)."""
     pid_t = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     b = tl.program_id(2).to(tl.int64)
@@ -64,9 +66,9 @@ def _short_conv_fwd_kernel(
     c_in = cs < channels
 
     batch_base = b * seq_len * channels
-    x_curr = tl.load(
-        x_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & c_in[None, :], other=0.0
-    ).to(tl.float32)
+    off = batch_base + ts[:, None] * channels + cs[None, :]
+    mask_tc = t_in[:, None] & c_in[None, :]
+    x_curr = tl.load(x_ptr + off, mask=mask_tc, other=0.0).to(tl.float32)
 
     acc = x_curr
 
@@ -93,27 +95,35 @@ def _short_conv_fwd_kernel(
             x_src = x_src * m[:, None]
         acc += tl.where(valid[:, None], x_src * w_lag[None, :], 0.0)
 
-    out = (acc * inv_scale).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + batch_base + ts[:, None] * channels + cs[None, :], out, mask=t_in[:, None] & c_in[None, :])
+    # Match upstream's conv-output dtype rounding before optional residual addition / output cast.
+    y = (acc * inv_scale).to(x_ptr.dtype.element_ty)
+    if HAS_RES:
+        r = tl.load(res_ptr + off, mask=mask_tc, other=0.0).to(tl.float32)
+        out = (y.to(tl.float32) + r).to(out_ptr.dtype.element_ty)
+    else:
+        out = y.to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + off, out, mask=mask_tc)
 
 
-@triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos"])
+@triton.jit(do_not_specialize=["seq_len", "has_mask", "has_pos", "store_dres"])
 def _short_conv_bwd_dx_kernel(
     dy_ptr,
     w_ptr,
     mask_ptr,
     pos_ptr,
     dx_ptr,
+    dres_ptr,
     seq_len,
     channels,
     inv_scale,
     has_mask,
     has_pos,
+    store_dres,
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
 ):
-    """Exact input gradient for fused short conv: residual unmasked, conv taps masked by conv_mask."""
+    """Exact input gradient for fused short conv (+ optional cast store of dy into dres)."""
     pid_t = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
     b = tl.program_id(2).to(tl.int64)
@@ -124,9 +134,11 @@ def _short_conv_bwd_dx_kernel(
     c_in = cs < channels
 
     batch_base = b * seq_len * channels
-    dy_curr = tl.load(
-        dy_ptr + batch_base + ts[:, None] * channels + cs[None, :], mask=t_in[:, None] & c_in[None, :], other=0.0
-    ).to(tl.float32)
+    off = batch_base + ts[:, None] * channels + cs[None, :]
+    mask_tc = t_in[:, None] & c_in[None, :]
+    dy_curr = tl.load(dy_ptr + off, mask=mask_tc, other=0.0).to(tl.float32)
+    if store_dres != 0:
+        tl.store(dres_ptr + off, dy_curr.to(dres_ptr.dtype.element_ty), mask=mask_tc)
 
     conv_acc = tl.zeros((BT, BC), dtype=tl.float32)
     for lag in tl.static_range(K):
@@ -151,7 +163,7 @@ def _short_conv_bwd_dx_kernel(
         conv_acc = conv_acc * m[:, None]
 
     dx = ((dy_curr + conv_acc) * inv_scale).to(dx_ptr.dtype.element_ty)
-    tl.store(dx_ptr + batch_base + ts[:, None] * channels + cs[None, :], dx, mask=t_in[:, None] & c_in[None, :])
+    tl.store(dx_ptr + off, dx, mask=mask_tc)
 
 
 def _short_conv_weight_grad(
@@ -196,36 +208,44 @@ class _FusedShortConv(torch.autograd.Function):
         conv_mask: torch.Tensor | None,
         doc_pos: torch.Tensor | None,
         inv_scale: float,
+        residual_add: torch.Tensor | None,
+        out_dtype: torch.dtype | None,
     ) -> torch.Tensor:
         x_c = x.contiguous()
         w_c = weight.contiguous()
         m_c = _conv_mask_fp32(conv_mask)
         p_c = doc_pos.to(torch.int64).contiguous() if doc_pos is not None else None
+        r_c = residual_add.contiguous() if residual_add is not None else None
+        target_dtype = x_c.dtype if out_dtype is None else out_dtype
 
         batch, seq_len, channels = x_c.shape
         kernel_size = w_c.shape[1]
-        out = torch.empty_like(x_c)
+        out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
 
         if batch > 0 and seq_len > 0 and channels > 0:
             bc = min(_BC, triton.next_power_of_2(channels))
             grid = (triton.cdiv(seq_len, _BT), triton.cdiv(channels, bc), batch)
             m_arg = m_c if m_c is not None else device_placeholder(x_c.device, torch.float32)
             p_arg = p_c if p_c is not None else device_placeholder(x_c.device, torch.int64)
+            has_res = r_c is not None
+            r_arg = r_c if has_res else x_c
             _launch_short_conv_fwd(
                 x_c.device.index or 0,
                 grid,
-                (x_c.dtype, w_c.dtype, channels, kernel_size, bc),
+                (x_c.dtype, w_c.dtype, r_arg.dtype, target_dtype, channels, kernel_size, has_res, bc),
                 (
                     x_c,
                     w_c,
                     m_arg,
                     p_arg,
+                    r_arg,
                     out,
                     seq_len,
                     channels,
                     inv_scale,
                     1 if m_c is not None else 0,
                     1 if p_c is not None else 0,
+                    has_res,
                     kernel_size,
                     _BT,
                     bc,
@@ -233,18 +253,34 @@ class _FusedShortConv(torch.autograd.Function):
                 _LAUNCH_WARPS_4,
             )
 
-        ctx.save_for_backward(x_c, w_c, m_c, p_c)
-        ctx.inv_scale = inv_scale
+        ctx.save_for_backward(x_c if ctx.needs_input_grad[1] else None, w_c, m_c, p_c)
+        ctx.meta = (x_c.shape, x_c.dtype, r_c.dtype if r_c is not None else None, inv_scale)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         x_c, w_c, m_c, p_c = ctx.saved_tensors
+        x_shape, x_dtype, res_dtype, inv_scale = ctx.meta
         dy = grad_out.contiguous()
-        batch, seq_len, channels = x_c.shape
+        batch, seq_len, channels = x_shape
         kernel_size = w_c.shape[1]
-        dx = torch.empty_like(x_c)
+        dx = torch.empty(x_shape, device=dy.device, dtype=x_dtype)
+
+        need_dres = res_dtype is not None and ctx.needs_input_grad[5]
+        # Zero-copy when residual and grad_out share dtype; else fuse cast store into the dx kernel.
+        if need_dres and res_dtype is dy.dtype:
+            dres = dy
+            store_dres = 0
+            dres_arg = dx
+        elif need_dres:
+            dres = torch.empty(x_shape, device=dy.device, dtype=res_dtype)
+            store_dres = 1
+            dres_arg = dres
+        else:
+            dres = None
+            store_dres = 0
+            dres_arg = dx
 
         if batch > 0 and seq_len > 0 and channels > 0:
             bc = min(_BC, triton.next_power_of_2(channels))
@@ -254,18 +290,20 @@ class _FusedShortConv(torch.autograd.Function):
             _launch_short_conv_bwd_dx(
                 dy.device.index or 0,
                 grid,
-                (dy.dtype, w_c.dtype, channels, kernel_size, bc),
+                (dy.dtype, w_c.dtype, x_dtype, dres_arg.dtype, channels, kernel_size, bc),
                 (
                     dy,
                     w_c,
                     m_arg,
                     p_arg,
                     dx,
+                    dres_arg,
                     seq_len,
                     channels,
-                    ctx.inv_scale,
+                    inv_scale,
                     1 if m_c is not None else 0,
                     1 if p_c is not None else 0,
+                    store_dres,
                     kernel_size,
                     _BT,
                     bc,
@@ -274,11 +312,11 @@ class _FusedShortConv(torch.autograd.Function):
             )
 
         dw = (
-            _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, ctx.inv_scale).to(w_c.dtype)
+            _short_conv_weight_grad(x_c, dy, m_c, p_c, kernel_size, inv_scale).to(w_c.dtype)
             if ctx.needs_input_grad[1]
             else None
         )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, dres, None
 
 
 def fused_short_conv(
@@ -287,9 +325,12 @@ def fused_short_conv(
     conv_mask: torch.Tensor | None,
     doc_pos: torch.Tensor | None,
     inv_scale: float,
+    *,
+    residual_add: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Fused ``(causal_conv1d(masked(x), weight) + x) * inv_scale`` in ``[B, T, C]`` layout."""
-    return _FusedShortConv.apply(hidden_states, weight, conv_mask, doc_pos, float(inv_scale))
+    """Fused ``((causal_conv1d(masked(x), weight) + x) * inv_scale [+ residual_add]).to(out_dtype)`` in ``[B, T, C]``."""
+    return _FusedShortConv.apply(hidden_states, weight, conv_mask, doc_pos, float(inv_scale), residual_add, out_dtype)
 
 
 @triton.jit(do_not_specialize=["seq_len", "num_heads", "has_mask", "has_pos"])
@@ -580,12 +621,26 @@ def warm_short_conv_kernels(
     weight_dtype: torch.dtype,
     channels: int,
     kernel_size: int,
+    *,
+    warm_residual_variants: bool = False,
 ) -> None:
     """Compile the short-conv forward and input-gradient kernels at ``channels``, forward and backward."""
     x = torch.zeros(1, 8, channels, device=device, dtype=dtype, requires_grad=True)
     w = torch.zeros(channels, kernel_size, device=device, dtype=weight_dtype)
     out = fused_short_conv(x, w, None, None, 1.0)
     torch.autograd.grad(out, (x,), torch.ones_like(out))
+    if warm_residual_variants:
+        # Site 1a: boundary post_attn_conv -> fp32 (no residual add)
+        out_f = fused_short_conv(x, w, None, None, 1.0, out_dtype=torch.float32)
+        torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
+        # Site 1b: non-boundary post_attn_conv + bf16 block_residual -> fp32
+        res_dt = torch.zeros_like(x, requires_grad=True)
+        out_r1 = fused_short_conv(x, w, None, None, 1.0, residual_add=res_dt, out_dtype=torch.float32)
+        torch.autograd.grad(out_r1, (x, res_dt), torch.ones_like(out_r1))
+        # Site 2: post_mlp_conv + fp32 residual -> dtype
+        res_f = torch.zeros(1, 8, channels, device=device, dtype=torch.float32, requires_grad=True)
+        out_r2 = fused_short_conv(x, w, None, None, 1.0, residual_add=res_f, out_dtype=dtype)
+        torch.autograd.grad(out_r2, (x, res_f), torch.ones_like(out_r2))
 
 
 def warm_dynamic_short_conv_kernels(

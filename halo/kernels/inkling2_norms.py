@@ -13,6 +13,8 @@ from halo.kernels.triton_launch import CachedTritonLauncher
 
 _L2_EPS = tl.constexpr(1e-6)
 _SCALE_GRAD_ROWS = 4096
+_WRMS_SINGLE_MAX = 4096
+_WRMS_LOOP_BD = 1024
 # One-element per-(device, dtype) placeholders so optional Triton pointer args keep fixed pointer dtypes.
 _placeholders: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -400,6 +402,175 @@ class _FusedSigmoidMul(torch.autograd.Function):
 
 # Fused ``(x.float() * sigmoid(gate_logit.float())).to(x.dtype)``.
 fused_sigmoid_mul = _FusedSigmoidMul.apply
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _weighted_rmsnorm_single_fwd_kernel(x_ptr, w_ptr, out_ptr, r_ptr, n_rows, width, eps, BD: tl.constexpr):
+    """Single-pass weighted RMSNorm + output dtype cast for hidden <= 4096 (one load of x, direct bf16 store)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BD)
+    mask = cols < width
+    off = row * width + cols
+    x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    tl.store(r_ptr + row, r)
+    tl.store(out_ptr + off, (x * r * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _weighted_rmsnorm_single_bwd_kernel(x_ptr, w_ptr, r_ptr, dy_ptr, dx_ptr, n_rows, width, BD: tl.constexpr):
+    """Single-pass weighted RMSNorm input-gradient kernel reading dy at out_dtype and writing dx at x_dtype."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BD)
+    mask = cols < width
+    off = row * width + cols
+    x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    r = tl.load(r_ptr + row)
+    g = dy * w
+    coeff = r * r * r * tl.sum(g * x, axis=0) / width
+    tl.store(dx_ptr + off, (g * r - x * coeff).to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _weighted_rmsnorm_loop_fwd_kernel(x_ptr, w_ptr, out_ptr, r_ptr, n_rows, width, eps, BD: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    base = row * width
+    acc = tl.zeros((BD,), dtype=tl.float32)
+    for start in range(0, width, BD):
+        cols = start + tl.arange(0, BD)
+        x = tl.load(x_ptr + base + cols, mask=cols < width, other=0.0).to(tl.float32)
+        acc += x * x
+    r = tl.rsqrt(tl.sum(acc, axis=0) / width + eps)
+    tl.store(r_ptr + row, r)
+    for start in range(0, width, BD):
+        cols = start + tl.arange(0, BD)
+        mask = cols < width
+        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + base + cols, (x * r * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _weighted_rmsnorm_loop_bwd_kernel(x_ptr, w_ptr, r_ptr, dy_ptr, dx_ptr, n_rows, width, BD: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    base = row * width
+    r = tl.load(r_ptr + row)
+    dot = tl.zeros((BD,), dtype=tl.float32)
+    for start in range(0, width, BD):
+        cols = start + tl.arange(0, BD)
+        mask = cols < width
+        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        dot += dy * w * x
+    coeff = r * r * r * tl.sum(dot, axis=0) / width
+    for start in range(0, width, BD):
+        cols = start + tl.arange(0, BD)
+        mask = cols < width
+        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dx_ptr + base + cols, (dy * w * r - x * coeff).to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+_launch_wrms_single_fwd = CachedTritonLauncher(_weighted_rmsnorm_single_fwd_kernel)
+_launch_wrms_single_bwd = CachedTritonLauncher(_weighted_rmsnorm_single_bwd_kernel)
+_launch_wrms_loop_fwd = CachedTritonLauncher(_weighted_rmsnorm_loop_fwd_kernel)
+_launch_wrms_loop_bwd = CachedTritonLauncher(_weighted_rmsnorm_loop_bwd_kernel)
+
+
+class _FusedWeightedRMSNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype | None) -> torch.Tensor:
+        shape = x.shape
+        width = shape[-1]
+        n_rows = x.numel() // width
+        target_dtype = x.dtype if out_dtype is None else out_dtype
+        x2d = x.contiguous().view(n_rows, width)
+        w_c = weight.contiguous()
+        out = torch.empty((n_rows, width), device=x2d.device, dtype=target_dtype)
+        r = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
+        if n_rows > 0:
+            if width <= _WRMS_SINGLE_MAX:
+                bd = max(64, triton.next_power_of_2(width))
+                warps = 8 if bd >= 2048 else 4
+                _launch_wrms_single_fwd(
+                    x2d.device.index or 0,
+                    (n_rows,),
+                    (x2d.dtype, w_c.dtype, target_dtype, width, bd, warps),
+                    (x2d, w_c, out, r, n_rows, width, eps, bd),
+                    {"num_warps": warps},
+                )
+            else:
+                _launch_wrms_loop_fwd(
+                    x2d.device.index or 0,
+                    (n_rows,),
+                    (x2d.dtype, w_c.dtype, target_dtype, width, _WRMS_LOOP_BD),
+                    (x2d, w_c, out, r, n_rows, width, eps, _WRMS_LOOP_BD),
+                    {"num_warps": 8},
+                )
+        ctx.save_for_backward(x2d, w_c, r)
+        ctx.shape = shape
+        return out.view(shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x2d, w_c, r = ctx.saved_tensors
+        n_rows, width = x2d.shape
+        dy = grad_out.contiguous().view(n_rows, width)
+        dx = torch.empty_like(x2d)
+        if n_rows > 0:
+            if width <= _WRMS_SINGLE_MAX:
+                bd = max(64, triton.next_power_of_2(width))
+                warps = 8 if bd >= 2048 else 4
+                _launch_wrms_single_bwd(
+                    x2d.device.index or 0,
+                    (n_rows,),
+                    (x2d.dtype, w_c.dtype, dy.dtype, width, bd, warps),
+                    (x2d, w_c, r, dy, dx, n_rows, width, bd),
+                    {"num_warps": warps},
+                )
+            else:
+                _launch_wrms_loop_bwd(
+                    x2d.device.index or 0,
+                    (n_rows,),
+                    (x2d.dtype, w_c.dtype, dy.dtype, width, _WRMS_LOOP_BD),
+                    (x2d, w_c, r, dy, dx, n_rows, width, _WRMS_LOOP_BD),
+                    {"num_warps": 8},
+                )
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw_fp32 = torch.zeros((width,), device=x2d.device, dtype=torch.float32)
+            for s in range(0, n_rows, _SCALE_GRAD_ROWS):
+                e = min(s + _SCALE_GRAD_ROWS, n_rows)
+                dw_fp32 += (dy[s:e].float() * x2d[s:e].float() * r[s:e, None]).sum(dim=0)
+            dw = dw_fp32.to(w_c.dtype)
+        return dx.view(ctx.shape), dw, None, None
+
+
+def fused_weighted_rmsnorm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Fused weighted RMSNorm with optional direct output cast (eliminates fp32<->bf16 cast round-trips)."""
+    return _FusedWeightedRMSNorm.apply(hidden_states, weight, float(eps), out_dtype)
+
+
+def warm_weighted_rmsnorm_kernels(
+    device: torch.device, in_dtype: torch.dtype, weight_dtype: torch.dtype, out_dtype: torch.dtype, width: int
+) -> None:
+    """Compile the weighted RMSNorm + cast kernels at ``width``, forward and backward."""
+    x = torch.zeros(1, 4, width, device=device, dtype=in_dtype, requires_grad=True)
+    w = torch.ones(width, device=device, dtype=weight_dtype)
+    out = fused_weighted_rmsnorm(x, w, 1e-6, out_dtype=out_dtype)
+    torch.autograd.grad(out, (x,), torch.ones_like(out))
 
 
 def warm_head_l2_clip_kernels(

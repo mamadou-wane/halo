@@ -44,7 +44,10 @@ class KernelTiles(NamedTuple):
 
 
 # 16-bit tiles keyed per SM major (any other takes ``_DEFAULT_TILES``), and fp32 tiles up to head dim 64.
+# On SM10 (Blackwell B200/B300), sliding attention uses one unified 64x64 / 64x32 / 32x64 tile config across all
+# lengths (0 recompiles across lengths), while full attention (>=4096) dispatches 128x64 dQ (~1.37x) & 64x128 dKV (~1.43x).
 _TILES_BY_MAJOR = {10: KernelTiles(TileConfig(64, 64, 4, 2), TileConfig(64, 32, 8, 3), TileConfig(32, 64, 4, 3))}
+_SM10_FULL_LONG_TILES = KernelTiles(TileConfig(64, 64, 4, 2), TileConfig(128, 64, 8, 2), TileConfig(64, 128, 8, 2))
 _DEFAULT_TILES = KernelTiles(TileConfig(64, 32, 4, 3), TileConfig(64, 32, 8, 3), TileConfig(32, 64, 8, 2))
 _FP32_TILES = KernelTiles(TileConfig(64, 32, 4, 2), TileConfig(64, 32, 8, 2), TileConfig(32, 64, 8, 2))
 
@@ -473,10 +476,15 @@ def _grad_key_value_kernel(
     DV.store([batch, k0, kv_head * D], grad_value.to(DV.dtype).reshape(1, BN, D))
 
 
-def _tiles(dtype: torch.dtype, device: torch.device) -> KernelTiles:
+def _tiles(dtype: torch.dtype, device: torch.device, *, seq_len: int = 0, is_full: bool = False) -> KernelTiles:
     if dtype == torch.float32:
         return _FP32_TILES
-    return _TILES_BY_MAJOR.get(torch.cuda.get_device_capability(device)[0], _DEFAULT_TILES)
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 10:
+        if is_full and seq_len >= 4096:
+            return _SM10_FULL_LONG_TILES
+        return _TILES_BY_MAJOR[10]
+    return _TILES_BY_MAJOR.get(major, _DEFAULT_TILES)
 
 
 def _tiled(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
@@ -498,14 +506,14 @@ def _launch_shape(query, key, bias) -> dict:
 
 
 def _forward(
-    query, key, value, bias, sinks, mask: RowMask, scale: float, *, keep_fp32: bool
+    query, key, value, bias, sinks, mask: RowMask, scale: float, *, keep_fp32: bool, is_full: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The output, its log2 normalizer, and under ``keep_fp32`` the fp32 output the backward reads."""
     batch, seq_len, heads, _ = query.shape
     output = torch.empty_like(query)
     exact = torch.empty_like(query, dtype=torch.float32) if keep_fp32 else None
     lse = torch.empty(batch, heads, seq_len, dtype=torch.float32, device=query.device)
-    tiles = _tiles(query.dtype, query.device).forward
+    tiles = _tiles(query.dtype, query.device, seq_len=seq_len, is_full=is_full).forward
     _forward_kernel[(triton.cdiv(seq_len, tiles.queries), batch * heads)](
         _tiled(query, tiles.queries), _tiled(key, tiles.keys), _tiled(value, tiles.keys), bias, sinks, *mask,
         _tiled(output, tiles.queries), _tiled(output if exact is None else exact, tiles.queries), lse, seq_len,
@@ -517,12 +525,13 @@ def _forward(
 
 class _RelativeSinkAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, key, value, bias, sinks, first, valid, pad_free, scale):
+    def forward(ctx, query, key, value, bias, sinks, first, valid, pad_free, scale, is_full):
         output, lse, exact = _forward(
-            query, key, value, bias, sinks, RowMask(first, valid, pad_free), scale, keep_fp32=True
+            query, key, value, bias, sinks, RowMask(first, valid, pad_free), scale, keep_fp32=True, is_full=is_full
         )
         ctx.save_for_backward(query, key, value, bias, sinks, first, valid, pad_free, exact, lse)
         ctx.scale = scale
+        ctx.is_full = is_full
         return output
 
     @staticmethod
@@ -541,7 +550,7 @@ class _RelativeSinkAttention(torch.autograd.Function):
         delta = torch.empty_like(lse)
         qk_scale = ctx.scale * math.log2(math.e)
         shape = _launch_shape(query, key, bias)
-        tiles = _tiles(query.dtype, query.device)
+        tiles = _tiles(query.dtype, query.device, seq_len=seq_len, is_full=ctx.is_full)
         rows, keys = tiles.grad_query, tiles.grad_key_value
         _grad_query_kernel[(triton.cdiv(seq_len, rows.queries), batch * heads)](
             _tiled(query, rows.queries), _tiled(key, rows.keys), _tiled(value, rows.keys), bias, sinks, first, valid,
@@ -555,7 +564,7 @@ class _RelativeSinkAttention(torch.autograd.Function):
             _tiled(grad_value, keys.keys), seq_len, qk_scale, ctx.scale,
             BM=keys.queries, BN=keys.keys, num_warps=keys.warps, num_stages=keys.stages, **shape,
         )  # fmt: skip
-        return grad_query, grad_key, grad_value, grad_bias, grad_sinks, None, None, None, None
+        return grad_query, grad_key, grad_value, grad_bias, grad_sinks, None, None, None, None, None
 
 
 def _require_inputs(query, key, value, bias, sinks, mask: RowMask) -> None:
@@ -597,6 +606,8 @@ def relative_sink_attention(
     sinks: torch.Tensor,
     mask: RowMask,
     scale: float,
+    *,
+    is_full: bool = False,
 ) -> torch.Tensor:
     """``[batch, seq, heads, dim]`` attention of ``query`` (that shape) over ``key`` and ``value`` (``[batch, seq,
     kv_heads, dim]``, head ``h`` reading K/V head ``h // (heads // kv_heads)``). Query ``i`` reaches key ``j`` when
@@ -608,5 +619,5 @@ def relative_sink_attention(
         return dense_relative_sink_attention(query, key, value, bias, sinks, mask, scale)
     query, key, value, bias, sinks = (t.contiguous() for t in (query, key, value, bias, sinks))
     if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, bias, sinks)):
-        return _RelativeSinkAttention.apply(query, key, value, bias, sinks, *mask, scale)
-    return _forward(query, key, value, bias, sinks, mask, scale, keep_fp32=False)[0]
+        return _RelativeSinkAttention.apply(query, key, value, bias, sinks, *mask, scale, is_full)
+    return _forward(query, key, value, bias, sinks, mask, scale, keep_fp32=False, is_full=is_full)[0]

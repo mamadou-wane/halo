@@ -20,7 +20,11 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 INKLING2_CUDA_GRAPH_ENV = "HALO_INKLING2_CUDA_GRAPH"
-MAX_GRAPH_TOKENS = 4096
+MAX_GRAPH_TOKENS = 8192
+# Shapes up to 4096 tokens always capture; 4097..8192 capture when live free VRAM comfortably fits the graph pool.
+_BASE_GRAPH_TOKENS = 4096
+_BYTES_PER_GRAPH_TOKEN = 5 << 20
+_GRAPH_VRAM_HEADROOM = 16 << 30
 # Each graph pins a private pool sized to its shape; later shapes and recaptures past this stay eager.
 MAX_CAPTURES_PER_BACKBONE = 2
 _GRAPH_STATE_ATTR = "_halo_inkling2_graph_state"
@@ -65,6 +69,7 @@ class _GraphEntry:
     fwd_graph: torch.cuda.CUDAGraph
     bwd_graph: torch.cuda.CUDAGraph
     replays: int = 0
+    static_grad_flats: tuple[tuple[torch.Tensor, tuple[tuple[nn.Parameter, int, int], ...]], ...] = ()
 
 
 @dataclasses.dataclass
@@ -287,34 +292,87 @@ class _GraphedBackbone(torch.autograd.Function):
         entry: _GraphEntry = ctx.entry
         try:
             entry.static_grad_out.copy_(grad_out)
-            # Seed the static grads with the live p.grad so the captured AccumulateGrad adds each looped-layer
-            # contribution in eager's order, then write the sums back.
-            pairs = list(zip(entry.trainable, entry.static_grads, strict=True))
-            held = [(static, param.grad) for param, static in pairs if param.grad is not None]
-            fresh = [(param, static) for param, static in pairs if param.grad is None]
-            if held:
-                torch._foreach_copy_([static for static, _ in held], [grad for _, grad in held])
-            if fresh:
-                torch._foreach_zero_([static for _, static in fresh])
-            entry.bwd_graph.replay()
-            if held:
-                torch._foreach_copy_([grad for _, grad in held], [static for static, _ in held])
-            for param, static in fresh:
-                param.grad = static.clone()  # the next replay overwrites static
+            # Fast path (zero_grad(set_to_none=True)): zero and clone one flat slab per dtype instead of 240 launches.
+            if entry.static_grad_flats and all(param.grad is None for param in entry.trainable):
+                for flat, _ in entry.static_grad_flats:
+                    flat.zero_()
+                entry.bwd_graph.replay()
+                for flat, specs in entry.static_grad_flats:
+                    cloned = flat.clone()
+                    for param, start, end in specs:
+                        param.grad = cloned[start:end].view(param.shape)
+            else:
+                # Seed the static grads with the live p.grad so the captured AccumulateGrad adds each looped-layer
+                # contribution in eager's order, then write the sums back.
+                pairs = list(zip(entry.trainable, entry.static_grads, strict=True))
+                held = [(static, param.grad) for param, static in pairs if param.grad is not None]
+                fresh = [(param, static) for param, static in pairs if param.grad is None]
+                if held:
+                    torch._foreach_copy_([static for static, _ in held], [grad for _, grad in held])
+                if fresh:
+                    torch._foreach_zero_([static for _, static in fresh])
+                entry.bwd_graph.replay()
+                if held:
+                    torch._foreach_copy_([grad for _, grad in held], [static for static, _ in held])
+                for param, static in fresh:
+                    param.grad = static.clone()  # the next replay overwrites static
         finally:
             ctx.pending.release()
         return (None,) * (4 + len(entry.trainable))
+
+
+def _allocate_static_grads(
+    trainable: tuple[nn.Parameter, ...], device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], tuple[tuple[torch.Tensor, tuple[tuple[nn.Parameter, int, int], ...]], ...]]:
+    """Pack per-parameter static grad buffers into one 16-byte-aligned slab per dtype so fresh-step zero/clone is one
+    kernel launch instead of ``len(trainable)`` launches."""
+    by_dtype: dict[torch.dtype, list[tuple[int, nn.Parameter]]] = {}
+    for idx, param in enumerate(trainable):
+        by_dtype.setdefault(param.dtype, []).append((idx, param))
+    grads: list[torch.Tensor | None] = [None] * len(trainable)
+    flats: list[tuple[torch.Tensor, tuple[tuple[nn.Parameter, int, int], ...]]] = []
+    for dtype, items in by_dtype.items():
+        align = max(1, 16 // dtype.itemsize)
+        cursor = 0
+        offsets: list[tuple[int, nn.Parameter, int, int]] = []
+        for idx, param in items:
+            n = param.numel()
+            start = cursor
+            end = start + n
+            offsets.append((idx, param, start, end))
+            cursor = ((end + align - 1) // align) * align if n else cursor
+        flat = torch.zeros(cursor, device=device, dtype=dtype)
+        specs: list[tuple[nn.Parameter, int, int]] = []
+        for idx, param, start, end in offsets:
+            grads[idx] = flat[start:end].view(param.shape)
+            specs.append((param, start, end))
+        flats.append((flat, tuple(specs)))
+    return tuple(g for g in grads if g is not None), tuple(flats)
 
 
 def _capture_entry(
     prepared: _PreparedGraphCall, modules: tuple, fingerprint: tuple, trainable: tuple[nn.Parameter, ...]
 ) -> _GraphEntry | None:
     device = prepared.input_ids.device
+    tokens = prepared.input_ids.numel()
+    if device.type == "cuda" and tokens > _BASE_GRAPH_TOKENS:
+        torch.cuda.empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        required = tokens * _BYTES_PER_GRAPH_TOKEN + _GRAPH_VRAM_HEADROOM
+        if free_bytes < required:
+            logger.info(
+                "Skipping Inkling 2 CUDA graph capture for shape=%s restarts=%s: %.1f GiB free < %.1f GiB required",
+                tuple(prepared.input_ids.shape),
+                prepared.restarts,
+                free_bytes / (1 << 30),
+                required / (1 << 30),
+            )
+            return None
     orig_stream = torch.cuda.current_stream(device)
     saved_grads = [param.grad for param in trainable]
     static_ids = prepared.input_ids.clone()
     static_pos = _build_static_pos(prepared.input_ids, prepared.position_ids)
-    static_grads = tuple(torch.zeros_like(param) for param in trainable)
+    static_grads, static_grad_flats = _allocate_static_grads(trainable, device)
     side_stream = torch.cuda.Stream(device=device)
 
     def forward_text() -> torch.Tensor:
@@ -401,6 +459,7 @@ def _capture_entry(
         static_out=static_out,
         static_grad_out=static_grad_out,
         static_grads=static_grads,
+        static_grad_flats=static_grad_flats,
         fwd_graph=fwd_graph,
         bwd_graph=bwd_graph,
     )

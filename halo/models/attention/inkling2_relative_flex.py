@@ -141,6 +141,7 @@ def inkling2_relative_flex_attention(
         sinks.squeeze(-1).transpose(1, 2),
         mask,
         scaling,
+        is_full=sliding_window is None,
     )
     return output, None
 
@@ -182,25 +183,31 @@ def warm_inkling2_relative_flex_kernels(
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.extent, 128)
-        seq = 2 * span + 3  # two documents, past the relative extent and off the tile edge
-        position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
+        # Warm both SM10 tile tiers (unified sliding/short + full >=4096) with zero mid-step compilation.
+        warm_specs = [(2 * span + 3, call.extent)]
+        if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10 and dtype != torch.float32:
+            warm_specs = [(2 * span + 3, call.extent), (4096, None)]
+        for seq, win in warm_specs:
+            half = min(span, seq // 2)
+            position_ids = torch.cat([torch.arange(half), torch.arange(seq - half)]).to(device).unsqueeze(0)
 
-        for records_grad in (False, True):
+            for records_grad in (False, True):
 
-            def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
-                return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+                def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+                    return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
 
-            out, _ = inkling2_relative_flex_attention(
-                None,
-                zeros(1, seq, call.heads, call.head_dim).transpose(1, 2),
-                zeros(1, seq, call.kv_heads, call.head_dim).transpose(1, 2),
-                zeros(1, seq, call.kv_heads, call.head_dim).transpose(1, 2),
-                None,
-                call.scaling,
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
-                sinks=zeros(1, seq, call.heads).transpose(1, 2).unsqueeze(-1),
-                position_ids=position_ids,
-            )
-            if records_grad:
-                out.sum().backward()
+                out, _ = inkling2_relative_flex_attention(
+                    None,
+                    zeros(1, seq, call.heads, call.head_dim).transpose(1, 2),
+                    zeros(1, seq, call.kv_heads, call.head_dim).transpose(1, 2),
+                    zeros(1, seq, call.kv_heads, call.head_dim).transpose(1, 2),
+                    None,
+                    call.scaling,
+                    sliding_window=win,
+                    position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
+                    sinks=zeros(1, seq, call.heads).transpose(1, 2).unsqueeze(-1),
+                    position_ids=position_ids,
+                )
+                if records_grad:
+                    out.sum().backward()
     logger.info(f"Compiled the {INKLING2_RELATIVE_FLEX} kernels of {len(calls)} call(s) (forward and backward)")
