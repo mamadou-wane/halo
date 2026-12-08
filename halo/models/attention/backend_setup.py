@@ -43,14 +43,26 @@ FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+# On a scalar max_seqlen tensor, as ``(version, int_value)``.
+_INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
 
 
+def _memoized_tensor_int(tensor: torch.Tensor) -> int:
+    if tensor.is_inference():
+        return int(tensor)
+    memo = getattr(tensor, _INT_SEQLEN_MEMO_ATTR, None)
+    if memo is None or memo[0] != tensor._version:
+        memo = (tensor._version, int(tensor))
+        setattr(tensor, _INT_SEQLEN_MEMO_ATTR, memo)
+    return memo[1]
+
+
 def patch_transformers_flash_varlen_int_seqlen() -> None:
     """Pass varlen ``max_seqlen_{q,k}`` as python ints. FA4 compiles its head_dim-256 varlen kernels one way for a
-    host-int bound and another for a tensor one; the warm-up warms the int variant, at one ``.item()`` per call."""
+    host-int bound and another for a tensor one; the warm-up warms the int variant, at one ``.item()`` per tensor."""
     fn = flash_utils._process_flash_attention_kwargs
     if getattr(fn, "_halo_int_seqlen", False):
         return
@@ -61,13 +73,13 @@ def patch_transformers_flash_varlen_int_seqlen() -> None:
         mq = flash_kwargs.get("max_seqlen_q")
         mk = flash_kwargs.get("max_seqlen_k")
         if torch.is_tensor(mq):
-            flash_kwargs["max_seqlen_q"] = int(mq)
+            flash_kwargs["max_seqlen_q"] = _memoized_tensor_int(mq)
             # transformers aliases max_seqlen_k to the same tensor to save a sync; keep the alias.
             if mk is mq:
                 flash_kwargs["max_seqlen_k"] = flash_kwargs["max_seqlen_q"]
                 return flash_kwargs
         if torch.is_tensor(mk):
-            flash_kwargs["max_seqlen_k"] = int(mk)
+            flash_kwargs["max_seqlen_k"] = _memoized_tensor_int(mk)
         return flash_kwargs
 
     wrapped._halo_int_seqlen = True

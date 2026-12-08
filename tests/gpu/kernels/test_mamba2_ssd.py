@@ -276,7 +276,8 @@ def _check_grouped_gated_rmsnorm() -> None:
 
 
 def _run_counting_routes(fn):
-    counts = {"fused_scan": 0, "fused_norm": 0, "eager_scan": 0}
+    counts = {"fused_mixer": 0, "fused_scan": 0, "fused_norm": 0, "eager_scan": 0}
+    orig_fm = nemotron_h.fused_nemotron_mamba2_path
     orig_fs = nemotron_h.fused_mamba2_chunk_scan
     orig_fn = nemotron_h.fused_grouped_gated_rmsnorm
     orig_es = nemotron_h._grouped_chunk_scan
@@ -289,6 +290,7 @@ def _run_counting_routes(fn):
         return _inner
 
     with (
+        patch.object(nemotron_h, "fused_nemotron_mamba2_path", _wrap("fused_mixer", orig_fm)),
         patch.object(nemotron_h, "fused_mamba2_chunk_scan", _wrap("fused_scan", orig_fs)),
         patch.object(nemotron_h, "fused_grouped_gated_rmsnorm", _wrap("fused_norm", orig_fn)),
         patch.object(nemotron_h, "_grouped_chunk_scan", _wrap("eager_scan", orig_es)),
@@ -307,7 +309,12 @@ def _check_tiny_model_warmup_routing_and_zero_spills() -> None:
     ref_bf16 = copy.deepcopy(m_bf16)
     n_mamba = sum(isinstance(m, nm.NemotronHMamba2Mixer) for m in m_bf16.modules())
     assert n_mamba > 0
-    expected = {"fused_scan": n_mamba, "fused_norm": n_mamba, "eager_scan": 0}
+    has_fused_mixer = nemotron_h._CONV1D_FWD_FN is not None and nemotron_h._CONV1D_BWD_FN is not None
+    expected = (
+        {"fused_mixer": n_mamba, "fused_scan": 0, "fused_norm": 0, "eager_scan": 0}
+        if has_fused_mixer
+        else {"fused_mixer": 0, "fused_scan": n_mamba, "fused_norm": n_mamba, "eager_scan": 0}
+    )
     after_bf16 = _finalize_from_cold_caches(m_bf16)
 
     vocab = m_bf16.get_input_embeddings().num_embeddings

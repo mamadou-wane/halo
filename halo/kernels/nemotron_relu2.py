@@ -37,14 +37,25 @@ def _relu2_fwd_kernel(
 ):
     pid = tl.program_id(0).to(tl.int64)
     if ALIGNED_8:
-        n_elements = tl.multiple_of(n_elements, 8)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-    xf = x.to(tl.float32)
-    r = tl.maximum(xf, 0.0)
-    y = (r * r).to(x.dtype)
-    tl.store(y_ptr + offs, y, mask=mask)
+        # 2D [BLOCK_SIZE // 8, 8] with an unmasked inner-8 vector axis lets Triton prove uniform per-row predication
+        # and emit 128-bit ld.global.v4.b32 / st.global.v4.b32 instead of scalar 2-byte bf16 loads/stores.
+        n_rows = n_elements // 8
+        row_offs = pid * (BLOCK_SIZE // 8) + tl.arange(0, BLOCK_SIZE // 8).to(tl.int64)
+        row_mask = row_offs < n_rows
+        offs = row_offs[:, None] * 8 + tl.arange(0, 8)[None, :]
+        x = tl.load(x_ptr + offs, mask=row_mask[:, None], other=0.0)
+        xf = x.to(tl.float32)
+        r = tl.maximum(xf, 0.0)
+        y = (r * r).to(x.dtype)
+        tl.store(y_ptr + offs, y, mask=row_mask[:, None])
+    else:
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+        xf = x.to(tl.float32)
+        r = tl.maximum(xf, 0.0)
+        y = (r * r).to(x.dtype)
+        tl.store(y_ptr + offs, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -58,15 +69,25 @@ def _relu2_bwd_kernel(
 ):
     pid = tl.program_id(0).to(tl.int64)
     if ALIGNED_8:
-        n_elements = tl.multiple_of(n_elements, 8)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
-    xf = x.to(tl.float32)
-    dyf = dy.to(tl.float32)
-    dx = tl.where(xf > 0.0, 2.0 * xf * dyf, 0.0).to(x.dtype)
-    tl.store(dx_ptr + offs, dx, mask=mask)
+        n_rows = n_elements // 8
+        row_offs = pid * (BLOCK_SIZE // 8) + tl.arange(0, BLOCK_SIZE // 8).to(tl.int64)
+        row_mask = row_offs < n_rows
+        offs = row_offs[:, None] * 8 + tl.arange(0, 8)[None, :]
+        x = tl.load(x_ptr + offs, mask=row_mask[:, None], other=0.0)
+        dy = tl.load(dy_ptr + offs, mask=row_mask[:, None], other=0.0)
+        xf = x.to(tl.float32)
+        dyf = dy.to(tl.float32)
+        dx = tl.where(xf > 0.0, 2.0 * xf * dyf, 0.0).to(x.dtype)
+        tl.store(dx_ptr + offs, dx, mask=row_mask[:, None])
+    else:
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
+        xf = x.to(tl.float32)
+        dyf = dy.to(tl.float32)
+        dx = tl.where(xf > 0.0, 2.0 * xf * dyf, 0.0).to(x.dtype)
+        tl.store(dx_ptr + offs, dx, mask=mask)
 
 
 def relu2_fwd(x: torch.Tensor) -> torch.Tensor:

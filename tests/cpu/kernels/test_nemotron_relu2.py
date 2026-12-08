@@ -4,6 +4,7 @@ fallback guards, env toggle, and EP layer activation identity."""
 
 from __future__ import annotations
 
+import inspect
 import re
 import subprocess
 import tempfile
@@ -85,7 +86,7 @@ def test_relu2_kernels_match_reference_interpreted():
 @pytest.mark.parametrize("aligned_8", [True, False], ids=["aligned8", "tail"])
 def test_relu2_kernels_compile_with_zero_spills(arch, aligned_8):
     target = GPUTarget("cuda", arch, 32)
-    ptxas = get_ptxas().path
+    ptxas = get_ptxas().path if not inspect.signature(get_ptxas).parameters else get_ptxas(arch).path
     specs = [
         (
             "fwd",
@@ -123,8 +124,16 @@ def test_relu2_kernels_compile_with_zero_spills(arch, aligned_8):
             attrs=attrs,
         )
         compiled = triton.compile(src, target=target, options={"num_warps": _NUM_WARPS})
+        ptx = compiled.asm["ptx"]
+        if aligned_8:
+            assert "ld.global.v4.b32" in ptx and "st.global.v4.b32" in ptx, (
+                f"{name} sm_{arch} aligned8 failed to vectorize to 128-bit loads/stores"
+            )
+            assert "ld.global.b16" not in ptx and "st.global.b16" not in ptx, (
+                f"{name} sm_{arch} aligned8 emitted scalar 2-byte bf16 memory ops"
+            )
         with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as ptx_file:
-            ptx_file.write(compiled.asm["ptx"])
+            ptx_file.write(ptx)
             ptx_file.flush()
             proc = subprocess.run(
                 [ptxas, "-v", f"-arch=sm_{arch}a", ptx_file.name, "-o", "/dev/null"],

@@ -41,8 +41,8 @@ _wrapped_flash_impls: set[str] = set()
 
 
 def uses_nemotron_strict_sac() -> bool:
-    """Read per call so tests and A/Bs toggle without reinstalling patches."""
-    return env_flag("HALO_NEMOTRON_STRICT_SAC", True)
+    """Read per call so tests and A/Bs toggle without reinstalling patches. Off by default; opt-in via env."""
+    return env_flag("HALO_NEMOTRON_STRICT_SAC", False)
 
 
 def _detach_flash_result(res):

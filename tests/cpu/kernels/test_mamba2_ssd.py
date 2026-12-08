@@ -147,7 +147,7 @@ def _check_direct_dda(Q, S, single_row_dom, seed):
     param = torch.empty((3, B * nc, H))
     _cbwd[(B * nc, H)](
         dt, a, a, dt_out, ddt_out, intra, off_row, off_col, u_st, dda_off, dda_part, dd_part, ddt_raw, param,
-        S, nc, dt.stride(0), dt.stride(1), 0.0, 1e30,
+        S, nc, dt.stride(0), dt.stride(1), ddt_raw.stride(1), 0.0, 1e30,
         HAS_BIAS=False, HAS_D=False, DT_SOFTPLUS=False, H=H, Q=Q, BQ=Q,
         N_Q=NQ, BM_DCB=BM, N_N=N_N, N_PN=N_PN, BPN_PART=4,
         **_m._LAUNCH_CFGS[_cbwd],
@@ -228,13 +228,28 @@ print({_MARKER!r} + "|".join(findings))
 """
 
 _BF16_PTRS = frozenset(
-    {"x_ptr", "dt_ptr", "b_ptr", "c_ptr", "d_ptr", "bias_ptr", "ddt_raw_ptr", "g_ptr", "w_ptr", "dg_ptr"}
+    {
+        "x_ptr",
+        "dt_ptr",
+        "b_ptr",
+        "c_ptr",
+        "d_ptr",
+        "bias_ptr",
+        "ddt_raw_ptr",
+        "dx_ptr",
+        "db_ptr",
+        "dc_ptr",
+        "g_ptr",
+        "w_ptr",
+        "dg_ptr",
+    }
 )
 _I32_PTRS = frozenset({"seq_ptr"})
 _I64_SCALARS = frozenset(
     {
         "sdt_b",
         "sdt_s",
+        "sddt_s",
         "sx_b",
         "sx_s",
         "sx_h",
@@ -244,10 +259,14 @@ _I64_SCALARS = frozenset(
         "sc_b",
         "sc_s",
         "sc_g",
+        "sdx_s",
+        "sdb_s",
+        "sdc_s",
         "sseq_b",
         "sx_m",
         "sg_m",
         "sdy_m",
+        "sdg_m",
     }
 )
 _FP32_SCALARS = frozenset({"dt_min", "dt_max", "eps"})
@@ -259,7 +278,7 @@ def _arg_type(name: str, const: dict, *, stride_type: str = "i64") -> str:
     if name in _I32_PTRS:
         return "*fp32" if const.get("HAS_SEQ_IDX") is False else "*i32"
     if name in _BF16_PTRS:
-        return "*fp32" if const.get("DOT_PREC") == 0 else "*bf16"
+        return "*fp32" if (const.get("DOT_PREC") == 0 or const.get("OFF_PREC") == 0) else "*bf16"
     if name.endswith("_ptr"):
         return "*fp32"
     if name in _I64_SCALARS:
@@ -316,29 +335,37 @@ def _compile_and_check_ptxas(
 
 
 def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
-    base = {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
+    base = {"HAS_SEQ_IDX": True, "H": 128, "R": 16, "P": 64, "N": 128, "Q": 128}
+    base_tf32 = base | {"DOT_PREC": 3}
+    base_split = base | {"OFF_PREC": 1, "INTRA_PREC": 3}
     specs = (
         (mamba2_ssd._chunk_cumsum_fwd_kernel, {"HAS_BIAS": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128}),
-        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "HAS_D": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128, "N_Q": 4, "BM_DCB": 32, "N_N": 4, "N_PN": 32, "BPN_PART": 32}),
-        (mamba2_ssd._chunk_state_fwd_kernel, base | {"BP": 64, "BN": 64, "BK": 64}),
+        (mamba2_ssd._chunk_cumsum_bwd_kernel, {"HAS_BIAS": True, "HAS_D": True, "DT_SOFTPLUS": True, "H": 128, "Q": 128, "BQ": 128, "N_Q": 4, "BM_DCB": 32, "N_N": 2, "N_PN": 32, "BPN_PART": 32}),
+        (mamba2_ssd._chunk_state_fwd_kernel, base_tf32 | {"BP": 64, "BN": 64, "BK": 64}),
         (mamba2_ssd._state_passing_fwd_kernel, {"HAS_INIT": False, "HAS_FINAL": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256}),
         (mamba2_ssd._state_passing_bwd_kernel, {"HAS_INIT": False, "HAS_DFIN": False, "HAS_SEQ_IDX": True, "H": 128, "PN": 8192, "Q": 128, "BPN": 256, "N_PN": 32}),
         (mamba2_ssd._bmm_cb_fwd_kernel, {"DOT_PREC": 1, "G": 8, "N": 128, "Q": 128, "BM": 64, "BN": 64, "BK": 64}),
-        (mamba2_ssd._chunk_scan_fwd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
-        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base | {"BP": 64, "BN": 64, "BK": 64}),
+        (mamba2_ssd._chunk_scan_fwd_kernel, base_split | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
+        (mamba2_ssd._chunk_scan_bwd_dstates_kernel, base_tf32 | {"BP": 64, "BN": 64, "BK": 64}),
         (mamba2_ssd._bwd_dcb_kernel, {"HAS_SEQ_IDX": True, "DOT_PREC": 3, "H": 128, "G": 8, "R": 16, "P": 64, "Q": 128, "BM": 32, "BN": 32, "BP": 64, "N_Q": 4}),
-        (mamba2_ssd._bwd_dc_kernel, base | {"G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4}),
-        (mamba2_ssd._bwd_db_kernel, base | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}),
-        (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
-        (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "OUT_FP32": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
+        (mamba2_ssd._bwd_dc_kernel, base | {"OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64, "N_N": 2}),
+        (mamba2_ssd._bwd_db_kernel, base_split | {"G": 8, "BM": 64, "BN": 64, "BK": 64, "BP": 64}),
+        (mamba2_ssd._bwd_dx_ddt_dda_dd_kernel, base | {"HAS_D": True, "OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}),
+        (mamba2_ssd._grouped_gated_rmsnorm_fwd_kernel, {"HAS_GATE": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
         (mamba2_ssd._grouped_gated_rmsnorm_bwd_kernel, {"HAS_GATE": True, "COMPUTE_DW": True, "N_GROUPS": 8, "GROUP_SIZE": 1024, "BLOCK": 1024}),
     )  # fmt: skip
     assert {fn for fn, _ in specs} == set(mamba2_ssd._ALL_TRITON_KERNELS)
     extra_specs = (
         (
+            mamba2_ssd._chunk_scan_fwd_kernel,
+            base | {"HAS_D": True, "OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64},
+            {"num_warps": 8, "num_stages": 1, "maxnreg": 255},
+            "i64",
+        ),
+        (
             mamba2_ssd._chunk_scan_bwd_dstates_kernel,
-            base | {"HAS_SEQ_IDX": False, "BP": 64, "BN": 64, "BK": 64},
-            None,
+            base_tf32 | {"HAS_SEQ_IDX": False, "BP": 64, "BN": 64, "BK": 64},
+            {"num_warps": 4, "num_stages": 1},
             "i64",
         ),
         (
@@ -348,9 +375,15 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
             "i64",
         ),
         (
+            mamba2_ssd._bwd_dc_kernel,
+            base | {"OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BN": 32, "BK": 64, "BP": 64, "N_N": 4},
+            None,
+            "i64",
+        ),
+        (
             mamba2_ssd._bwd_db_kernel,
-            {"HAS_SEQ_IDX": False, "DOT_PREC": 0, "H": 8, "G": 2, "R": 4, "P": 64, "N": 128, "Q": 128, "BM": 32, "BN": 32, "BK": 32, "BP": 32},
-            {"num_warps": 4, "num_stages": 2},
+            {"HAS_SEQ_IDX": False, "OFF_PREC": 0, "INTRA_PREC": 0, "H": 8, "G": 2, "R": 4, "P": 64, "N": 128, "Q": 128, "BM": 32, "BN": 32, "BK": 32, "BP": 32},
+            {"num_warps": 8, "num_stages": 2},
             "i32",
         ),
     )  # fmt: skip
@@ -372,7 +405,7 @@ def test_all_mamba2_ssd_kernels_compile_for_sm90_and_sm103():
                     )
 
     # Negative control: verify the SM90 TTGIR pendings check catches the pipelined wgmma register-A UB on (8, 2).
-    scan_const = base | {"HAS_D": True, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}
+    scan_const = base | {"HAS_D": True, "OFF_PREC": 3, "INTRA_PREC": 3, "G": 8, "BM": 64, "BP": 64, "BK": 64, "BN": 64}
     bad_pendings, _ = _compile_and_check_ptxas(
         mamba2_ssd._chunk_scan_fwd_kernel, scan_const, {"num_warps": 8, "num_stages": 2}, 90
     )
@@ -399,14 +432,14 @@ def test_resolve_launch_cfg_gates_maxnreg_to_sm10x():
     for fn in gated:
         assert "maxnreg" not in mamba2_ssd._resolve_launch_cfg(fn, capability=(9, 0))
     assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_fwd_kernel, capability=(9, 0)) == {
-        "num_warps": 8,
-        "num_stages": 1,
+        "num_warps": 4,
+        "num_stages": 2,
         "maxnreg": 255,
     }
 
     # Device-query path and fp32 base_cfg overrides respect compute capability major 10.
     cuda0 = torch.device("cuda", 0)
-    fp32_db = {"num_warps": 4, "num_stages": 2}
+    fp32_db = {"num_warps": 8, "num_stages": 2}
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
         assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._chunk_scan_bwd_dstates_kernel, cuda0) == {
             "num_warps": 4,
@@ -414,7 +447,7 @@ def test_resolve_launch_cfg_gates_maxnreg_to_sm10x():
             "maxnreg": 255,
         }
         assert mamba2_ssd._resolve_launch_cfg(mamba2_ssd._bwd_db_kernel, cuda0, base_cfg=fp32_db) == {
-            "num_warps": 4,
+            "num_warps": 8,
             "num_stages": 2,
             "maxnreg": 128,
         }
@@ -439,7 +472,7 @@ def test_every_mamba2_launch_site_forwards_device_and_gates_sm10x():
         mamba2_ssd._chunk_scan_bwd_dstates_kernel: {"num_warps": 8, "num_stages": 3},
         mamba2_ssd._bwd_dcb_kernel: {"num_warps": 8, "num_stages": 2},
         mamba2_ssd._bwd_dc_kernel: {"num_warps": 8, "num_stages": 2},
-        mamba2_ssd._bwd_db_kernel: {"num_warps": 4, "num_stages": 2},
+        mamba2_ssd._bwd_db_kernel: {"num_warps": 8, "num_stages": 2},
         mamba2_ssd._bwd_dx_ddt_dda_dd_kernel: {"num_warps": 8, "num_stages": 2},
     }
 
@@ -583,6 +616,43 @@ def test_mamba2_routing_fallback_logging_and_warmup_rng(caplog):
         )
     assert not hasattr(mamba2_ssd, "can_fuse_mamba2_chunk_scan")
     assert not hasattr(mamba2_ssd, "can_fuse_grouped_gated_rmsnorm")
+
+    # _canonicalize_seq_idx memoizes by tensor version and invalidates on in-place mutation.
+    sq_m = torch.tensor([[0, 0, 5, 5, 0]], dtype=torch.int32)
+    c1 = mamba2_ssd._canonicalize_seq_idx(sq_m)
+    c2 = mamba2_ssd._canonicalize_seq_idx(sq_m)
+    assert c1 is c2
+    assert c1.tolist() == [[0, 0, 1, 1, 2]]
+    sq_m[0, 2] = 0
+    c3 = mamba2_ssd._canonicalize_seq_idx(sq_m)
+    assert c3 is not c1 and c3.tolist() == [[0, 0, 0, 1, 2]]
+
+    # _memoized_packed_varlen_kwargs caches packed (cu_seq_lens, int max_length) once per position_ids version.
+    pos_m = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], dtype=torch.long)
+    calls = {"packed": 0, "prep": 0}
+    orig_packed = nemotron_h.flash_utils._is_packed_sequence
+    orig_prep = nemotron_h.flash_utils.prepare_fa_kwargs_from_position_ids
+
+    def _cnt_packed(*a, **kw):
+        calls["packed"] += 1
+        return orig_packed(*a, **kw)
+
+    def _cnt_prep(*a, **kw):
+        calls["prep"] += 1
+        return orig_prep(*a, **kw)
+
+    with (
+        patch.object(nemotron_h.flash_utils, "_is_packed_sequence", _cnt_packed),
+        patch.object(nemotron_h.flash_utils, "prepare_fa_kwargs_from_position_ids", _cnt_prep),
+    ):
+        v1 = nemotron_h._memoized_packed_varlen_kwargs(pos_m, 1)
+        v2 = nemotron_h._memoized_packed_varlen_kwargs(pos_m, 1)
+        assert v1 == v2 and v1 is not None
+        assert isinstance(v1[2], int) and isinstance(v1[3], int) and v1[2] == 4 and v1[0].tolist() == [0, 3, 7]
+        assert calls == {"packed": 1, "prep": 1}
+        pos_m.copy_(torch.arange(7, dtype=torch.long).unsqueeze(0))
+        v3 = nemotron_h._memoized_packed_varlen_kwargs(pos_m, 1)
+        assert v3 is None and calls == {"packed": 2, "prep": 1}
 
     # warm_registered_kernels isolates CPU RNG state.
     def _rng_warmup(_model):

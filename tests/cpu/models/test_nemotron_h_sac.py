@@ -158,8 +158,8 @@ class _FakeCudaTensor(nn.Parameter):
 
 
 def test_shared_mlp_sac_memory_budget_and_guards(monkeypatch):
-    """Budget skips <4k tokens, caches all 23 layers at 4k..32k, caps 49k to top 18 layers (6.12 GiB <= 6.2 GiB),
-    skips frozen/hooked/LoRA MLPs, and honors HALO_NEMOTRON_STRICT_SAC=0."""
+    """Off by default; when opted in via HALO_NEMOTRON_STRICT_SAC=1, budget skips <4k tokens, caches all 23 layers
+    at 4k..32k, caps 49k to top 18 layers (6.12 GiB <= 6.2 GiB), skips frozen/hooked/LoRA MLPs, and honors =0."""
     cfg = NemotronHConfig(
         **{
             **TINY_NEMOTRON_H_CONFIG,
@@ -175,7 +175,13 @@ def test_shared_mlp_sac_memory_budget_and_guards(monkeypatch):
         # Use a zero-stride broadcast view? No, numel() checks element count; keep hidden=16 so 49152*16*2 = 1.5 MB!
         return _FakeCudaTensor(torch.empty((1, tokens, 16), dtype=torch.bfloat16))
 
+    # Default off: strict SAC is opt-in.
     monkeypatch.delenv("HALO_NEMOTRON_STRICT_SAC", raising=False)
+    assert uses_nemotron_strict_sac() is False
+    assert shared_mlp_sac_eligible(mlp, fake_x(16384)) is False
+
+    # Opt-in enables the budget and eligibility guards.
+    monkeypatch.setenv("HALO_NEMOTRON_STRICT_SAC", "1")
     assert uses_nemotron_strict_sac() is True
 
     # Below 4k tokens: disabled (avoids memory regression on 1k/2k where base headroom is ~0).
