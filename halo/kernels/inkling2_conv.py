@@ -633,12 +633,16 @@ def warm_short_conv_kernels(
         # Site 1a: boundary post_attn_conv -> fp32 (no residual add)
         out_f = fused_short_conv(x, w, None, None, 1.0, out_dtype=torch.float32)
         torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
-        # Site 1b: non-boundary post_attn_conv + bf16 block_residual -> fp32
+        # Site 1b: non-boundary post_attn_conv + dtype block_residual -> fp32
         res_dt = torch.zeros_like(x, requires_grad=True)
         out_r1 = fused_short_conv(x, w, None, None, 1.0, residual_add=res_dt, out_dtype=torch.float32)
         torch.autograd.grad(out_r1, (x, res_dt), torch.ones_like(out_r1))
-        # Site 2: post_mlp_conv + fp32 residual -> dtype
+        # Site 1c (fp32 masters + autocast): bf16 conv + fp32 residual -> fp32
         res_f = torch.zeros(1, 8, channels, device=device, dtype=torch.float32, requires_grad=True)
+        if dtype != torch.float32:
+            out_r3 = fused_short_conv(x, w, None, None, 1.0, residual_add=res_f, out_dtype=torch.float32)
+            torch.autograd.grad(out_r3, (x, res_f), torch.ones_like(out_r3))
+        # Site 2: post_mlp_conv + fp32 residual -> dtype
         out_r2 = fused_short_conv(x, w, None, None, 1.0, residual_add=res_f, out_dtype=dtype)
         torch.autograd.grad(out_r2, (x, res_f), torch.ones_like(out_r2))
 

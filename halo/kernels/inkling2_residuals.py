@@ -894,6 +894,8 @@ def fused_message_mix_rmsnorm(
 
 def warm_message_mix_rmsnorm_kernels(
     device: torch.device,
+    h_dtype: torch.dtype,
+    m_dtype: torch.dtype,
     fg_dtype: torch.dtype,
     mg_dtype: torch.dtype,
     norm_dtype: torch.dtype,
@@ -901,8 +903,8 @@ def warm_message_mix_rmsnorm_kernels(
     hidden: int,
 ) -> None:
     """Compile the fused message-mix + weighted RMSNorm kernels for both unpacked and 2H-packed logits."""
-    h = torch.zeros(1, 4, hidden, device=device, dtype=torch.float32, requires_grad=True)
-    m_buf = torch.zeros(1, 4, 4, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    h = torch.zeros(1, 4, hidden, device=device, dtype=h_dtype, requires_grad=True)
+    m_buf = torch.zeros(1, 4, 4, hidden, device=device, dtype=m_dtype, requires_grad=True)
     m = m_buf[:, :, 0, :]
     w = torch.ones(hidden, device=device, dtype=norm_dtype)
     fl = torch.zeros(1, 4, hidden, device=device, dtype=fg_dtype, requires_grad=True)

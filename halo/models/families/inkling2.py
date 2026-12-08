@@ -1719,10 +1719,28 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                     calls.add((warm_message_gate_kernels, device, *(w.dtype for w in weights), hidden))
                 calls.update((warm_message_gate_kernels, device, dt, dt, dt, hidden) for dt in compute_dtypes)
                 fg_dt, mg_dt = weights[1].dtype, weights[2].dtype
-                for dt in dtypes_for(weights[0].dtype):
+                dts = dtypes_for(weights[0].dtype)
+                gate_dts = tuple(dict.fromkeys((*dts, fg_dt)))
+                for dt in dts:
                     for norm_dt in dict.fromkeys((dt, torch.float32)):
-                        calls.add((warm_message_mix_rmsnorm_kernels, device, fg_dt, mg_dt, norm_dt, dt, hidden))
-                        calls.add((warm_message_mix_rmsnorm_kernels, device, dt, dt, norm_dt, dt, hidden))
+                        for h_dt in dict.fromkeys((dt, torch.float32)):
+                            calls.add(
+                                (warm_message_mix_rmsnorm_kernels, device, h_dt, dt, fg_dt, mg_dt, norm_dt, dt, hidden)
+                            )
+                            for g_dt in gate_dts:
+                                calls.add(
+                                    (
+                                        warm_message_mix_rmsnorm_kernels,
+                                        device,
+                                        h_dt,
+                                        dt,
+                                        g_dt,
+                                        g_dt,
+                                        norm_dt,
+                                        dt,
+                                        hidden,
+                                    )
+                                )
         elif isinstance(module, _RMSNORM_CLASSES):
             w = module.weight
             device = cuda_device_for(w)

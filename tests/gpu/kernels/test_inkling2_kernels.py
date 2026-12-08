@@ -71,8 +71,8 @@ _RES_KERNELS = (
     inkling2_residuals._attn_res_bwd_kernel,
     inkling2_residuals._dual_rmsnorm_cat_fwd_kernel,
     inkling2_residuals._dual_rmsnorm_cat_bwd_kernel,
-    inkling2_residuals._message_mix_fwd_kernel,
-    inkling2_residuals._message_mix_bwd_kernel,
+    inkling2_residuals._message_mix_rmsnorm_single_fwd_kernel,
+    inkling2_residuals._message_mix_rmsnorm_single_bwd_kernel,
 )
 _ALL_KERNELS = (*_RES_KERNELS, *_CONV_KERNELS, *_NORM_KERNELS)
 
@@ -857,7 +857,7 @@ def check_short_seq_and_batched_conv_smokes() -> None:
         ("relative_sink_attention", inkling2_relative_flex, "relative_sink_attention"),
         ("fused_attention_residual", inkling2_family, "fused_attention_residual"),
         ("fused_dual_rmsnorm_cat", inkling2_family, "fused_dual_rmsnorm_cat"),
-        ("fused_message_mix", inkling2_family, "fused_message_mix"),
+        ("fused_message_mix_rmsnorm", inkling2_family, "fused_message_mix_rmsnorm"),
         ("fused_short_conv", inkling2_family, "fused_short_conv"),
         ("fused_dynamic_short_conv", inkling2_family, "fused_dynamic_short_conv"),
         ("fused_head_l2_clip", inkling2_family, "fused_head_l2_clip"),
