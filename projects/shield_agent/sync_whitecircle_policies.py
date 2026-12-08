@@ -475,18 +475,40 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _discover_environment_id(client: Any, wc_mod: Any) -> str | None:
-    """Return the unique environment ID already attached to ``halo-grpo`` in ``conditions.list()``, else ``None``."""
+def _discover_environment_id(client: Any, wc_mod: Any, *, dry_run: bool = False) -> str | None:
+    """Resolve an environment ID from ``halo-grpo``, any unique condition env, or ``client.environments``."""
     api_err_cls = getattr(wc_mod, "APIError", Exception)
     try:
         conditions = client.conditions.list()
     except api_err_cls as exc:
         raise SystemExit(f"White Circle API error listing conditions: {exc}") from exc
     halo_cond = next((c for c in conditions if getattr(c, "name", None) == CONDITION_NAME), None)
-    if halo_cond is None:
-        return None
-    halo_envs = sorted({str(eid) for eid in (getattr(halo_cond, "environment_ids", None) or []) if eid})
-    return halo_envs[0] if len(halo_envs) == 1 else None
+    if halo_cond is not None:
+        halo_envs = sorted({str(eid) for eid in (getattr(halo_cond, "environment_ids", None) or []) if eid})
+        if len(halo_envs) == 1:
+            return halo_envs[0]
+    all_cond_envs = sorted(
+        {str(eid) for c in conditions for eid in (getattr(c, "environment_ids", None) or []) if eid}
+    )
+    if len(all_cond_envs) == 1:
+        return all_cond_envs[0]
+    envs_api = getattr(client, "environments", None)
+    if envs_api is not None and hasattr(envs_api, "list"):
+        try:
+            envs = list(envs_api.list())
+        except api_err_cls:
+            envs = []
+        env_ids = [str(getattr(e, "id", "")) for e in envs if getattr(e, "id", None)]
+        if len(env_ids) == 1:
+            return env_ids[0]
+        if not env_ids and not dry_run and hasattr(envs_api, "create"):
+            try:
+                created = envs_api.create(name=CONDITION_NAME)
+                if getattr(created, "id", None):
+                    return str(created.id)
+            except api_err_cls:
+                pass
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -500,15 +522,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         env_id = args.environment_id or env_str("WHITECIRCLE_ENVIRONMENT_ID")
         with wc_mod.WhiteCircle(api_key=api_key, region=WhiteCircleRegion(args.region).value) as client:
             if not env_id:
-                env_id = _discover_environment_id(client, wc_mod)
+                env_id = _discover_environment_id(client, wc_mod, dry_run=args.dry_run)
                 if env_id:
-                    sys.stderr.write(
-                        f"Auto-discovered White Circle environment ID {env_id} from condition {CONDITION_NAME!r}.\n"
-                    )
+                    sys.stderr.write(f"Auto-discovered White Circle environment ID {env_id}.\n")
             if not env_id:
                 raise SystemExit(
                     "ERROR: pass --environment-id or set WHITECIRCLE_ENVIRONMENT_ID for --bootstrap "
-                    f"(no unique environment attached to existing {CONDITION_NAME!r} condition in conditions.list())."
+                    f"(no unique environment found in {CONDITION_NAME!r}, conditions.list(), or environments.list())."
                 )
             result = bootstrap_whitecircle_policies(client, wc_mod, env_id, sets, dry_run=args.dry_run)
         result["region"] = WhiteCircleRegion(args.region).value

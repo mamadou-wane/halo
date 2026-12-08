@@ -252,6 +252,7 @@ if [ -n "${SERVED_ROUTE_JSON}" ]; then
   SHIELD_ARGS+=(--served_route_json "${SERVED_ROUTE_JSON}")
 fi
 
+mkdir -p "$(dirname "${OUTPUT_JSON}")"
 python3 -m projects.shield_agent.eval_shield "${SHIELD_ARGS[@]}"
 
 if [ "${GSM8K_SAMPLES}" -gt 0 ]; then

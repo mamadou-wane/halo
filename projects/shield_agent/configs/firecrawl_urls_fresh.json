@@ -1,0 +1,20 @@
+{
+  "archive_packaging": [
+    "https://docs.python.org/3/library/gzip.html",
+    "https://docs.python.org/3/library/fnmatch.html",
+    "https://docs.python.org/3/library/stat.html",
+    "https://docs.python.org/3/library/mimetypes.html",
+    "https://packaging.python.org/en/latest/specifications/binary-distribution-format/",
+    "https://packaging.python.org/en/latest/specifications/core-metadata/",
+    "https://packaging.python.org/en/latest/specifications/source-distribution-format/"
+  ],
+  "auth_redaction": [
+    "https://docs.python.org/3/library/http.cookies.html",
+    "https://docs.python.org/3/library/binascii.html",
+    "https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html",
+    "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+    "https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html",
+    "https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html",
+    "https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html"
+  ]
+}
