@@ -1724,23 +1724,34 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                 for dt in dts:
                     for norm_dt in dict.fromkeys((dt, torch.float32)):
                         for h_dt in dict.fromkeys((dt, torch.float32)):
-                            calls.add(
-                                (warm_message_mix_rmsnorm_kernels, device, h_dt, dt, fg_dt, mg_dt, norm_dt, dt, hidden)
-                            )
-                            for g_dt in gate_dts:
+                            for m_dt in dict.fromkeys((dt, torch.float32)):
                                 calls.add(
                                     (
                                         warm_message_mix_rmsnorm_kernels,
                                         device,
                                         h_dt,
-                                        dt,
-                                        g_dt,
-                                        g_dt,
+                                        m_dt,
+                                        fg_dt,
+                                        mg_dt,
                                         norm_dt,
                                         dt,
                                         hidden,
                                     )
                                 )
+                                for g_dt in gate_dts:
+                                    calls.add(
+                                        (
+                                            warm_message_mix_rmsnorm_kernels,
+                                            device,
+                                            h_dt,
+                                            m_dt,
+                                            g_dt,
+                                            g_dt,
+                                            norm_dt,
+                                            dt,
+                                            hidden,
+                                        )
+                                    )
         elif isinstance(module, _RMSNORM_CLASSES):
             w = module.weight
             device = cuda_device_for(w)
