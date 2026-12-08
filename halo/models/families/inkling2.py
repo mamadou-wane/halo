@@ -65,7 +65,19 @@ from halo.kernels.lowp.frozen_fp8_moe import (
     uses_frozen_fp8_moe,
     warm_frozen_fp8_moe_layer,
 )
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.kernels.relative_attention import SUPPORTED_DTYPES, relative_sink_attention_from_rel_states
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    _row_mask,
+    inkling2_relative_flex_attention,
+)
+from halo.models.families.inkling2_checkpointing import (
+    fallback_per_pass_checkpointing_on_oom,
+    is_current_pass_uncheckpointed,
+    patch_inkling2_per_pass_checkpointing,
+    prepare_per_pass_checkpointing,
+    uses_inkling2_recompute_bias,
+)
 from halo.models.families.inkling2_graph import run_graphed_backbone
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import liger_flag_applied
@@ -695,7 +707,7 @@ def _run_fused_attention(
         v_lin = _apply_frozen_linear_spec(value_hidden_states, v_spec)
 
     position_ids = kwargs.get("position_ids")
-    query_states = q_proj.norm(q_lin.reshape(*input_shape, -1, q_proj.head_dim), position_ids).transpose(1, 2)
+    q_bshd = q_proj.norm(q_lin.reshape(*input_shape, -1, q_proj.head_dim), position_ids)
 
     if k_dyn_w is not None:
         kk = k_sconv.conv_kernel_size
@@ -711,7 +723,7 @@ def _run_fused_attention(
         k_conv = k_sconv(
             k_lin, key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
         )
-    key_states = k_proj.norm(k_conv.reshape(*input_shape, -1, k_proj.head_dim)).transpose(1, 2)
+    k_bshd = k_proj.norm(k_conv.reshape(*input_shape, -1, k_proj.head_dim))
 
     if v_dyn_w is not None:
         vk = v_sconv.conv_kernel_size
@@ -727,28 +739,59 @@ def _run_fused_attention(
         v_conv = v_sconv(
             v_lin, value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
         )
-    value_states = v_proj.norm(v_conv.reshape(*input_shape, -1, v_proj.head_dim)).transpose(1, 2)
+    v_bshd = v_proj.norm(v_conv.reshape(*input_shape, -1, v_proj.head_dim))
 
     rel_states = rel_bias.norm(rel_lin.reshape(*input_shape, rel_bias.num_heads, -1), position_ids)
-    position_bias = (rel_states @ _get_flipped_rel_proj(rel_bias)).transpose(1, 2)
-    sinks = sink_lin.transpose(1, 2).unsqueeze(-1)
+    rel_proj = _get_flipped_rel_proj(rel_bias)
 
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
         attn.config._attn_implementation, inkling2_modeling.eager_attention_forward
     )
-    attn_output, attn_weights = attention_interface(
-        attn,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        dropout=0.0 if not attn.training else attn.attention_dropout,
-        scaling=attn.scaling,
-        sliding_window=attn.sliding_window,
-        position_bias=position_bias,
-        sinks=sinks,
-        **kwargs,
-    )
+    dropout_p = 0.0 if not attn.training else attn.attention_dropout
+    if (
+        is_current_pass_uncheckpointed()
+        and uses_inkling2_recompute_bias()
+        and attention_interface is inkling2_relative_flex_attention
+        and not _has_any_hook(attn)
+        and dropout_p == 0.0
+        and (attention_mask is None or attention_mask.dim() == 2)
+        and q_bshd.dtype in SUPPORTED_DTYPES
+        and q_bshd.dtype == k_bshd.dtype == v_bshd.dtype == rel_states.dtype == rel_proj.dtype == sink_lin.dtype
+    ):
+        batch, length = q_bshd.shape[0], q_bshd.shape[1]
+        pos_ids = torch.arange(length, device=q_bshd.device).unsqueeze(0) if position_ids is None else position_ids
+        row_mask = _row_mask(pos_ids, attention_mask, attn.sliding_window, batch)
+        attn_output = relative_sink_attention_from_rel_states(
+            q_bshd,
+            k_bshd,
+            v_bshd,
+            rel_states,
+            rel_proj,
+            sink_lin,
+            row_mask,
+            attn.scaling,
+            is_full=attn.sliding_window is None,
+        )
+        attn_weights = None
+    else:
+        query_states = q_bshd.transpose(1, 2)
+        key_states = k_bshd.transpose(1, 2)
+        value_states = v_bshd.transpose(1, 2)
+        position_bias = (rel_states @ rel_proj).transpose(1, 2)
+        sinks = sink_lin.transpose(1, 2).unsqueeze(-1)
+        attn_output, attn_weights = attention_interface(
+            attn,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=dropout_p,
+            scaling=attn.scaling,
+            sliding_window=attn.sliding_window,
+            position_bias=position_bias,
+            sinks=sinks,
+            **kwargs,
+        )
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
     attn_output = _apply_frozen_linear_spec(fused_sigmoid_mul(attn_output, gate_lin), o_spec)
     return attn_output, attn_weights
@@ -1500,12 +1543,56 @@ def _causal_lm_forward(upstream, *, output_cls, is_conditional: bool):
             return upstream(self, **named, **kwargs)
         head, softcap, shift_labels, loss_kwargs, backbone_kwargs = prepared
         del named["labels"], named["logits_to_keep"]
-        outputs = run_graphed_backbone(self.model, named, backbone_kwargs)
-        if outputs is None:
-            outputs = self.model(**named, **backbone_kwargs)
-        return _finish_head_after_backbone(
-            self, outputs, head, softcap, labels, shift_labels, loss_kwargs, output_cls, is_conditional=is_conditional
+        prepare_per_pass_checkpointing(
+            self.model,
+            named.get("input_ids"),
+            named.get("inputs_embeds"),
+            named.get("cache"),
+            named.get("use_cache"),
         )
+        outputs = run_graphed_backbone(self.model, named, backbone_kwargs)
+        if outputs is not None:
+            return _finish_head_after_backbone(
+                self,
+                outputs,
+                head,
+                softcap,
+                labels,
+                shift_labels,
+                loss_kwargs,
+                output_cls,
+                is_conditional=is_conditional,
+            )
+        try:
+            outputs = self.model(**named, **backbone_kwargs)
+            return _finish_head_after_backbone(
+                self,
+                outputs,
+                head,
+                softcap,
+                labels,
+                shift_labels,
+                loss_kwargs,
+                output_cls,
+                is_conditional=is_conditional,
+            )
+        except torch.OutOfMemoryError:
+            if not fallback_per_pass_checkpointing_on_oom(
+                self.model, named.get("input_ids"), named.get("inputs_embeds")
+            ):
+                raise
+            outputs = self.model(**named, **backbone_kwargs)
+            return _finish_head_after_backbone(
+                self,
+                outputs,
+                head,
+                softcap,
+                labels,
+                shift_labels,
+                loss_kwargs,
+                output_cls,
+                is_conditional=is_conditional,
+            )
 
     *parameters, var_kwargs = signature.parameters.values()
     skip = inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=bool | None)
@@ -1928,6 +2015,7 @@ def apply_inkling2_patches() -> None:
         (*_REPLACED_FORWARDS, *_LOOP_REPLACED_FORWARDS),
     )
     _patch_ep_inkling2_moe_layer()
+    patch_inkling2_per_pass_checkpointing()
     register_kernel_warmup(warm_inkling2_kernels)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.

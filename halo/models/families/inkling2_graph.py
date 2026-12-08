@@ -428,6 +428,14 @@ def _capture_entry(
                     return None
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_sync_mode)
+        except torch.OutOfMemoryError:
+            logger.warning(
+                "Inkling 2 CUDA graph warm-up hit OOM for shape=%s restarts=%s; skipping graph capture and staying eager.",
+                tuple(prepared.input_ids.shape),
+                prepared.restarts,
+            )
+            torch.cuda.empty_cache()
+            return None
         finally:
             # Drain side_stream before an early exit can free static buffers while warm-up kernels still run.
             orig_stream.wait_stream(side_stream)

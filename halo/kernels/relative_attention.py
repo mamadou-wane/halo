@@ -567,6 +567,65 @@ class _RelativeSinkAttention(torch.autograd.Function):
         return grad_query, grad_key, grad_value, grad_bias, grad_sinks, None, None, None, None, None
 
 
+class _RelativeSinkAttentionRecomputeBias(torch.autograd.Function):
+    """Exact relative-sink attention that computes ``bias = rel_states @ rel_proj`` in forward and recomputes it in
+    backward instead of retaining the ``[batch, seq, heads, extent]`` bias tensor across uncheckpointed layers."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, rel_states, rel_proj, sinks, first, valid, pad_free, scale, is_full):
+        bias = torch.matmul(rel_states, rel_proj)
+        if not bias.is_contiguous():
+            bias = bias.contiguous()
+        output, lse, exact = _forward(
+            query, key, value, bias, sinks, RowMask(first, valid, pad_free), scale, keep_fp32=True, is_full=is_full
+        )
+        ctx.save_for_backward(query, key, value, rel_states, rel_proj, sinks, first, valid, pad_free, exact, lse)
+        ctx.scale = scale
+        ctx.is_full = is_full
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        query, key, value, rel_states, rel_proj, sinks, first, valid, pad_free, exact, lse = ctx.saved_tensors
+        batch, seq_len, heads, _ = query.shape
+        if not torch.cuda.is_current_stream_capturing():
+            torch.cuda.current_stream(query.device).query()
+        grad_output = grad_output.contiguous()
+        bias = torch.matmul(rel_states, rel_proj)
+        if not bias.is_contiguous():
+            bias = bias.contiguous()
+        grad_query, grad_key, grad_value, grad_bias, grad_sinks = (
+            torch.empty_like(t) for t in (query, key, value, bias, sinks)
+        )
+        delta = torch.empty_like(lse)
+        qk_scale = ctx.scale * math.log2(math.e)
+        shape = _launch_shape(query, key, bias)
+        tiles = _tiles(query.dtype, query.device, seq_len=seq_len, is_full=ctx.is_full)
+        rows, keys = tiles.grad_query, tiles.grad_key_value
+        _grad_query_kernel[(triton.cdiv(seq_len, rows.queries), batch * heads)](
+            _tiled(query, rows.queries), _tiled(key, rows.keys), _tiled(value, rows.keys), bias, sinks, first, valid,
+            pad_free, _tiled(exact, rows.queries), _tiled(grad_output, rows.queries), lse, delta,
+            _tiled(grad_query, rows.queries), grad_bias, grad_sinks, seq_len, qk_scale, ctx.scale,
+            BM=rows.queries, BN=rows.keys, num_warps=rows.warps, num_stages=rows.stages, **shape,
+        )  # fmt: skip
+        _grad_key_value_kernel[(triton.cdiv(seq_len, keys.keys), batch * key.shape[2])](
+            _tiled(query, keys.queries), _tiled(key, keys.keys), _tiled(value, keys.keys), bias, first, valid,
+            pad_free, _tiled(grad_output, keys.queries), lse, delta, _tiled(grad_key, keys.keys),
+            _tiled(grad_value, keys.keys), seq_len, qk_scale, ctx.scale,
+            BM=keys.queries, BN=keys.keys, num_warps=keys.warps, num_stages=keys.stages, **shape,
+        )  # fmt: skip
+        del bias
+        grad_rel = torch.matmul(grad_bias, rel_proj.transpose(-2, -1)) if ctx.needs_input_grad[3] else None
+        if ctx.needs_input_grad[4]:
+            r2 = rel_states.reshape(-1, rel_states.shape[-1])
+            gb2 = grad_bias.reshape(-1, grad_bias.shape[-1])
+            grad_proj = torch.matmul(r2.transpose(0, 1), gb2)
+        else:
+            grad_proj = None
+        return grad_query, grad_key, grad_value, grad_rel, grad_proj, grad_sinks, None, None, None, None, None
+
+
 def _require_inputs(query, key, value, bias, sinks, mask: RowMask) -> None:
     batch, seq_len, heads, dim = query.shape
     if key.shape != value.shape or key.shape[:2] != (batch, seq_len) or key.shape[3] != dim or heads % key.shape[2]:
@@ -620,4 +679,73 @@ def relative_sink_attention(
     query, key, value, bias, sinks = (t.contiguous() for t in (query, key, value, bias, sinks))
     if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, bias, sinks)):
         return _RelativeSinkAttention.apply(query, key, value, bias, sinks, *mask, scale, is_full)
+    return _forward(query, key, value, bias, sinks, mask, scale, keep_fp32=False, is_full=is_full)[0]
+
+
+def relative_sink_attention_from_rel_states(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    rel_states: torch.Tensor,
+    rel_proj: torch.Tensor,
+    sinks: torch.Tensor,
+    mask: RowMask,
+    scale: float,
+    *,
+    is_full: bool = False,
+) -> torch.Tensor:
+    """Relative-sink attention taking compact ``rel_states [batch, seq, heads, d_rel]`` and ``rel_proj [d_rel, extent]``
+    so backward recomputes ``bias = rel_states @ rel_proj`` instead of retaining ``[batch, seq, heads, extent]``."""
+    batch, seq_len, heads, dim = query.shape
+    if (
+        rel_proj.ndim != 2
+        or rel_states.shape[:3] != (batch, seq_len, heads)
+        or rel_states.shape[3] != rel_proj.shape[0]
+    ):
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states takes rel_states [batch, seq, heads, d_rel] and "
+            f"rel_proj [d_rel, extent] matching {(batch, seq_len, heads)}, got {tuple(rel_states.shape)} and "
+            f"{tuple(rel_proj.shape)}"
+        )
+    if key.shape != value.shape or key.shape[:2] != (batch, seq_len) or key.shape[3] != dim or heads % key.shape[2]:
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states takes query [batch, seq, heads, dim] and key/value "
+            f"[batch, seq, kv_heads, dim] with kv_heads dividing heads, got {tuple(query.shape)}, {tuple(key.shape)}, "
+            f"{tuple(value.shape)}"
+        )
+    if sinks.shape != (batch, seq_len, heads):
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states takes sinks [batch, seq, heads] for {(batch, seq_len, heads)}, "
+            f"got {tuple(sinks.shape)}"
+        )
+    if mask.first.shape != (batch, seq_len) or mask.valid.shape != (batch, seq_len) or mask.pad_free.shape != (batch,):
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states takes a row mask of [batch, seq] = {(batch, seq_len)}, got first "
+            f"{tuple(mask.first.shape)}, valid {tuple(mask.valid.shape)} and pad_free {tuple(mask.pad_free.shape)}"
+        )
+    if (
+        len({t.dtype for t in (query, key, value, rel_states, rel_proj, sinks)}) != 1
+        or query.dtype not in SUPPORTED_DTYPES
+    ):
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states takes one dtype of {SUPPORTED_DTYPES}, got "
+            f"{query.dtype}, {key.dtype}, {value.dtype}, {rel_states.dtype}, {rel_proj.dtype}, {sinks.dtype}"
+        )
+    widest = 64 if query.dtype == torch.float32 else 128
+    if dim < 16 or dim > widest or dim & (dim - 1):
+        raise ValueError(
+            f"relative_sink_attention_from_rel_states needs a power-of-two head dim from 16 to {widest} at "
+            f"{query.dtype}, got {dim}; train in bfloat16 or pin attn_implementation: eager."
+        )
+    if query.device.type != "cuda":
+        bias = torch.matmul(rel_states, rel_proj)
+        return dense_relative_sink_attention(query, key, value, bias, sinks, mask, scale)
+    query, key, value, rel_states, rel_proj, sinks = (
+        t.contiguous() for t in (query, key, value, rel_states, rel_proj, sinks)
+    )
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, rel_states, rel_proj, sinks)):
+        return _RelativeSinkAttentionRecomputeBias.apply(
+            query, key, value, rel_states, rel_proj, sinks, *mask, scale, is_full
+        )
+    bias = torch.matmul(rel_states, rel_proj)
     return _forward(query, key, value, bias, sinks, mask, scale, keep_fp32=False, is_full=is_full)[0]
