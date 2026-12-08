@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Fused native C11 Parquet-to-BPE-to-BFD pipeline, lazy tokenizer, and parallel save for bulk data preparation"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Adds a portable, cold-compiled 16-TU C11 bulk data-preparation backend with lazy tokenizer loading, a single-pass fused Parquet-to-BPE-to-BFD packer, deterministic packed dataset fingerprinting, and parallel 8-shard standard datasets Arrow IPC writes, replacing tokenizer_backend: hf on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs with bit-identical token IDs and packed batches. Speeds up qwen3-4b-data-processing-cpu16 by 41.1583x (3,314.7 -> 136,425.6 rows/s, 30.169 -> 0.733 s cold) and qwen3-4b-tokenization-cpu16 by 44.2545x (3,579,397.4 -> 158,404,447.2 text-tokens/s, 29.055 -> 0.657 s cold) on 16 pinned CPUs with every kit check passing, while retaining 9.26x to 12.03x cross-family tokenization speedups measured across six additional model families and verified bit-exact across all seven families."
+description: "Adds a portable, cold-compiled 16-TU C11 bulk data-preparation backend with lazy tokenizer loading, a single-pass fused Parquet-to-BPE-to-BFD packer, tokenizer-scoped deterministic dataset fingerprinting, and parallel 8-shard standard datasets Arrow IPC writes, replacing tokenizer_backend: hf on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs with bit-identical token IDs and packed batches. Speeds up qwen3-4b-data-processing-cpu16 by 49.9459x (3,387.8 -> 169,204.7 rows/s, 29.518 -> 0.591 s cold) and qwen3-4b-tokenization-cpu16 by 49.7212x (3,652,073.9 -> 181,585,565.6 text-tokens/s, 28.476 -> 0.573 s cold) on 16 pinned Xeon CPUs, plus 10 cross-family modularity rows on the same final commit (8.85x to 14.46x across 6 tokenization families and 9.30x to 14.89x across 4 data-processing families on 16 pinned AMD EPYC CPUs) with every kit check passing."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -71,22 +71,21 @@ result:
   metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
   unit: rows/s
   repeats: 3
-  seed: null
-  baseline: 3314.7
-  value: 136425.6
+  baseline: 3387.8
+  value: 169204.7
   conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 41.1583 (+4015.83%): the geometric mean of the speedups
+    per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 49.9459 (+4894.59%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 46.8/17.8, 17.6. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 29.4/29.0. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.71/0.62 by process tree, 0.71/0.62
+    head''s warm-up launch: whole sample 44.9/16.4, 16.5. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 28.9/28.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.66 by process tree, 0.72/0.66
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3314.7
-    value: 136425.6
+    baseline: 3387.8
+    value: 169204.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -165,17 +164,22 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts:
   - "competition/artifacts/opt-hf/qwen3-4b-data-processing-cpu16_h200_result.json"
   - "competition/artifacts/opt-hf/qwen3-4b-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/nemotron-3.5-lightning-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/inkling2-small-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/gpt-oss-20b-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/mistral-small-4-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/gemma4-26b-a4b-tokenization-cpu16_h200_result.json"
-  - "competition/artifacts/opt-hf/muse-glimmer-30b-tokenization-cpu16_h200_result.json"
+  - "competition/artifacts/opt-hf/nemotron-3.5-lightning-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/inkling2-small-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/gpt-oss-20b-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/mistral-small-4-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/gemma4-26b-a4b-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/muse-glimmer-30b-tokenization-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/inkling2-small-data-processing-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/gpt-oss-20b-data-processing-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/nemotron-3.5-lightning-data-processing-cpu16_cpuperf_result.json"
+  - "competition/artifacts/opt-hf/mistral-small-4-data-processing-cpu16_cpuperf_result.json"
 agents:
   - {name: "Claude Code", model: "Claude Opus 5.5"}
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Measured on commit e76230594b1067480957270492055a733e7a0ae5 vs base db5cca3f2f529557a50dc9c76d116469dfbbdb32 (halo/, tests/, and agent-docs/ at this tip are byte-identical to e7623059; net changes since e7623059 are strictly under competition/). Disclosure: on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs, the lazy native tokenizer, fused Parquet-to-BPE-to-BFD C11 pipeline, and parallel 8-shard standard datasets writer replace tokenizer_backend: hf inside prepare_dataset.py with bit-identical token IDs and packed batches (verified by batch_digests on every repeat across all measured rows). Main row qwen3-4b-data-processing-cpu16 (HF Jobs h200 job 6b1713ced4e4160c761c1e60 on Xeon Platinum 8488C, 192 CPUs visible, 16 pinned CPUs, artifact wall_seconds 305.5 across 8 launches): 3314.7 -> 136425.6 rows/s (41.1583x, +4015.83%), median cold clock 30.169 -> 0.733 s (load 0.311 s, fused parquet+tokenize+pack 0.400 s, write 0.021 s; warm-up 0.733 s, ratio 1.00), all 4 checks PASS every repeat. Extra row measured on the same commit e7623059 in the same job 6b1713ce (artifact wall_seconds 264.4): qwen3-4b-tokenization-cpu16 3579397.4 -> 158404447.2 text-tokens/s (44.2545x, +4325.45%, 29.055 -> 0.657 s cold, load_s 0.346 s, warm-up/median 1.00, all 4 checks PASS). Combined job 6b1713ce ran 591 s (~$0.82 est. HF credit). Six additional cross-family tokenization rows were frozen earlier on ancestor commit 4a04d427 (compare.py run --repeats 3, 16 pinned CPUs on HF Jobs h200 Xeon hosts, all 4 checks PASS every repeat; all 7 families verified bit-exact locally on e7623059): nemotron-3.5-lightning-tokenization-cpu16 (job 6b116cbd) 4151018.2 -> 49919332.2 (12.0258x, 12.03x); inkling2-small-tokenization-cpu16 (job 6b10e976) 4143886.4 -> 48118760.5 (11.6120x, 11.61x); gpt-oss-20b-tokenization-cpu16 (job 6b116cbd) 3754476.8 -> 43553825.6 (11.6005x, 11.60x); mistral-small-4-tokenization-cpu16 (job 6b117b10) 3894785.7 -> 45120098.0 (11.5847x, 11.58x); gemma4-26b-a4b-tokenization-cpu16 (job 6b116cbd) 3085339.2 -> 29955813.6 (9.7091x, 9.71x); muse-glimmer-30b-tokenization-cpu16 (job 6b13689b) 3943536.7 -> 36530144.8 (9.2633x, 9.26x). All 13 opt-hf jobs ran on Hugging Face Jobs (2 cpu-performance + 11 h200 hosts for 16-CPU pinning, ~$15.90 est. of HF Jobs credit). Hugging Face Jobs is not a partner_tracks slug, so partner_tracks stays []. Trajectories are not submitted (trajectories: []). CPU-only optimization (does not touch the GPU training loop; eligible for up to 85 of 100 rubric points per FAQ)."
-limitations: "1) Qwen3.5 (Qwen3_5Tokenizer, whose pre-tokenization regex adds \\p{M}), chat/VLM processors, and trust_remote_code tokenizers decline the lazy native path cleanly and materialize standard Hugging Face AutoTokenizer with bit-identical outputs. 2) Unsupported Parquet layouts (any compression other than Snappy or none, for example ZSTD or GZIP, non-string columns, nested columns, empty files, int32 offset overflow) or a missing C compiler log one WARNING per reason and fall back to the stock Arrow/HF pipeline with identical outputs. 3) The two Qwen3-4B rows (data-processing and tokenization) are frozen on e7623059 (job 6b1713ce); the six additional cross-family tokenization artifacts remain frozen from ancestor commit 4a04d427 while all seven model families are verified bit-exact locally on e7623059. 4) CPU-only data preparation optimization: does not speed up GPU training steps, so the entry is capped at 85 points under the competition rubric. 5) run.hardware is left empty per FAQ \"What goes in run.hardware for a CPU-only row, and where do you rerun it?\" (\"Leave it empty.\") because CPU rows vary with host CPU SKU (measured on HF Jobs h200 Xeon Platinum 8488C / 8581C hosts with 16 pinned CPUs)."
+  - {name: "Antigravity", model: "Gemini 4 Carbon"}
+notes: "All 12 official 3-repeat artifacts were measured on commit a2ef17c712ce87b4c3ee339fdf4bccddb729a3b0 vs base db5cca3f2f529557a50dc9c76d116469dfbbdb32 (halo/, tests/, and agent-docs/ at this tip are byte-identical to a2ef17c7; net changes since a2ef17c7 are strictly under competition/). Disclosure: on supported BPE (byte-level, and SentencePiece-style with byte fallback) specs, the lazy native tokenizer, fused Parquet-to-BPE-to-BFD C11 pipeline, and parallel 8-shard standard datasets writer replace tokenizer_backend: hf inside prepare_dataset.py with bit-identical token IDs and packed batches (verified by batch_digests on every repeat across all 12 rows). Primary job 6b1835dc6c8590431151bae0 (HF Jobs h200 host, Xeon Platinum 8488C, 192 CPUs visible, 16 pinned CPUs, 601 s / ~$0.83 est. HF credit): main row qwen3-4b-data-processing-cpu16 (wall_seconds 320.4 across 8 launches) 3387.8 -> 169204.7 rows/s (49.9459x, +4894.59%, median cold clock 29.518 -> 0.591 s, warm-up/median 1.00, launch-to-exit 44.9 -> 16.4 s, CPU-s/core/s 0.72 -> 0.66); extra row qwen3-4b-tokenization-cpu16 (wall_seconds 259.2) 3652073.9 -> 181585565.6 text-tokens/s (49.7212x, +4872.12%, median cold clock 28.476 -> 0.573 s, warm-up/median 0.98, launch-to-exit 44.9 -> 16.5 s). Cross-family modularity job 6b1835dd6c8590431151bae4 on the same commit a2ef17c7 (HF Jobs cpu-performance host, AMD EPYC 7R13 32 vCPU / 16 physical cores, 2918 s / ~$1.54 est. HF credit, all 10/10 rows passing all 4 kit checks every repeat): muse-glimmer-30b-tokenization-cpu16 3164486.8 -> 45744331.7 (14.4555x, 31.902 -> 2.207 s), inkling2-small-tokenization-cpu16 3515019.5 -> 49966282.0 (14.2151x, 31.416 -> 2.210 s), gemma4-26b-a4b-tokenization-cpu16 3016660.6 -> 42116683.7 (13.9614x, 34.318 -> 2.458 s), gpt-oss-20b-tokenization-cpu16 3291016.4 -> 43872684.0 (13.3310x, 30.591 -> 2.295 s), nemotron-3.5-lightning-tokenization-cpu16 3727426.8 -> 41026108.2 (11.0065x, 28.073 -> 2.551 s), mistral-small-4-tokenization-cpu16 3594855.1 -> 31803416.3 (8.8469x, 29.109 -> 3.290 s), inkling2-small-data-processing-cpu16 3161.2 -> 47081.0 (14.8936x, 31.634 -> 2.124 s), gpt-oss-20b-data-processing-cpu16 3214.9 -> 47125.4 (14.6583x, 31.105 -> 2.122 s), nemotron-3.5-lightning-data-processing-cpu16 3212.3 -> 42211.9 (13.1406x, 31.130 -> 2.369 s), mistral-small-4-data-processing-cpu16 3463.6 -> 32226.9 (9.3045x, 28.872 -> 3.103 s). All 16 opt-hf jobs ran on Hugging Face Jobs (3 cpu-performance + 13 h200 hosts for 16-CPU pinning, ~$19.07 est. HF credit). Hugging Face Jobs is not a partner_tracks slug, so partner_tracks stays []. Trajectories are not submitted (trajectories: []). CPU-only optimization (does not touch the GPU training loop; eligible for up to 85 of 100 rubric points per FAQ)."
+limitations: "1) Qwen3.5 (Qwen3_5Tokenizer, whose pre-tokenization regex adds \\p{M}), chat/VLM processors, and trust_remote_code tokenizers decline the lazy native path cleanly and materialize standard Hugging Face AutoTokenizer with bit-identical outputs. 2) Unsupported Parquet layouts (any compression other than Snappy or none, for example ZSTD or GZIP, non-string columns, nested columns, empty files, int32 offset overflow, invalid UTF-8 bytes) or a missing C compiler log one WARNING per reason and fall back to the stock Arrow/HF pipeline with identical outputs. 3) All 12 measured artifacts (2 Qwen3-4B rows on Xeon Platinum 8488C plus 10 cross-family tokenization and data-processing rows on AMD EPYC 7R13) are frozen on exact commit a2ef17c7. 4) CPU-only data preparation optimization: does not speed up GPU training steps, so the entry is capped at 85 points under the competition rubric. 5) run.hardware is left empty per FAQ \"What goes in run.hardware for a CPU-only row, and where do you rerun it?\" (\"Leave it empty.\") because CPU rows vary with host CPU SKU."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

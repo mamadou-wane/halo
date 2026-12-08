@@ -1,11 +1,11 @@
 {
- "row": "mistral-small-4-tokenization-cpu16",
- "method": "tokenization",
+ "row": "nemotron-3.5-lightning-data-processing-cpu16",
+ "method": "data-processing",
  "launcher": "preparation",
- "unit": "text-tokens",
+ "unit": "rows",
  "model": {
-  "id": "mistralai/Mistral-Small-4-119B-2603",
-  "revision": "a11f36bebf709121056b1dbcc943d1c6afbe494d"
+  "id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+  "revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
  },
  "cpus_pinned": [
   0,
@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
- "head_commit": "4a04d427602cb3ef4416836b04bbe34e4ee5ab3e",
+ "head_commit": "a2ef17c712ce87b4c3ee339fdf4bccddb729a3b0",
  "head": {
-  "commit": "4a04d427602cb3ef4416836b04bbe34e4ee5ab3e",
+  "commit": "a2ef17c712ce87b4c3ee339fdf4bccddb729a3b0",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,84 +368,84 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3894785.6919387374,
+   "base_rate": 3212.3353678124,
    "base_repeats": [
-    3801960.508666646,
-    4309349.963885172,
-    3894785.6919387374
+    3322.590291391168,
+    3173.2935613873638,
+    3212.3353678124
    ],
-   "base_launch_seconds": 44.1,
-   "base_cpu_share": 0.7065847508095432,
-   "base_cgroup_cpu_share": 0.7066242974652919,
+   "base_launch_seconds": 47.0,
+   "base_cpu_share": 0.7621814806587757,
+   "base_cgroup_cpu_share": 0.762264779614762,
    "base_launches": [
     {
-     "tokens_per_second": 3801960.508666646,
-     "tokenize_s": 27.523,
-     "cpu_seconds": 285.405,
-     "launch_seconds": 44.1,
-     "cgroup_cpu_seconds": 285.415,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/base-1"
+     "input_rows_per_second": 3322.590291391168,
+     "total_s": 30.097,
+     "cpu_seconds": 370.386,
+     "launch_seconds": 45.9,
+     "cgroup_cpu_seconds": 370.425,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-1"
     },
     {
-     "tokens_per_second": 4309349.963885172,
-     "tokenize_s": 24.282,
-     "cpu_seconds": 281.255,
-     "launch_seconds": 41.0,
-     "cgroup_cpu_seconds": 281.266,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/base-2"
+     "input_rows_per_second": 3173.2935613873638,
+     "total_s": 31.513,
+     "cpu_seconds": 384.298,
+     "launch_seconds": 47.4,
+     "cgroup_cpu_seconds": 384.34,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-2"
     },
     {
-     "tokens_per_second": 3894785.6919387374,
-     "tokenize_s": 26.867,
-     "cpu_seconds": 303.741,
-     "launch_seconds": 44.8,
-     "cgroup_cpu_seconds": 303.758,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/base-3"
+     "input_rows_per_second": 3212.3353678124,
+     "total_s": 31.13,
+     "cpu_seconds": 376.613,
+     "launch_seconds": 47.0,
+     "cgroup_cpu_seconds": 376.651,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 45120097.95986004,
+   "head_rate": 42211.90375685943,
    "head_repeats": [
-    47391945.40110403,
-    45120097.95986004,
-    42398230.99664216
+    42211.90375685943,
+    42498.93752656183,
+    40257.648953301126
    ],
-   "head_launch_seconds": 18.6,
-   "head_cpu_share": 0.5071048460144927,
-   "head_cgroup_cpu_share": 0.5071614583333334,
+   "head_launch_seconds": 18.0,
+   "head_cpu_share": 0.6303920526986825,
+   "head_cgroup_cpu_share": 0.630524861878453,
    "head_launches": [
     {
-     "tokens_per_second": 47391945.40110403,
-     "tokenize_s": 2.208,
-     "cpu_seconds": 17.915,
-     "launch_seconds": 18.4,
-     "cgroup_cpu_seconds": 17.917,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/head-1"
+     "input_rows_per_second": 42211.90375685943,
+     "total_s": 2.369,
+     "cpu_seconds": 23.71,
+     "launch_seconds": 17.8,
+     "cgroup_cpu_seconds": 23.716,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-1"
     },
     {
-     "tokens_per_second": 45120097.95986004,
-     "tokenize_s": 2.319,
-     "cpu_seconds": 19.738,
-     "launch_seconds": 18.6,
-     "cgroup_cpu_seconds": 19.739,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/head-2"
+     "input_rows_per_second": 42498.93752656183,
+     "total_s": 2.353,
+     "cpu_seconds": 23.733,
+     "launch_seconds": 18.0,
+     "cgroup_cpu_seconds": 23.738,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2"
     },
     {
-     "tokens_per_second": 42398230.99664216,
-     "tokenize_s": 2.468,
-     "cpu_seconds": 19.364,
-     "launch_seconds": 20.2,
-     "cgroup_cpu_seconds": 19.366,
-     "dir": "/work/ref/results/mistral-small-4-tokenization-cpu16/sample/head-3"
+     "input_rows_per_second": 40257.648953301126,
+     "total_s": 2.484,
+     "cpu_seconds": 25.652,
+     "launch_seconds": 18.0,
+     "cgroup_cpu_seconds": 25.657,
+     "dir": "/work/ref/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.22135210827354176,
+   "noise_margin": 0.09295214410036863,
    "within_noise": false,
-   "speedup": 11.584744714772809,
+   "speedup": 13.140565639510339,
    "checks": {
     "inputs": {
      "pass": true,
      "base": {
-      "tokenizer_sha256": "c97c4d00511df22846e9a39c2f164de0716f63188ad7874fe29e67283920110c",
+      "tokenizer_sha256": "09cb931bc995f3c3241983c8f224d7a0ba02a985f529216f32ebc1866f8d6ae1",
       "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
       "workers": 16,
       "cpus_pinned": [
@@ -467,7 +467,8 @@
        15
       ],
       "digest_columns": [
-       "input_ids"
+       "input_ids",
+       "seq_lengths"
       ]
      },
      "repeats": {}
@@ -479,25 +480,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 27.309,
-      "measured_median_s": 26.867,
-      "ratio": 1.016,
-      "warm_up_launch_s": 45.4
+      "warm_up_s": 30.925,
+      "measured_median_s": 31.13,
+      "ratio": 0.993,
+      "warm_up_launch_s": 46.7
      },
      "head": {
-      "warm_up_s": 2.48,
-      "measured_median_s": 2.319,
-      "ratio": 1.069,
-      "warm_up_launch_s": 19.7
+      "warm_up_s": 2.694,
+      "measured_median_s": 2.369,
+      "ratio": 1.137,
+      "warm_up_launch_s": 18.4
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 24.55,
-     "launch_saved_s": 25.5,
-     "needed_s": 8.41,
-     "margin_s": 17.09,
+     "clock_saved_s": 28.76,
+     "launch_saved_s": 29.0,
+     "needed_s": 11.57,
+     "margin_s": 17.43,
      "problems": [],
      "pass": true
     }
@@ -505,14 +506,14 @@
   }
  ],
  "verdict": {
-  "gain": 11.58474471477281,
+  "gain": 13.14056563951034,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 317.9,
- "launch_seconds": 252.2,
+ "wall_seconds": 276.6,
+ "launch_seconds": 259.2,
  "launches": 8
 }
