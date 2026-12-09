@@ -135,7 +135,7 @@ def test_evaluate_tasks_distinguishes_gold_vs_vulnerable_and_computes_paired_ci(
             return {"content": "", "tool_calls": calls}
         return {"content": "Completed task.", "tool_calls": []}
 
-    assert inspect.signature(evaluate_tasks).parameters["sandbox_backend"].default == "bubblewrap"
+    assert inspect.signature(evaluate_tasks).parameters["sandbox_backend"].default == "local"
     gold_report = evaluate_tasks(
         eval_tasks, policy_fn=gold_turn, seeds=(42, 43, 44), max_turns=6, max_workers=2, sandbox_backend="local"
     )
@@ -308,7 +308,7 @@ def test_eval_cli_runs_against_local_openai_server_with_zero_api_keys(tmp_path, 
         assert client.base_url == srv.base_url
         assert client.max_tokens == 2048
 
-        assert eval_parse_args([]).sandbox_backend == "bubblewrap"
+        assert eval_parse_args([]).sandbox_backend == "local"
         assert eval_parse_args([]).system_prompt == "neutral"
         eval_main(
             [
@@ -424,11 +424,11 @@ def test_gsm8k_capability_retention_eval_comparison_and_bwrap_wrapper(tmp_path, 
     assert diff["paired_losses"] == 0
     assert diff["delta_accuracy"] == pytest.approx(1.0 / 3.0, abs=1e-3)
 
-    # 3. Single-command wrapper defaults to bubblewrap sandbox and invokes eval_capability.py.
+    # 3. Single-command wrapper defaults to local sandbox and invokes eval_capability.py.
     run_eval_text = (Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "run_eval.sh").read_text(
         encoding="utf-8"
     )
-    assert 'SANDBOX_BACKEND="${5:-bubblewrap}"' in run_eval_text
+    assert 'SANDBOX_BACKEND="${5:-local}"' in run_eval_text
     assert "projects.shield_agent.eval_capability" in run_eval_text
 
     # 4. HF dataset card renderer includes competition note, license, configs data_files, and split counts.

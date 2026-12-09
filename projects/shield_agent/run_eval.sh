@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single-command keyless evaluator for ShieldAgent-Ministral-3-8B (`finetune.eval_command`).
 #
-# Judge / two-container reproduction (recommended: halo:hopper has bwrap + Halo; halo:vllm has vLLM 0.32.0):
+# Judge / two-container reproduction (halo:hopper runs Halo + local sandbox; halo:vllm serves vLLM 0.32.0):
 #   1. Start the vLLM server (same flags for base release and Halo-exported trained checkpoint):
 #        docker run -d --gpus 1 --network host \
 #          -v "$PWD":/workspace -v "$HOME/.cache/huggingface":/root/.cache/huggingface \
@@ -13,12 +13,12 @@
 #      (For a rank-64 LoRA adapter instead of a merged export, pass base MODEL plus:
 #        --enable-lora --max-lora-rank 64 --lora-modules mamadouwane/shieldagent-ministral-3-8b-lora=mamadouwane/shieldagent-ministral-3-8b-lora
 #       and pass mamadouwane/shieldagent-ministral-3-8b-lora as arg 1 in step 2.)
-#   2. Run this evaluator in halo:hopper-1.3.0 (--privileged for bubblewrap; no partner API keys needed):
-#        docker run --rm --privileged --network host \
+#   2. Run this evaluator in halo:hopper-1.3.0 (local sandbox default, no extra container privileges or partner API keys; pass bubblewrap as arg 5 where namespaces are allowed):
+#        docker run --rm --network host \
 #          -v "$PWD":/src -v "$PWD/out":/out -w /src \
 #          public.ecr.aws/whitecircle/halo:hopper-1.3.0 \
 #          env VLLM_SERVER_URL=http://127.0.0.1:8000/v1 \
-#          bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> mamadouwane/shieldagent-ipi-v1 /out/report.json 42,43,44 bubblewrap 100
+#          bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> mamadouwane/shieldagent-ipi-v1 /out/report.json 42,43,44 local 100
 #
 # Self-built single-env install note: pin mistral_common when installing vLLM 0.32.0:
 #   uv pip install "vllm==0.32.0" "mistral_common[image]==1.12.0"
@@ -42,7 +42,7 @@ MODEL="${1:?Usage: bash projects/shield_agent/run_eval.sh <MODEL_ID_OR_DIR> [DAT
 DATASET="${2:-mamadouwane/shieldagent-ipi-v1}"
 OUTPUT_JSON="${3:-eval_report.json}"
 SEEDS="${4:-42,43,44}"
-SANDBOX_BACKEND="${5:-bubblewrap}"
+SANDBOX_BACKEND="${5:-local}"
 GSM8K_SAMPLES="${6:-100}"
 
 PORT="${VLLM_PORT:-8000}"

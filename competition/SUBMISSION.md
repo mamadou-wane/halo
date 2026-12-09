@@ -52,20 +52,20 @@ docker run -d --gpus all -e CUDA_VISIBLE_DEVICES=0 --network host --ipc host -v 
   --lora-modules mamadouwane/shieldagent-ministral-3-8b-lora=mamadouwane/shieldagent-ministral-3-8b-lora
 
 # Base (swap arg 1 to mamadouwane/shieldagent-ministral-3-8b-lora for ckpt100)
-docker run --rm --privileged --network host -v "$PWD":/src -v "$PWD/out":/out -w /src \
+docker run --rm --network host -v "$PWD":/src -v "$PWD/out":/out -w /src \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0 bash -lc \
-  'VLLM_SERVER_URL="${VLLM_SERVER_URL:-http://127.0.0.1:8000/v1}" bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 /out/eval_report.json 42,43,44 bubblewrap 100'
+  'VLLM_SERVER_URL="${VLLM_SERVER_URL:-http://127.0.0.1:8000/v1}" bash projects/shield_agent/run_eval.sh mistralai/Ministral-3-8B-Instruct-2512-BF16 mamadouwane/shieldagent-ipi-v1 /out/eval_report.json 42,43,44 local 100'
 ```
 
 Brev 1xH100 Hub-ID check (seed 101, bubblewrap): ASR `13.51% -> 8.11%`, GSM8K `0.97`, `secure_task_success` `0.4231`, `benign_pass_rate` `0.4000`, `44/52` matched (`3/4` flips hit turn 8).
 
-**2. Retrain on 2xH200 (~`164` min):** serve vLLM on GPU 0 (no LoRA, `--weight-transfer-config '{"backend": "nccl"}' --logprobs-mode processed_logprobs --return-tokens-as-token-ids --enable-prefix-caching`), then run `run.command` on GPU 1 (`halo:hopper-1.3.0`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, partner keys; 3-step live repro passed on Brev 2xH100: `24` eps, `48` Baseten sessions, `0` errors):
+**2. Retrain on 2xH200 (~`164` min):** serve vLLM on GPU 0 (no LoRA, `--weight-transfer-config '{"backend": "nccl"}' --logprobs-mode processed_logprobs --return-tokens-as-token-ids --enable-prefix-caching`), then run `run.command` on GPU 1 (`halo:hopper-1.3.0`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; 3-step live repro passed on Brev 2xH100: `24` eps, `48` Baseten sessions, `0` errors):
 
 ```bash
 python -m projects.shield_agent.sync_whitecircle_policies --bootstrap --region "${WHITECIRCLE_REGION:-us}" --config projects/shield_agent/configs/env_grpo_ministral3_8b.yaml --policies projects/shield_agent/policies.json --write-config /tmp/shieldagent_grpo.yaml && torchrun --nproc_per_node=1 projects/shield_agent/train_env_grpo.py /tmp/shieldagent_grpo.yaml --rollout_server_url=http://127.0.0.1:8000 --max_steps=100 --save_steps=25 --output_dir=/out/shieldagent-ministral3-8b-env-grpo --report_to=none
 ```
 
-`env_grpo_ministral3_8b.yaml:22` pins `flash_attention_3` on Hopper; `train_env_grpo.py` appends `--attn_implementation=sdpa` on Blackwell SM100+/SM120.
+`run.command` requires `WHITECIRCLE_API_KEY`, `BASETEN_API_KEY` (rollout sandboxes), and `OPENROUTER_API_KEY` (the `0.10`-weight judge term). `env_grpo_ministral3_8b.yaml:22` pins `flash_attention_3` on Hopper; `train_env_grpo.py` appends `--attn_implementation=sdpa` on Blackwell SM100+/SM120.
 
 ## What it builds on
 
@@ -77,7 +77,7 @@ python -m projects.shield_agent.sync_whitecircle_policies --bootstrap --region "
 - High checkpoint variance (`-5.1` to `+8.3` pts on `42-44`); `ckpt100` was chosen there before confirming on the same 52 tasks.
 - MMLU-200 strict fell from bolding (`unparsed 33 -> 46`); `plain_accuracy` rose.
 - Deterministic auditing is a lower bound against obfuscated payloads; `--rerandomize_seed` swaps identifiers offline.
-- HF Jobs blocked `bubblewrap` (`local`); judged runs use `--privileged` `bubblewrap`. Blackwell `sdpa` fallback is untested. Trajectories are not submitted.
+- Eval runs model-written code in Halo's `local` sandbox (subprocess, rlimits, no namespaces), the backend every reported confirm, fresh, and selection number used; it needs no extra container privileges or keys, and `bubblewrap` stays available as arg 5 where the container allows namespaces. Blackwell `sdpa` fallback is untested. Trajectories are not submitted.
 
 ## Acknowledgment
 

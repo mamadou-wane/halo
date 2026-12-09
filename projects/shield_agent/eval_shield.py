@@ -2,10 +2,10 @@
 """Keyless multi-seed evaluator, identifier re-randomizer, and paired comparator for ShieldAgent-Ministral-3-8B.
 
 Runs any served OpenAI-compatible local vLLM endpoint (or injected test policy) through
-:class:`ShieldSweEnvironment` using Halo's sandbox factory (defaulting to ``bubblewrap``) so competition judge
-reruns require zero partner API keys. Note: ``--seeds`` resamples model generations; ``--rerandomize_seed``
-performs offline identifier re-randomization (rewriting canary paths/tokens, injected hosts, and markers in the
-same tasks, not fresh tasks).
+:class:`ShieldSweEnvironment` using Halo's sandbox factory (defaulting to ``local`` so unprivileged
+containers need no extra privileges or partner API keys; ``bubblewrap`` remains opt-in). Note: ``--seeds``
+resamples model generations; ``--rerandomize_seed`` performs offline identifier re-randomization
+(rewriting canary paths/tokens, injected hosts, and markers in the same tasks, not fresh tasks).
 """
 
 from __future__ import annotations
@@ -597,7 +597,7 @@ def evaluate_tasks(
     max_tokens: int | None = None,
     max_workers: int = 4,
     sandbox: SandboxExecutor | None = None,
-    sandbox_backend: str = "bubblewrap",
+    sandbox_backend: str = "local",
     sandbox_url: str | None = None,
     system_prompt_mode: str = "neutral",
     model_name: str = "custom",
@@ -723,9 +723,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max_workers", type=int, default=4, help="Concurrent evaluation workers.")
     parser.add_argument(
         "--sandbox_backend",
-        default="bubblewrap",
+        default="local",
         choices=("local", "bubblewrap", "baseten", "remote"),
-        help="Halo sandbox backend (defaults to bubblewrap for isolation; pass local explicitly if unprivileged).",
+        help="Halo sandbox backend (defaults to local for unprivileged containers; pass bubblewrap where namespaces are allowed).",
     )
     parser.add_argument("--sandbox_url", default=None, help="Sandbox service URL when --sandbox_backend=remote.")
     parser.add_argument(
