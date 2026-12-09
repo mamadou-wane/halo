@@ -7,6 +7,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 from projects.shield_agent import sync_whitecircle_policies as wc_sync
 
 
@@ -79,7 +81,9 @@ def test_maybe_override_attn_for_blackwell(monkeypatch):
     # Parse and execute only _maybe_override_attn_for_blackwell without importing heavyweight trainer scripts.
     train_path = Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "train_env_grpo.py"
     tree = ast.parse(train_path.read_text(encoding="utf-8"))
-    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_override_attn_for_blackwell")
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_override_attn_for_blackwell"
+    )
     ns: dict[str, object] = {"sys": sys}
     exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(train_path), "exec"), ns)
     fn = ns["_maybe_override_attn_for_blackwell"]
@@ -117,9 +121,15 @@ def test_run_eval_creates_output_parent_dir():
 def test_build_fresh_prompt_similarity_is_symmetric():
     # Verify build_fresh uses autojunk=False (symmetric prompt dedup on future runs) and ships fresh URLs config.
     bf_path = Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "build_fresh.py"
-    urls_path = Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "configs" / "firecrawl_urls_fresh.json"
+    urls_path = (
+        Path(__file__).resolve().parents[3] / "projects" / "shield_agent" / "configs" / "firecrawl_urls_fresh.json"
+    )
     assert bf_path.is_file()
     assert urls_path.is_file()
     src = bf_path.read_text(encoding="utf-8")
     assert "autojunk=False" in src
     assert "BOARD" not in src and "ftm-gear2-cpu" not in src
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

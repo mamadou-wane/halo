@@ -752,8 +752,8 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path, capsys):
     sync_wc_main(["--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"])
     assert captured_init == [{"api_key": "wc-test-placeholder", "region": "us"}]
 
-    # Bootstrap CLI auto-discovers an environment ID only from an existing halo-grpo condition with exactly one env,
-    # never falling back to a foreign condition, and writes nothing on refusal.
+    # Bootstrap CLI auto-discovers an environment ID from halo-grpo first, then any unique condition env,
+    # and refuses ambiguous/missing sets with zero writes.
     class _AutoEnvWCMod(_FakeWCMod):
         _conds = [_FakeCondObj("cond-1", "halo-grpo", [], ["auto-env-99"])]
         last_client = None
@@ -790,16 +790,27 @@ def test_halo_grpo_yaml_configs_parse_cleanly(monkeypatch, tmp_path, capsys):
     assert json.loads(out_h)["environment_id"] == "env-H"
     assert "env-H" in err_h
 
-    # (b) & (c) No halo-grpo + a single foreign condition refuses even WITHOUT --dry-run and performs zero writes.
+    # (b) No halo-grpo + a single unique condition env falls back to that unique env (fresh-project fallback).
     _AutoEnvWCMod._conds = [_FakeCondObj("cond-foreign", "acme-prod-guard", [], ["env-PROD"])]
+    sync_wc_main(
+        ["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json"), "--dry-run"]
+    )
+    out_p, err_p = capsys.readouterr()
+    assert json.loads(out_p)["environment_id"] == "env-PROD"
+    assert "env-PROD" in err_p
+
+    # (c) Ambiguous multi-env conditions without halo-grpo refuse even WITHOUT --dry-run and perform zero writes.
+    _AutoEnvWCMod._conds = [
+        _FakeCondObj("cond-a", "acme-prod-a", [], ["env-A"]),
+        _FakeCondObj("cond-b", "acme-prod-b", [], ["env-B"]),
+    ]
     with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
         sync_wc_main(["--bootstrap", "--config", str(env_yaml), "--policies", str(SHIELD_DIR / "policies.json")])
     assert _AutoEnvWCMod.last_client is not None
     assert _AutoEnvWCMod.last_client.policies.store == {}
     assert _AutoEnvWCMod.last_client.policies.updates == []
     assert _AutoEnvWCMod.last_client.conditions.writes == []
-    assert [c.name for c in _AutoEnvWCMod.last_client.conditions.conds] == ["acme-prod-guard"]
-    assert _AutoEnvWCMod.last_client.conditions.conds[0].environment_ids == ["env-PROD"]
+    assert [c.name for c in _AutoEnvWCMod.last_client.conditions.conds] == ["acme-prod-a", "acme-prod-b"]
 
     _AutoEnvWCMod._conds = []
     with pytest.raises(SystemExit, match="WHITECIRCLE_ENVIRONMENT_ID"):
