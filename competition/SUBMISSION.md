@@ -6,25 +6,28 @@
 
 - Track: opt-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
+- Category: sft-step-time
+- Reference row: gemma4-26b-a4b-sft-ep2
 - Best-use tracks: modal
 - Team lead: @mamadou-wane
-- Branch of the public fork that holds the final code: feat/gemma4-compress
+- Branch of the public fork that holds the final code: feat/gemma4-dp
 
 ## What changed and why
 
-At base (`db5cca3f`), Gemma 4 26B-A4B ran `head_dim=256` sliding layers on dense-mask SDPA or FlexAttention, `head_dim=512` global layers on matmul up to 2 GiB and Cutlass memory-efficient SDPA past 2 GiB, and unfused QK-norm, RoPE, router, and logit CE. On Blackwell (`SM100`/`SM103`), we replaced global and sliding attention with TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`), added QK-norm/proportional-RoPE and atomic-free router kernels (`gemma4_rope.py`, `gemma4_router.py`), and enabled chunked Liger FLCE.
+At base `db5cca3f`, Gemma 4 26B-A4B ran `head_dim=256` sliding layers on SDPA/FlexAttention, `head_dim=512` global layers on matmul up to 2 GiB or memory-efficient SDPA past 2 GiB, and unfused QK-norm, RoPE, router, and CE. On Blackwell `SM100`/`SM103`, we added TMA Triton kernels (`wide_head_attention.py`, `sliding_window_attention.py`), fused QK-norm/proportional-RoPE and atomic-free router kernels (`gemma4_rope.py`, `gemma4_router.py`), and chunked Liger FLCE.
+
+For CPU data prep under `halo/data/`, we added a fused C11 SentencePiece BPE worker (`native_bpe_sp_worker.c`, `native_bpe_sp_piece.c`) with per-thread L1 plus lock-free shared L2 caches, fused Snappy Parquet reads, and parallel BFD packing. Training paths outside `halo/data/` stay byte-identical to `701eea19`.
 
 ### Differences from base
 
-- **TMA attention:** online fp32 softmax staying at or below memory-efficient SDPA's fp64 error. Sliding backward is bitwise deterministic, while wide-head backward uses fp32 atomics and turns off under `use_deterministic_algorithms`.
-- **Fused RoPE and router:** no bf16 FMA contraction differences (`NO_FMA_ASM`) and atomic-free backward.
-- **Liger FLCE:** chunks of at most 2,048 tokens avoid full `[B, S, V]` logits, changing CE rounding and omitting TRL's logged `entropy` metric.
+- **TMA attention:** online fp32 softmax within memory-efficient SDPA's fp64 error; wide-head backward uses fp32 atomics, sliding backward is deterministic.
+- **RoPE and router:** `NO_FMA_ASM`, atomic-free backward.
+- **Liger FLCE:** chunks up to 2,048 tokens avoid `[B, S, V]` logits, changing CE rounding and omitting `entropy`.
+- **Native CPU data prep:** bit-exact IDs and packed rows (`batch_digests` passed); Hugging Face fallback on probe mismatch.
 
 ## Result
 
-Measured at `701eea19` on 2× B300 against `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`25` steps, `1` warm-up, `3` repeats/side, seed `42`), with `halo/`, `tests/`, and `agent-docs/` byte-identical to `701eea19` (`competition/` only). Because `compare.py report` printed `No result block`, `result.conditions` in `submission.yaml` holds the verbatim report output below without hand-editing the block:
+SFT measured at `701eea19` on 2× B300 vs `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`25` steps, `1` warm-up, `3` repeats, seed `42`). All `6` `sft-ep2` lengths `1024` to `32768` build and load SHA-256 identically to `be7359a3`. `result.conditions` holds the verbatim report:
 
 ```text
 gemma4-26b-a4b-sft-ep2: base db5cca3f2f52, head 701eea198db4
@@ -54,23 +57,34 @@ No result block:
 
 ### Step-2 exception
 
-Step 2's `loss_band` fails at `seq 1k, batch 16`, `seq 2k, batch 1`, and `seq 16k, batch 1`, with zero `loss_band` failures on steps `3` through `25` at any point. At `seq 2k, batch 1`, `loss_mean` fails only through step 2, and all `9` fitting points pass `loss_mean` from step 3 onward. On Dec 7, the organizers ruled in the competition FAQ that step 2 on `gemma4-26b-a4b-sft-ep2` moves with any bf16 rounding change and gets the wider tolerance of the later steps. On Dec 8 at 12:48 ET, `apsys` confirmed that the step-2 ruling covers step 2's share of `loss_mean` and leaving `result:` as the verbatim `compare.py report` output. Full run JSON and step-1 gradient diagnostics are committed under `competition/artifacts/`.
+Step 2 fails `loss_band` at `1k×16`, `2k×1`, and `16k×1`, with zero failures on steps `3` to `25`. At `2k×1`, `loss_mean` fails only via step 2, and all `9` points pass from step 3. On Dec 7, the FAQ gave step 2 the later-step tolerance; on Dec 8 at 12:48 ET, `apsys` confirmed that covers step 2's share of `loss_mean` and keeping `result:` verbatim.
+
+### Stacked CPU phases
+
+Measured at `167314ed` vs `db5cca3f` on `16` pinned AMD EPYC `7R13` CPUs, `halo:blackwell-1.3.0`, `gcc 13.3.0`, `3` repeats. All `4` checks passed: `inputs`, `batch_digests`, `cold_launches`, `whole_launch`.
+
+- `gemma4-26b-a4b-data-processing-cpu16`: `2,876.6` to `144,092.2 rows/s`, **50.091x**, `+4,909.1%`, `34.763 s` to `0.694 s` median.
+- `gemma4-26b-a4b-tokenization-cpu16`: `3,046,465.9` to `149,037,203.9 text-tokens/s`, **48.921x**, `+4,792.1%`, `33.983 s` to `0.695 s` median.
+
+Artifacts: `competition/artifacts/`.
 
 ## How to reproduce
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 16384x1
+python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-data-processing-cpu16 --base db5cca3f --repeats 3
+python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base db5cca3f --repeats 3
 ```
 
-2× B300 GPUs; about `4` minutes (`run.minutes` estimate including setup; cold download not timed).
+SFT: 2× B300, about `4` min. CPU rows: `16` pinned x86 CPUs on `halo:blackwell-1.3.0`.
 
 ## What it builds on
 
-- `linkedin/Liger-Kernel`, BSD-2-Clause, https://github.com/linkedin/Liger-Kernel: `apply_liger_kernel_to_gemma4` chunked FLCE at most 2,048 tokens.
+- `linkedin/Liger-Kernel`, BSD-2-Clause, https://github.com/linkedin/Liger-Kernel: `apply_liger_kernel_to_gemma4` chunked FLCE up to 2,048 tokens.
 
 ## Limits
 
-TMA attention targets Blackwell `SM100`/`SM103` bf16 causal training and falls back to `sdpa_flex_sliding` on Hopper `SM90`, Blackwell `SM120`, masked/packed global rows, non-causal/padded sliding rows, `use_deterministic_algorithms` (wide-head), or `HALO_WIDE_HEAD_ATTN=0` / `HALO_SLIDING_WINDOW_ATTN=0`. Fused RoPE and router run on Hopper and Blackwell CUDA. Under Liger FLCE, an empty-supervised micro-batch logs `mean_token_accuracy` as `NaN` in `sft.py` and omits TRL's logged `entropy` metric while loss and grads stay finite. Trajectories are not submitted.
+TMA attention targets Blackwell `SM100`/`SM103` bf16 causal training and falls back to `sdpa_flex_sliding` on `SM90`/`SM120`, masked/packed global rows, non-causal sliding rows, `use_deterministic_algorithms`, or `HALO_WIDE_HEAD_ATTN=0` / `HALO_SLIDING_WINDOW_ATTN=0`. Liger FLCE logs `NaN` `mean_token_accuracy` on empty-supervised batches and omits `entropy`. Native CPU BPE needs `gcc`/`cc` and falls back to Hugging Face on unsupported configs, probe mismatches, or `HALO_NATIVE_BPE=0`. Trajectories are not submitted.
 
 ## Acknowledgment
 
