@@ -16,8 +16,14 @@ typedef struct {
     size_t cap;
     uint32_t raw_count;
     uint8_t sp_clear[128];
+    uint64_t sp_adj_bits[129][3];
+    bool sp_has_bf_merge;
     int failed;
 } MergePart;
+
+static inline void sp_adj_set(uint64_t bits[129][3], int last, int first) {
+    bits[last][first >> 6] |= (1ULL << (first & 63));
+}
 
 typedef struct {
     const BpeModel *m;
@@ -39,6 +45,8 @@ static void merges_parse_worker(int32_t tid, void *arg) {
     part->len = 0;
     part->raw_count = 0;
     memset(part->sp_clear, 0, sizeof(part->sp_clear));
+    memset(part->sp_adj_bits, 0, sizeof(part->sp_adj_bits));
+    part->sp_has_bf_merge = false;
 
     JsonCursor mcur = {ctx->json_str, part->end, part->start};
     U8Buf val = {0}, tok_a = {0}, tok_b = {0}, dec_a = {0}, dec_b = {0}, merged_b = {0};
@@ -90,10 +98,28 @@ static void merges_parse_worker(int32_t tid, void *arg) {
                         part->items = (ParsedMerge *)realloc(part->items, part->cap * sizeof(ParsedMerge));
                     }
                     part->items[part->len++] = (ParsedMerge){ida, idb, idm, rel_rank};
-                    if (!m->is_byte_level && pa_buf->len > 0 && pb_buf->len >= 3 &&
-                        pb_buf->data[0] == 0xE2 && pb_buf->data[1] == 0x96 && pb_buf->data[2] == 0x81) {
-                        uint8_t last_b = pa_buf->data[pa_buf->len - 1];
-                        if (last_b < 0x80) part->sp_clear[last_b] = 1;
+                    if (!m->is_byte_level && pa_buf->len > 0 && pb_buf->len > 0) {
+                        if (m->byte_fallback &&
+                            ((pa_buf->len == 6 && pa_buf->data[0] == '<' && pa_buf->data[1] == '0' &&
+                              pa_buf->data[2] == 'x' && pa_buf->data[5] == '>') ||
+                             (pb_buf->len == 6 && pb_buf->data[0] == '<' && pb_buf->data[1] == '0' &&
+                              pb_buf->data[2] == 'x' && pb_buf->data[5] == '>'))) {
+                            part->sp_has_bf_merge = true;
+                        }
+                        bool pa_is_sp = (pa_buf->len >= 3 && pa_buf->data[pa_buf->len - 3] == 0xE2 &&
+                                         pa_buf->data[pa_buf->len - 2] == 0x96 && pa_buf->data[pa_buf->len - 1] == 0x81);
+                        bool pb_is_sp = (pb_buf->len >= 3 && pb_buf->data[0] == 0xE2 &&
+                                         pb_buf->data[1] == 0x96 && pb_buf->data[2] == 0x81);
+                        int last = pa_is_sp ? (int)' ' : (pa_buf->data[pa_buf->len - 1] < 0x80 ? (int)pa_buf->data[pa_buf->len - 1] : 128);
+                        int first = pb_is_sp ? (int)' ' : (pb_buf->data[0] < 0x80 ? (int)pb_buf->data[0] : 128);
+                        sp_adj_set(part->sp_adj_bits, last, first);
+                        if (pa_is_sp) sp_adj_set(part->sp_adj_bits, 128, first);
+                        if (pb_is_sp) {
+                            sp_adj_set(part->sp_adj_bits, last, 128);
+                            if (pa_is_sp) sp_adj_set(part->sp_adj_bits, 128, 128);
+                            uint8_t last_b = pa_buf->data[pa_buf->len - 1];
+                            if (last_b < 0x80) part->sp_clear[last_b] = 1;
+                        }
                     }
                 }
             }
@@ -138,19 +164,18 @@ bool bpe_parse_merges_parallel(
         ++first;
     }
 
-    size_t est_m = (m->vocab.count * 5) / 3 + 1024;
-    if (est_m < 2048) est_m = 2048;
-    if (est_m > (1u << 20)) est_m = 1u << 20;
-    merges_init(&m->merges, est_m);
-    if (first >= arr_end) return true;
+    if (first >= arr_end) {
+        merges_init(&m->merges, 2048);
+        return true;
+    }
 
     char entry_char = json_str[first];
     if (entry_char != '[' && entry_char != '"') return false;
 
     int32_t nt = num_threads < 1 ? 1 : (num_threads > 16 ? 16 : num_threads);
     size_t span = arr_end - first;
-    MergePart parts[16];
-    memset(parts, 0, sizeof(parts));
+    MergePart *parts = (MergePart *)calloc(16, sizeof(MergePart));
+    if (!parts) return false;
     int32_t nparts = 0;
 
     if (nt <= 1 || span < 65536) {
@@ -179,11 +204,19 @@ bool bpe_parse_merges_parallel(
     run_parallel(nparts, merges_parse_worker, &mctx);
 
     bool ok = true;
+    size_t total_merges = 0;
     for (int32_t p = 0; p < nparts; ++p) {
         if (parts[p].failed) ok = false;
+        total_merges += parts[p].len;
     }
     if (ok) {
+        /* Exact capacity avoids a 16 MB merges_rehash on large vocabs (e.g. Gemma 4: 514,906 merges). */
+        size_t exact_cap = (total_merges * 5) / 3 + 32;
+        if (exact_cap < 2048) exact_cap = 2048;
+        merges_init(&m->merges, exact_cap);
         uint32_t rank_base = 0;
+        uint64_t merged_adj[129][3];
+        memset(merged_adj, 0, sizeof(merged_adj));
         for (int32_t p = 0; p < nparts; ++p) {
             const MergePart *part = &parts[p];
             for (size_t i = 0; i < part->len; ++i) {
@@ -191,14 +224,97 @@ bool bpe_parse_merges_parallel(
                 merges_insert(&m->merges, it->ida, it->idb, rank_base + it->rel_rank, it->idm);
             }
             if (!m->is_byte_level) {
+                if (part->sp_has_bf_merge) m->sp_has_bf_merge = true;
                 for (int c = 0; c < 128; ++c) {
                     if (part->sp_clear[c]) m->sp_break_before_space[c] = 0;
+                }
+                for (int r = 0; r < 129; ++r) {
+                    merged_adj[r][0] |= part->sp_adj_bits[r][0];
+                    merged_adj[r][1] |= part->sp_adj_bits[r][1];
+                    merged_adj[r][2] |= part->sp_adj_bits[r][2];
                 }
             }
             rank_base += part->raw_count;
         }
+        if (!m->is_byte_level) {
+            for (int r = 0; r < 129; ++r) {
+                for (int c = 0; c < 129; ++c) {
+                    m->sp_can_merge[r][c] = (uint8_t)((merged_adj[r][c >> 6] >> (c & 63)) & 1ULL);
+                }
+            }
+        }
     }
 
     for (int32_t p = 0; p < nparts; ++p) free(parts[p].items);
+    free(parts);
     return ok;
+}
+
+void bpe_init_sp_tables(BpeModel *m) {
+    if (m->is_byte_level || m->regex_kind != REGEX_NONE || m->needs_nfc || m->ignore_merges ||
+        !m->byte_fallback || m->sp_has_bf_merge || m->sp_ascii_to_id[' '] < 0) {
+        return;
+    }
+    bool letter_iso = true;
+    for (int c = 0; c < 128; ++c) {
+        if (is_ascii_letter((uint8_t)c)) {
+            if (m->sp_ascii_to_id[c] < 0) { letter_iso = false; break; }
+            for (int x = 0; x < 128; ++x) {
+                if (!is_ascii_letter((uint8_t)x)) {
+                    if (m->sp_can_merge[c][x]) { letter_iso = false; break; }
+                    if (x != ' ' && m->sp_can_merge[x][c]) { letter_iso = false; break; }
+                }
+            }
+            if (!letter_iso) break;
+        }
+    }
+    m->sp_letter_isolated_ascii = letter_iso;
+
+    for (int c = 0; c < 128; ++c) {
+        m->sp_isolated_ascii_id[c] = -1;
+        m->sp_punct_space_id[c] = -1;
+        m->sp_self_only_ascii[c] = 0;
+        if (m->added_first[c]) continue;
+        int32_t cid = (m->sp_ascii_to_id[c] >= 0) ? m->sp_ascii_to_id[c] : m->byte_to_id[c];
+        if (cid >= 0 && !m->sp_can_merge[c][' ']) {
+            m->sp_punct_space_id[c] = cid;
+        }
+        bool any_l = false, any_r = false, any_ol = false, any_or = false;
+        for (int x = 0; x < 129; ++x) {
+            if (m->sp_can_merge[x][c]) {
+                any_l = true;
+                if (x != c) any_ol = true;
+            }
+            if (m->sp_can_merge[c][x]) {
+                any_r = true;
+                if (x != c) any_or = true;
+            }
+        }
+        if (!any_l && !any_r && cid >= 0) {
+            m->sp_isolated_ascii_id[c] = cid;
+        } else if (!any_ol && !any_or && c != ' ' && m->sp_ascii_to_id[c] >= 0) {
+            m->sp_self_only_ascii[c] = 1;
+        }
+    }
+
+    SpAsciiPair *pairs = (SpAsciiPair *)malloc(128u * 128u * sizeof(SpAsciiPair));
+    if (!pairs) return;
+    for (int a = 0; a < 128; ++a) {
+        int32_t ida = (m->sp_ascii_to_id[a] >= 0) ? m->sp_ascii_to_id[a] : m->byte_to_id[a];
+        SpAsciiPair *row = pairs + (size_t)(a << 7);
+        for (int b = 0; b < 128; ++b) {
+            row[b].rank = UINT32_MAX;
+            row[b].merged_id = -1;
+            if (!m->sp_can_merge[a][b] || ida < 0) continue;
+            int32_t idb = (m->sp_ascii_to_id[b] >= 0) ? m->sp_ascii_to_id[b] : m->byte_to_id[b];
+            if (idb < 0) continue;
+            uint32_t rk;
+            int32_t mg;
+            if (merges_find(&m->merges, ida, idb, &rk, &mg)) {
+                row[b].rank = rk;
+                row[b].merged_id = mg;
+            }
+        }
+    }
+    m->sp_ascii_pairs = pairs;
 }

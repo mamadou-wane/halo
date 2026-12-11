@@ -84,22 +84,45 @@ _PROBE_TEXTS = (
 _MAX_I32_LIST_ELEMS = (1 << 31) - 1
 _NATIVE_HEADERS = ("native_bpe_internal.h", "native_parquet_internal.h")
 _NATIVE_SOURCE_SPECS: tuple[tuple[str, str], ...] = (
+    ("native_bpe_init_create.c", "-O1"),
+    ("native_bpe_hot_worker.c", "-O1"),
+    ("native_bpe_sp_worker.c", "-O1"),
+    ("native_bpe_sp_piece.c", "-O1"),
+    ("native_fused_pq_bpe.c", "-O1"),
+    ("native_bpe_init_merges.c", "-O1"),
+    ("native_bfd_pack.c", "-O1"),
+    ("native_bpe_hot_piece.c", "-O1"),
     ("native_bpe_json.c", "-O1"),
     ("native_bpe_init_maps.c", "-O1"),
-    ("native_bpe_init_create.c", "-O1"),
-    ("native_bpe_init_merges.c", "-O1"),
-    ("native_bpe_regex_cl100k.c", "-O0"),
+    ("native_parquet_snappy.c", "-O1"),
+    ("native_parquet_stream_exec.c", "-O1"),
+    ("native_bpe_encode_gen.c", "-O0"),
     ("native_bpe_regex_nfc.c", "-O0"),
     ("native_bpe_regex_alt.c", "-O0"),
-    ("native_bpe_hot_piece.c", "-O1"),
-    ("native_bpe_hot_worker.c", "-O1"),
-    ("native_bpe_encode_gen.c", "-O0"),
     ("native_bpe_encode_api.c", "-O0"),
-    ("native_bfd_pack.c", "-O1"),
-    ("native_parquet_snappy.c", "-O1"),
+    ("native_bpe_regex_cl100k.c", "-O0"),
     ("native_parquet_stream_plan.c", "-O0"),
-    ("native_parquet_stream_exec.c", "-O0"),
-    ("native_fused_pq_bpe.c", "-O1"),
+)
+# Balanced 14-TU unity compile schedule (merges cold -O0 TUs only; fits in one parallel wave on 16-CPU hosts).
+_NATIVE_COMPILE_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("native_bpe_sp_piece", "-O1", ("native_bpe_sp_piece.c",)),
+    ("native_bpe_init_create", "-O1", ("native_bpe_init_create.c",)),
+    ("native_bpe_hot_worker", "-O1", ("native_bpe_hot_worker.c",)),
+    ("native_bpe_sp_worker", "-O1", ("native_bpe_sp_worker.c",)),
+    ("native_fused_pq_bpe", "-O1", ("native_fused_pq_bpe.c",)),
+    ("native_bpe_init_merges", "-O1", ("native_bpe_init_merges.c",)),
+    ("native_bpe_json", "-O1", ("native_bpe_json.c",)),
+    ("native_bfd_pack", "-O1", ("native_bfd_pack.c",)),
+    ("native_bpe_hot_piece", "-O1", ("native_bpe_hot_piece.c",)),
+    ("native_parquet_snappy", "-O1", ("native_parquet_snappy.c",)),
+    ("native_bpe_init_maps", "-O1", ("native_bpe_init_maps.c",)),
+    ("native_parquet_stream_exec", "-O1", ("native_parquet_stream_exec.c",)),
+    (
+        "unity_o0_a",
+        "-O0",
+        ("native_bpe_encode_gen.c", "native_bpe_regex_nfc.c", "native_bpe_regex_alt.c", "native_bpe_encode_api.c"),
+    ),
+    ("unity_o0_b", "-O0", ("native_bpe_regex_cl100k.c", "native_parquet_stream_plan.c")),
 )
 _NATIVE_SOURCES = tuple(name for name, _ in _NATIVE_SOURCE_SPECS)
 _NATIVE_OPT_BY_NAME: dict[str, str] = dict(_NATIVE_SOURCE_SPECS)
@@ -169,7 +192,7 @@ atexit.register(_cleanup_models)
 
 def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.bpe_create.argtypes = [
-        ctypes.c_char_p,
+        ctypes.c_void_p,
         ctypes.c_size_t,
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -406,23 +429,34 @@ def _native_source_paths() -> list[Path] | None:
 
 
 def _compile_native_units(compiler: str, srcs: list[Path], out_so: Path) -> bool:
-    c_srcs = [src for src in srcs if src.suffix == ".c"]
+    base_dir = srcs[0].parent
+    by_name = {src.name: src for src in srcs if src.suffix == ".c"}
     work_dir = out_so.parent / f".build.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     work_dir.mkdir(parents=True, exist_ok=True)
-    objs = [work_dir / f"{src.stem}.o" for src in c_srcs]
     try:
         qcc = shlex.quote(compiler)
         common = "-std=c11 -fPIC -fvisibility=hidden -pthread -pipe"
-        compile_cmds = [
-            f"{qcc} {_NATIVE_OPT_BY_NAME.get(src.name, '-O1')} {common} "
-            f"-c {shlex.quote(str(src))} -o {shlex.quote(str(obj))} & p{idx}=$!"
-            for idx, (src, obj) in enumerate(zip(c_srcs, objs, strict=True))
-        ]
-        wait_cmds = [f"wait $p{idx} || rc=1" for idx in range(len(c_srcs))]
+        qinc = shlex.quote(str(base_dir))
+        compile_cmds: list[str] = []
+        objs: list[Path] = []
+        for idx, (stem, opt, members) in enumerate(_NATIVE_COMPILE_GROUPS):
+            obj = work_dir / f"{stem}.o"
+            objs.append(obj)
+            if len(members) == 1:
+                unit_src = by_name[members[0]]
+                inc_flag = ""
+            else:
+                unit_src = work_dir / f"{stem}.c"
+                unit_src.write_text("".join(f'#include "{m}"\n' for m in members))
+                inc_flag = f"-I{qinc} "
+            compile_cmds.append(
+                f"{qcc} {opt} {common} {inc_flag}-c {shlex.quote(str(unit_src))} -o {shlex.quote(str(obj))} & p{idx}=$!"
+            )
+        wait_cmds = [f"wait $p{idx} || rc=1" for idx in range(len(objs))]
         qobjs = " ".join(shlex.quote(str(obj)) for obj in objs)
         link_flags = "-shared -pthread -Wl,--build-id=none" if sys.platform.startswith("linux") else "-shared -pthread"
         link_cmd = f"{qcc} {link_flags} {qobjs} -o {shlex.quote(str(out_so))}"
-        # Single sh -c invocation runs all 16 C compiles in parallel in the OS without competing for the Python GIL.
+        # Single sh -c invocation runs all 14 C compiles in parallel in the OS without competing for the Python GIL.
         script = "rc=0; " + "; ".join(compile_cmds) + "; " + "; ".join(wait_cmds) + f"; [ $rc -eq 0 ] && {link_cmd}"
         proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -455,14 +489,21 @@ def _ensure_unicode_tables() -> tuple[bytes, bytes]:
         return _uclass_buf, _nfc_detail_buf
 
 
-def _extract_tokenizer_header_fields(raw: bytes) -> tuple[Any, Any] | None:
-    """Walk top-level keys of ``tokenizer.json`` before ``"model"`` and return ``(normalizer, pre_tokenizer)``.
+def _ensure_unicode_tables_for_spec(spec: _NativeBpeSpec) -> tuple[bytes | None, bytes | None]:
+    if spec.regex_kind == _REGEX_NONE and not spec.needs_nfc:
+        return None, None
+    return _ensure_unicode_tables()
 
-    Returns ``None`` unless BOTH top-level keys are explicitly encountered before ``"model"`` (never silently treats a
-    missing or post-``"model"`` ``"normalizer"`` as ``None`` / ``needs_nfc=False``).
-    """
-    limit = min(len(raw), 2 * 1024 * 1024)
-    text = raw[:limit].decode("utf-8", errors="ignore")
+
+def _unicode_table_args(uclass_buf: bytes | None, nfc_buf: bytes | None) -> tuple[int | None, int | None, int]:
+    uclass_ptr = ctypes.cast(ctypes.c_char_p(uclass_buf), ctypes.c_void_p).value if uclass_buf is not None else 0
+    nfc_ptr = ctypes.cast(ctypes.c_char_p(nfc_buf), ctypes.c_void_p).value if nfc_buf is not None else 0
+    nfc_len = len(nfc_buf) if nfc_buf is not None else 0
+    return uclass_ptr, nfc_ptr, nfc_len
+
+
+def _extract_tokenizer_header_fields_window(raw: bytes, limit: int) -> tuple[Any, Any] | None:
+    text = raw[: min(len(raw), limit)].decode("utf-8", errors="ignore")
     decoder = json.JSONDecoder()
     n = len(text)
     pos = 0
@@ -505,6 +546,77 @@ def _extract_tokenizer_header_fields(raw: bytes) -> tuple[Any, Any] | None:
     return None
 
 
+def _extract_tokenizer_header_fields(raw: bytes) -> tuple[Any, Any] | None:
+    """Walk top-level keys of ``tokenizer.json`` before ``"model"`` and return ``(normalizer, pre_tokenizer)``.
+
+    Returns ``None`` unless BOTH top-level keys are explicitly encountered before ``"model"`` (never silently treats a
+    missing or post-``"model"`` ``"normalizer"`` as ``None`` / ``needs_nfc=False``).
+    """
+    if len(raw) > 8192:
+        fast = _extract_tokenizer_header_fields_window(raw, 8192)
+        if fast is not None:
+            return fast
+    return _extract_tokenizer_header_fields_window(raw, 2 * 1024 * 1024)
+
+
+def _extract_tokenizer_header_from_file(tok_path: Path) -> tuple[Any, Any] | None:
+    try:
+        with tok_path.open("rb") as fh:
+            head = fh.read(8192)
+            fast = _extract_tokenizer_header_fields_window(head, 8192)
+            if fast is not None or len(head) < 8192:
+                return fast
+            rest = fh.read(2 * 1024 * 1024 - len(head))
+        return _extract_tokenizer_header_fields_window(head + rest, 2 * 1024 * 1024)
+    except OSError:
+        return None
+
+
+def _bpe_create_from_file(
+    lib: ctypes.CDLL,
+    tok_path: Path,
+    spec: _NativeBpeSpec,
+    uclass_ptr: int | None,
+    nfc_ptr: int | None,
+    nfc_len: int,
+    num_proc: int,
+) -> int:
+    """Create a native ``BpeModel*`` directly from a zero-copy ``mmap`` of ``tokenizer.json``."""
+    try:
+        with pa.memory_map(str(tok_path), "r") as mm:
+            buf = mm.read_buffer()
+            return int(
+                lib.bpe_create(
+                    buf.address,
+                    len(buf),
+                    uclass_ptr,
+                    nfc_ptr,
+                    nfc_len,
+                    spec.regex_kind,
+                    int(spec.is_byte_level),
+                    int(spec.needs_nfc),
+                    max(1, num_proc),
+                )
+                or 0
+            )
+    except (OSError, pa.ArrowException):
+        raw = tok_path.read_bytes()
+        return int(
+            lib.bpe_create(
+                raw,
+                len(raw),
+                uclass_ptr,
+                nfc_ptr,
+                nfc_len,
+                spec.regex_kind,
+                int(spec.is_byte_level),
+                int(spec.needs_nfc),
+                max(1, num_proc),
+            )
+            or 0
+        )
+
+
 def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc: int) -> None:
     """Speculatively parse local ``tokenizer.json`` into a native ``BpeModel*`` while HF tokenizer loads."""
     tok_path = Path(tokenizer_dir) / "tokenizer.json"
@@ -513,10 +625,9 @@ def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc
     try:
         resolved_path = str(tok_path.resolve())
         stat = tok_path.stat()
-        raw = tok_path.read_bytes()
     except OSError:
         return
-    header = _extract_tokenizer_header_fields(raw)
+    header = _extract_tokenizer_header_from_file(tok_path)
     if header is None:
         return
     norm_json, pre_json = header
@@ -528,20 +639,12 @@ def _try_prebuilt_tokenizer_model(lib: ctypes.CDLL, tokenizer_dir: str, num_proc
     with _lib_lock:
         if prebuilt_key in _prebuilt_models:
             return
-    uclass_buf, nfc_buf = _ensure_unicode_tables()
-    uclass_ptr = ctypes.cast(ctypes.c_char_p(uclass_buf), ctypes.c_void_p).value
-    nfc_ptr = ctypes.cast(ctypes.c_char_p(nfc_buf), ctypes.c_void_p).value
-    ptr = lib.bpe_create(
-        raw,
-        len(raw),
-        uclass_ptr,
-        nfc_ptr,
-        len(nfc_buf),
-        spec.regex_kind,
-        int(spec.is_byte_level),
-        int(spec.needs_nfc),
-        max(1, num_proc),
-    )
+    uclass_buf, nfc_buf = _ensure_unicode_tables_for_spec(spec)
+    uclass_ptr, nfc_ptr, nfc_len = _unicode_table_args(uclass_buf, nfc_buf)
+    try:
+        ptr = _bpe_create_from_file(lib, tok_path, spec, uclass_ptr, nfc_ptr, nfc_len, num_proc)
+    except OSError:
+        return
     if not ptr:
         return
     with _lib_lock:
@@ -566,7 +669,7 @@ def _ensure_native_lib_loaded() -> ctypes.CDLL | None:
             )
             _native_lib_attempted = True
             return None
-        hasher = hashlib.sha256(b"O1-selective-16tu-fused-v9\0")
+        hasher = hashlib.sha256(b"O1-unity14-sp-l2shared-v12\0")
         for path in paths:
             hasher.update(path.name.encode())
             hasher.update(b"\0")
@@ -1040,11 +1143,7 @@ def try_load_lazy_native_tokenizer(
                 return None
 
     if handle is None:
-        try:
-            raw = tok_path.read_bytes()
-        except OSError:
-            return None
-        header = _extract_tokenizer_header_fields(raw)
+        header = _extract_tokenizer_header_from_file(tok_path)
         if header is None:
             with _lib_lock:
                 _model_cache[lazy_cache_key] = None
@@ -1060,20 +1159,12 @@ def try_load_lazy_native_tokenizer(
         with _lib_lock:
             ptr = _prebuilt_models.pop(prebuilt_key, 0)
         if not ptr:
-            uclass_buf, nfc_buf = _ensure_unicode_tables()
-            uclass_ptr = ctypes.cast(ctypes.c_char_p(uclass_buf), ctypes.c_void_p).value
-            nfc_ptr = ctypes.cast(ctypes.c_char_p(nfc_buf), ctypes.c_void_p).value
-            ptr = lib.bpe_create(
-                raw,
-                len(raw),
-                uclass_ptr,
-                nfc_ptr,
-                len(nfc_buf),
-                spec.regex_kind,
-                int(spec.is_byte_level),
-                int(spec.needs_nfc),
-                max(1, num_proc),
-            )
+            uclass_buf, nfc_buf = _ensure_unicode_tables_for_spec(spec)
+            uclass_ptr, nfc_ptr, nfc_len = _unicode_table_args(uclass_buf, nfc_buf)
+            try:
+                ptr = _bpe_create_from_file(lib, tok_path, spec, uclass_ptr, nfc_ptr, nfc_len, num_proc)
+            except OSError:
+                return None
         if not ptr:
             with _lib_lock:
                 _model_cache[lazy_cache_key] = None
@@ -1211,9 +1302,8 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
             _model_cache[key] = None
         return None
 
-    uclass_buf, nfc_buf = _ensure_unicode_tables()
-    uclass_ptr = ctypes.cast(ctypes.c_char_p(uclass_buf), ctypes.c_void_p).value
-    nfc_ptr = ctypes.cast(ctypes.c_char_p(nfc_buf), ctypes.c_void_p).value
+    uclass_buf, nfc_buf = _ensure_unicode_tables_for_spec(spec)
+    uclass_ptr, nfc_ptr, nfc_len = _unicode_table_args(uclass_buf, nfc_buf)
 
     ptr = 0
     if from_disk:
@@ -1223,22 +1313,22 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
     if not ptr:
         if json_bytes is None and tok_path is not None:
             try:
-                json_bytes = tok_path.read_bytes()
+                ptr = _bpe_create_from_file(lib, tok_path, spec, uclass_ptr, nfc_ptr, nfc_len, num_proc)
             except OSError:
                 json_bytes = backend.to_str().encode("utf-8")
                 from_disk = False
-        assert json_bytes is not None
-        ptr = lib.bpe_create(
-            json_bytes,
-            len(json_bytes),
-            uclass_ptr,
-            nfc_ptr,
-            len(nfc_buf),
-            spec.regex_kind,
-            int(spec.is_byte_level),
-            int(spec.needs_nfc),
-            max(1, num_proc),
-        )
+        if not ptr and json_bytes is not None:
+            ptr = lib.bpe_create(
+                json_bytes,
+                len(json_bytes),
+                uclass_ptr,
+                nfc_ptr,
+                nfc_len,
+                spec.regex_kind,
+                int(spec.is_byte_level),
+                int(spec.needs_nfc),
+                max(1, num_proc),
+            )
 
     # If local tokenizer.json diverged from live backend (e.g. in-memory mutations), fall back to backend.to_str().
     if from_disk and (
@@ -1260,7 +1350,7 @@ def _get_native_bpe_handle(tokenizer: Any, num_proc: int) -> tuple[ctypes.CDLL, 
             len(json_bytes),
             uclass_ptr,
             nfc_ptr,
-            len(nfc_buf),
+            nfc_len,
             spec.regex_kind,
             int(spec.is_byte_level),
             int(spec.needs_nfc),

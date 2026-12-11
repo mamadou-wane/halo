@@ -20,8 +20,10 @@ static void *bpe_create_impl(
 ) {
     ensure_byte_level_inv();
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
-    m->uclass = (uint8_t *)malloc(0x110000);
-    memcpy(m->uclass, uclass_table, 0x110000);
+    if (uclass_table) {
+        m->uclass = (uint8_t *)malloc(0x110000);
+        memcpy(m->uclass, uclass_table, 0x110000);
+    }
     if (needs_nfc && nfc_detail_blob && nfc_detail_len > 0) {
         load_nfc_detail_tables(m, nfc_detail_blob, nfc_detail_len);
     }
@@ -31,7 +33,11 @@ static void *bpe_create_impl(
     m->single_added_byte = -1;
     m->unk_id = -1;
     for (int i = 0; i < 256; ++i) m->byte_to_id[i] = -1;
-    for (int i = 0; i < 128; ++i) m->sp_ascii_to_id[i] = -1;
+    for (int i = 0; i < 128; ++i) {
+        m->sp_ascii_to_id[i] = -1;
+        m->sp_isolated_ascii_id[i] = -1;
+        m->sp_punct_space_id[i] = -1;
+    }
 
     JsonCursor cur = {json_str, json_len, 0};
     jc_skip_ws(&cur);
@@ -299,6 +305,7 @@ static void *bpe_create_impl(
     }
 
     if (m->ignore_merges && !m->is_byte_level) goto fail;
+    if (!m->is_byte_level) bpe_init_sp_tables(m);
     if (m->is_byte_level && m->ignore_merges) {
         for (size_t i = 0; i < m->vocab.cap; ++i) {
             if (m->vocab.slots[i].hash32 != 0) m->vocab.slots[i].len_flags |= (CANONICAL_BIT | CANONICAL_KNOWN_BIT);

@@ -418,11 +418,23 @@ typedef struct {
 } AddedLit;
 
 typedef struct {
+    uint32_t rank;
+    int32_t merged_id;
+} SpAsciiPair;
+
+typedef struct {
     VocabMap vocab;
     MergeMap merges;
     int32_t byte_to_id[256];
     int32_t sp_ascii_to_id[128];
     uint8_t sp_break_before_space[128];
+    uint8_t sp_can_merge[129][129];
+    int32_t sp_isolated_ascii_id[128];
+    int32_t sp_punct_space_id[128];
+    uint8_t sp_self_only_ascii[128];
+    SpAsciiPair *sp_ascii_pairs; /* 128*128 direct L1/L2 initial merge table (NULL for non-SP) */
+    bool sp_letter_isolated_ascii;
+    bool sp_has_bf_merge;
     uint8_t *uclass;  /* 0x110000 bytes */
     uint32_t *nfc_ccc_slots;
     size_t nfc_ccc_mask;
@@ -629,6 +641,21 @@ typedef struct {
 } TokenizeRunResult;
 
 typedef struct {
+    _Atomic uint64_t key8; /* 0 = empty, 1 = writer-claimed, >= 256 = published (len >= 2, last byte != 0) */
+    int32_t id0;
+    int32_t id1;
+} SpSharedFcSlot;
+
+typedef struct {
+    uint64_t k0;
+    uint64_t k1;
+    int32_t id0;
+    int32_t id1;
+    int32_t id2;
+    _Atomic uint32_t n; /* 0 = empty, 4 = writer-claimed, 1..3 = published */
+} SpSharedLongSlot;
+
+typedef struct {
     const BpeModel *m;
     const ArrowStrChunk *in_chunks;
     int32_t num_in_chunks;
@@ -644,6 +671,10 @@ typedef struct {
     I32Buf *slabs;
     int32_t *all_lengths;
     TokChunk *chunks;
+    SpSharedFcSlot *sp_sfc;
+    SpSharedLongSlot *sp_sflc;
+    uint32_t sp_sfc_mask;
+    uint32_t sp_sflc_mask;
     _Atomic int64_t next_chunk;
 } EncodeCtx;
 
@@ -746,5 +777,96 @@ int bpe_encode_doc_cl100k_fused(
     int32_t *op_start,
     size_t *out_written
 );
+#define SP_FC_BITS 14u
+#define SP_FC_SLOTS (1u << SP_FC_BITS)
+#define SP_FLC_BITS 13u
+#define SP_FLC_SLOTS (1u << SP_FLC_BITS)
+#define SP_SFC_BITS 19u
+#define SP_SFC_SLOTS (1u << SP_SFC_BITS)
+#define SP_SFLC_BITS 19u
+#define SP_SFLC_SLOTS (1u << SP_SFLC_BITS)
+#define SP_WC_SLOTS 4096u
+#define SP_WC_MASK (SP_WC_SLOTS - 1u)
+
+typedef struct {
+    uint64_t key8;
+    int32_t id0;
+    int32_t id1; /* -1 for 1-token piece, >= 0 for 2-token piece */
+} SpFastSlot;
+
+typedef struct {
+    uint64_t k0;
+    uint64_t k1;
+    int32_t id0;
+    int32_t id1;
+    int32_t id2;
+    uint32_t n; /* 1, 2, or 3 */
+} SpLongSlot;
+
+typedef struct {
+    SpFastSlot *fc;
+    SpLongSlot *flc;
+    SpSharedFcSlot *sfc;
+    SpSharedLongSlot *sflc;
+    uint32_t sfc_mask;
+    uint32_t sflc_mask;
+    WordCache *wc;
+    HeapScratch *hs;
+} SpThreadCaches;
+
+static inline uint32_t sp_fc_index(uint64_t k) {
+    return (uint32_t)(((k ^ (k >> 29)) * 0x9e3779b97f4a7c15ULL) >> (64u - SP_FC_BITS));
+}
+
+static inline uint32_t sp_flc_index(uint64_t k0, uint64_t k1) {
+    uint64_t mix = k0 ^ (k1 * 0xbf58476d1ce4e5b9ULL);
+    return (uint32_t)(((mix ^ (mix >> 29)) * 0x9e3779b97f4a7c15ULL) >> (64u - SP_FLC_BITS));
+}
+
+void sp_wc_init(WordCache *c);
+HALO_NOINLINE int32_t *hot_emit_sp_fc_miss(
+    const BpeModel *m,
+    const uint8_t *ptr,
+    size_t len,
+    uint64_t k8,
+    SpFastSlot *slot,
+    SpThreadCaches *sc,
+    int32_t *op
+);
+HALO_NOINLINE int32_t *hot_emit_sp_flc_miss(
+    const BpeModel *m,
+    const uint8_t *ptr,
+    size_t len,
+    uint64_t k0,
+    uint64_t k1,
+    SpLongSlot *slot,
+    SpThreadCaches *sc,
+    int32_t *op
+);
+HALO_NOINLINE int32_t *hot_emit_sp_long_piece(
+    const BpeModel *m, const uint8_t *ptr, size_t len, SpThreadCaches *sc, int32_t *op
+);
+int bpe_encode_doc_sp_fused(
+    const BpeModel *m,
+    const uint8_t *s,
+    size_t len,
+    SpThreadCaches *sc,
+    int32_t *op_start,
+    size_t *out_written
+);
+void bpe_init_sp_tables(BpeModel *m);
+
+static inline bool bpe_can_use_sp_fused(const BpeModel *m) {
+    return !m->is_byte_level &&
+           m->regex_kind == REGEX_NONE &&
+           !m->needs_nfc &&
+           !m->ignore_merges &&
+           m->byte_fallback &&
+           !m->sp_has_bf_merge &&
+           m->sp_ascii_to_id[' '] >= 0 &&
+           m->sp_ascii_pairs != NULL &&
+           (m->added_count == 0 ||
+            (m->single_added_byte >= 0 && ASCII_CLASS[(uint8_t)m->single_added_byte] == C_OTHER));
+}
 
 #endif /* HALO_NATIVE_BPE_INTERNAL_H */

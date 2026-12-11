@@ -1781,5 +1781,166 @@ def test_h1_h2_h3_lazy_tokenizer_and_fingerprint_guards(tmp_path):
     assert packed_a._fingerprint != packed_b._fingerprint
 
 
+def test_sp_fused_hot_path_edge_cases_and_shared_cache(tmp_path):
+    """Verify the SentencePiece fused SWAR scanner, 2-level shared lock-free cache, NUL-byte guard,
+    non-canonical vocab rejection, punct-space chaining, >64B heap path, and general SP fallbacks."""
+    from halo.data.pipeline.bulk_tokenization import (  # noqa: PLC0415
+        fused_parquet_tokenize_and_pack,
+        try_load_lazy_native_tokenizer,
+    )
+
+    # 1. Rich Gemma-4-like SP tokenizer: letter-isolated ASCII, multi-length words (1, 2, 3, 4 tokens),
+    #    self-only '\n'/'\t', cross-space '> </', non-canonical vocab entry, single added first byte '<'.
+    vocab: dict[str, int] = {"<unk>": 0, "<eos>": 1, "\u2581": 2}
+    for b in range(256):
+        vocab[f"<0x{b:02X}>"] = len(vocab)
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789></.!?,:;()'\"-\n\t":
+        if ch not in vocab:
+            vocab[ch] = len(vocab)
+    merges: list[tuple[str, str]] = []
+
+    def add_merge(a: str, b: str) -> str:
+        ab = a + b
+        if ab not in vocab:
+            vocab[ab] = len(vocab)
+        merges.append((a, b))
+        return ab
+
+    # Build 1-token words (len 2..12), 2-token, 3-token, and 4-token words, plus self-only '\n\n' & '\t\t'.
+    th = add_merge("t", "h")
+    the = add_merge(th, "e")
+    add_merge("\u2581", the)
+    add_merge(add_merge("i", "n"), "g")
+    add_merge(add_merge("t", "i"), add_merge("o", "n"))
+    add_merge("\u2581", add_merge("a", "n"))
+    sp_tech = add_merge("\u2581", add_merge(add_merge("t", "e"), add_merge("c", "h")))
+    add_merge(sp_tech, add_merge("n", "o"))
+    add_merge("\u2581", add_merge("w", "o"))
+    add_merge("\n", "\n")
+    add_merge("\t", "\t")
+    sp_lt = add_merge("\u2581", "<")
+    sp_lts = add_merge(sp_lt, "/")
+    add_merge(">", sp_lts)
+    add_merge("\u2581", "\u2581")
+    # Non-canonical vocab entry that must NOT be emitted as 1 token (no merge chain produces it).
+    vocab["\u2581xyzzy"] = len(vocab)
+    vocab["\u2581longnoncanon"] = len(vocab)
+
+    sp_model = BPE(vocab=vocab, merges=merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True)
+    sp_backend = Tokenizer(sp_model)
+    sp_backend.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_backend.add_special_tokens(["<eos>", "<|sp|>"])
+    sp_tok = PreTrainedTokenizerFast(tokenizer_object=sp_backend, eos_token="<eos>", unk_token="<unk>")
+
+    edge_texts = [
+        "the",
+        " the",
+        " the, technology. And the world; testing: communication! (the) 's",
+        " a ab abc abcd abcde abcdef abcdefg abcdefgh abcdefghi abcdefghij abcdefghijklmno abcdefghijklmnop abcdefghijklmnopq",
+        "abcdefgh abcdefghi abcdefghijklmnop abcdefghijklmnopqrst",
+        " xyzzy longnoncanon technology testing nation techno",
+        "0123456789 \r\n\n\n\t\t\t   trailing  ",
+        "ab\x00 cd\x00ef abcdefgh\x00 \x00ab \x00abcdefghij",
+        "literal \u2581 underbar \u2581the and café 🚀🔥 中A a中b",
+        "xml > </tag> and > <tag> and <|sp|> and <eos>",
+        "verylong" + "ingtion" * 12 + "tail",
+        "short tail 15b!",
+        "exact 16 byte s!",
+        "exact 17 byte st!",
+    ]
+    # Expand to >= 300 rows so the 2-level lock-free shared cache (sp_sfc/sp_sflc, threshold >= 256) activates across 4 threads.
+    rows = [edge_texts[i % len(edge_texts)] + (f" {i % 17}" if i >= len(edge_texts) else "") for i in range(320)]
+    expected = [sp_tok.encode(s, add_special_tokens=False) for s in rows]
+
+    ds = Dataset.from_dict({"text": rows})
+    got = bulk_tokenize_text_dataset(
+        ds,
+        sp_tok,
+        text_field="text",
+        max_length=512,
+        truncate=False,
+        append_eos=False,
+        include_attention_mask=False,
+        num_proc=4,
+    )
+    assert got is not None
+    assert got["input_ids"] == expected
+
+    # Verify LazyNativeTokenizer + zero-copy mmap + fused_parquet_tokenize_and_pack exact parity.
+    tok_dir = tmp_path / "sp_tok"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text(sp_backend.to_str(), encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>"}), encoding="utf-8")
+    lazy_sp = try_load_lazy_native_tokenizer(
+        str(tok_dir),
+        mode="text",
+        is_vlm=False,
+        trust_remote_code=False,
+        pad_token=None,
+        eos_token=None,
+        bos_token=None,
+        chat_template=None,
+        num_proc=4,
+    )
+    assert lazy_sp is not None and not lazy_sp.is_hf_loaded
+    pq_path = tmp_path / "sp_rows.parquet"
+    pq.write_table(pa.table({"text": pa.array(rows, type=pa.string())}), pq_path, compression="snappy")
+    packed_fused, n_in, n_kept = fused_parquet_tokenize_and_pack(
+        str(pq_path),
+        lazy_sp,
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        packing_strategy="bfd",
+        batch_size=32,
+        num_proc=4,
+    )
+    assert packed_fused is not None and n_in == len(rows) and n_kept > 0
+    # Verify fused_parquet_tokenize_and_pack matches reference HF tokenize + BFD pack bit-for-bit.
+    ref_ids = [ids + [sp_tok.eos_token_id] for ids in expected]
+    ref_tbl = pa.table({"input_ids": pa.array(ref_ids, type=pa.list_(pa.int64()))})
+    ref_packed = pack_bfd_arrow_table(ref_tbl, seq_length=128, batch_size=32, split_overflow=False, num_proc=4)
+    assert ref_packed is not None
+    assert packed_fused["input_ids"] == ref_packed.column("input_ids").to_pylist()
+    assert packed_fused["seq_lengths"] == ref_packed.column("seq_lengths").to_pylist()
+
+    # 2. SP tokenizer with non-isolated letters (punct merges with letter) & empty merges must also match HF exactly.
+    for variant in ("non_iso_letter", "empty_merges", "bf_merge"):
+        v_map = {"<unk>": 0, "<eos>": 1, "\u2581": 2}
+        for b in range(256):
+            v_map[f"<0x{b:02X}>"] = len(v_map)
+        for ch in "ab'":
+            v_map[ch] = len(v_map)
+        v_merges: list[tuple[str, str]] = []
+        if variant == "non_iso_letter":
+            v_map["'a"] = len(v_map)
+            v_merges.append(("'", "a"))
+            v_map["\u2581a"] = len(v_map)
+            v_merges.append(("\u2581", "a"))
+        elif variant == "bf_merge":
+            v_map["<0xE2><0x96>"] = len(v_map)
+            v_merges.append(("<0xE2>", "<0x96>"))
+        m_var = BPE(vocab=v_map, merges=v_merges, unk_token="<unk>", fuse_unk=True, byte_fallback=True)
+        t_var = Tokenizer(m_var)
+        t_var.normalizer = normalizers.Replace(" ", "\u2581")
+        t_var.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+        t_var.add_special_tokens(["<eos>"])
+        hf_var = PreTrainedTokenizerFast(tokenizer_object=t_var, eos_token="<eos>", unk_token="<unk>")
+        var_texts = [" 'a ab 'ab", "a b 'a 🚀", "plain ab"]
+        got_var = bulk_tokenize_text_dataset(
+            Dataset.from_dict({"text": var_texts}),
+            hf_var,
+            text_field="text",
+            max_length=64,
+            truncate=False,
+            append_eos=False,
+            include_attention_mask=False,
+            num_proc=2,
+        )
+        assert got_var is not None
+        assert got_var["input_ids"] == [hf_var.encode(s, add_special_tokens=False) for s in var_texts]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

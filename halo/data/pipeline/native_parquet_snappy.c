@@ -10,10 +10,10 @@ bool pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size
     uint8_t *dp = dst;
     uint8_t *dend = dst + dst_len;
 
-    const uint8_t *sfast = (send - sp >= 20) ? (send - 20) : sp;
-    uint8_t *dfast = (dend - dp >= 32) ? (dend - 32) : dp;
+    const uint8_t *sfast = (send - sp >= 36) ? (send - 36) : sp;
+    uint8_t *dfast = (dend - dp >= 36) ? (dend - 36) : dp;
 
-    /* Hot fast loop: guaranteed >=20 src bytes and >=32 dst bytes available before each tag. */
+    /* Hot fast loop: guaranteed >=36 src bytes and >=36 dst bytes available before each tag. */
     while (sp < sfast && dp < dfast) {
         uint8_t tag = *sp++;
         uint8_t kind = tag & 3u;
@@ -22,6 +22,14 @@ bool pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size
             if (__builtin_expect(len < 16, 1)) {
                 ++len;
                 memcpy(dp, sp, 16);
+                sp += len;
+                dp += len;
+                continue;
+            }
+            if (len < 32) {
+                ++len;
+                memcpy(dp, sp, 16);
+                memcpy(dp + 16, sp + 16, 16);
                 sp += len;
                 dp += len;
                 continue;
@@ -44,7 +52,10 @@ bool pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size
             size_t len = (size_t)(((tag >> 2) & 7u) + 4u);
             size_t off = (((size_t)(tag & 0xE0u)) << 3) | (size_t)(*sp++);
             if (__builtin_expect(off == 0 || off > (size_t)(dp - dst), 0)) return false;
-            if (__builtin_expect(off >= 8, 1)) {
+            if (__builtin_expect(off >= 16, 1)) {
+                memcpy(dp, dp - off, 16);
+                dp += len;
+            } else if (off >= 8) {
                 const uint8_t *cp = dp - off;
                 memcpy(dp, cp, 8);
                 if (len > 8) memcpy(dp + 8, cp + 8, 8);
@@ -60,6 +71,11 @@ bool pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size
             if (__builtin_expect(off == 0 || off > (size_t)(dp - dst) || (size_t)(dend - dp) < len, 0)) return false;
             if (__builtin_expect(off >= 16 && len <= 16, 1)) {
                 memcpy(dp, dp - off, 16);
+                dp += len;
+            } else if (off >= 16 && len <= 32) {
+                const uint8_t *cp = dp - off;
+                memcpy(dp, cp, 16);
+                memcpy(dp + 16, cp + 16, 16);
                 dp += len;
             } else if (off >= 8 && (size_t)(dend - dp) >= len + 8) {
                 uint8_t *target = dp + len;

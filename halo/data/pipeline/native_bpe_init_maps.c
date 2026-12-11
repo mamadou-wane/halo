@@ -158,6 +158,7 @@ HALO_EXPORT void bpe_destroy(void *handle) {
     BpeModel *m = (BpeModel *)handle;
     vocab_free(&m->vocab);
     merges_free(&m->merges);
+    free(m->sp_ascii_pairs);
     free(m->uclass);
     free(m->nfc_ccc_slots);
     free(m->nfc_no_slots);

@@ -43,6 +43,23 @@ static void *bpe_encode_impl(
 
     bool add_eos = (append_eos != 0 && eos_id >= 0);
     int32_t cap = (truncate != 0) ? (add_eos ? max_length - 1 : max_length) : -1;
+    SpSharedFcSlot *sp_sfc = NULL;
+    SpSharedLongSlot *sp_sflc = NULL;
+    uint32_t sp_sfc_mask = 0;
+    uint32_t sp_sflc_mask = 0;
+    if (bpe_can_use_sp_fused(m) && total_rows >= 256) {
+        sp_sfc = (SpSharedFcSlot *)calloc(SP_SFC_SLOTS, sizeof(SpSharedFcSlot));
+        sp_sflc = (SpSharedLongSlot *)calloc(SP_SFLC_SLOTS, sizeof(SpSharedLongSlot));
+        if (sp_sfc) {
+            hint_hugepage(sp_sfc, SP_SFC_SLOTS * sizeof(SpSharedFcSlot));
+            sp_sfc_mask = SP_SFC_SLOTS - 1u;
+        }
+        if (sp_sflc) {
+            hint_hugepage(sp_sflc, SP_SFLC_SLOTS * sizeof(SpSharedLongSlot));
+            sp_sflc_mask = SP_SFLC_SLOTS - 1u;
+        }
+    }
+
     EncodeCtx ctx = {
         m,
         in_chunks,
@@ -59,10 +76,16 @@ static void *bpe_encode_impl(
         res->slabs,
         res->all_lengths,
         res->chunks,
+        sp_sfc,
+        sp_sflc,
+        sp_sfc_mask,
+        sp_sflc_mask,
         0,
     };
     atomic_init(&ctx.next_chunk, 0);
     run_parallel(nthreads, encode_worker_hot, &ctx);
+    free(sp_sfc);
+    free(sp_sflc);
 
     int64_t kept_rows = 0, native_toks = 0;
     for (size_t cid = 0; cid < res->num_chunks; ++cid) {

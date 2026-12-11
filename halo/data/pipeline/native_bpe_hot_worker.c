@@ -315,17 +315,22 @@ static inline int32_t find_in_chunk(const EncodeCtx *ctx, int64_t row, int32_t h
 void encode_worker_hot(int32_t tid, void *arg) {
     EncodeCtx *ctx = (EncodeCtx *)arg;
     const BpeModel *m = ctx->m;
-    const bool use_fused =
+    const bool use_cl100k_fused =
         m->regex_kind == REGEX_CL100K && m->is_byte_level &&
         (m->added_count == 0 || (m->single_added_byte >= 0 && ASCII_CLASS[(uint8_t)m->single_added_byte] == C_OTHER));
+    const int fused_kind = use_cl100k_fused ? 1 : (bpe_can_use_sp_fused(m) ? 2 : 0);
 
-    FastPieceSlot *fc = (FastPieceSlot *)calloc(FC_SLOTS, sizeof(FastPieceSlot));
-    FastLongSlot *flc = (FastLongSlot *)calloc(FLC_SLOTS, sizeof(FastLongSlot));
+    FastPieceSlot *fc = (fused_kind == 1) ? (FastPieceSlot *)calloc(FC_SLOTS, sizeof(FastPieceSlot)) : NULL;
+    FastLongSlot *flc = (fused_kind == 1) ? (FastLongSlot *)calloc(FLC_SLOTS, sizeof(FastLongSlot)) : NULL;
+    SpFastSlot *sp_fc = (fused_kind == 2) ? (SpFastSlot *)calloc(SP_FC_SLOTS, sizeof(SpFastSlot)) : NULL;
+    SpLongSlot *sp_flc = (fused_kind == 2) ? (SpLongSlot *)calloc(SP_FLC_SLOTS, sizeof(SpLongSlot)) : NULL;
     WordCache wc;
     HeapScratch hs;
-    hot_wc_init(&wc);
+    if (fused_kind == 2) sp_wc_init(&wc);
+    else hot_wc_init(&wc);
     hot_hs_init(&hs);
     ThreadCaches tc = {fc, flc, &wc, &hs};
+    SpThreadCaches sc = {sp_fc, sp_flc, ctx->sp_sfc, ctx->sp_sflc, ctx->sp_sfc_mask, ctx->sp_sflc_mask, &wc, &hs};
 
     I32Buf *slab = &ctx->slabs[tid];
     size_t init_cap = (size_t)(ctx->est_bytes_per_thread / 3 + 4096);
@@ -362,12 +367,14 @@ void encode_worker_hot(int32_t tid, void *arg) {
             size_t slen = (size_t)(s1 - s0);
             size_t before = slab->len;
 
-            if (__builtin_expect(use_fused, 1)) {
+            if (__builtin_expect(fused_kind != 0, 1)) {
                 if (__builtin_expect(before + slen + 2 > slab->cap, 0)) {
                     i32_reserve(slab, before + slen + 2);
                 }
                 size_t doc_len = 0;
-                int fb = bpe_encode_doc_cl100k_fused(m, ptr, slen, ctx->check_nfc, &tc, slab->data + before, &doc_len);
+                int fb = (fused_kind == 1)
+                    ? bpe_encode_doc_cl100k_fused(m, ptr, slen, ctx->check_nfc, &tc, slab->data + before, &doc_len)
+                    : bpe_encode_doc_sp_fused(m, ptr, slen, &sc, slab->data + before, &doc_len);
                 if (__builtin_expect(fb != 0, 0)) {
                     lengths[r - start_row] = -2;
                     i64_push(&out->fallbacks, r);
@@ -407,6 +414,8 @@ void encode_worker_hot(int32_t tid, void *arg) {
 
     free(fc);
     free(flc);
+    free(sp_fc);
+    free(sp_flc);
     hot_wc_free(&wc);
     hot_hs_free(&hs);
 }
