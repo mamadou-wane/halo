@@ -43,7 +43,7 @@ All 12 rows below were measured on exact commit `a2ef17c712ce87b4c3ee339fdf4bccd
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-CPU-only row (`run.gpus: 1`, `run.hardware: ""` per FAQ); one cold launch runs on 16 pinned CPUs in under `1` minute (~`16.4` s head, ~`44.9` s base). Full 3-repeat comparison (`compare.py run qwen3-4b-data-processing-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3`) took `320.4` s (`wall_seconds`); combined with `qwen3-4b-tokenization-cpu16` (`259.2` s), HF job `6b1835dc` ran `601` s (`~$0.83` est. HF credit).
+CPU-only row (`run.gpus: 1`, `run.hardware: ""`); one cold launch runs on 16 pinned CPUs in under `1` minute (~`16.4` s head, ~`44.9` s base). Full 3-repeat comparison (`compare.py run qwen3-4b-data-processing-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3`) took `320.4` s (`wall_seconds`); combined with `qwen3-4b-tokenization-cpu16` (`259.2` s), HF job `6b1835dc` ran `601` s (`~$0.83` est. HF credit).
 
 ## What it builds on
 
@@ -53,7 +53,7 @@ Nothing (`builds_on: []`). All C and Python code was written from scratch inside
 
 - `Qwen3.5` (`Qwen3_5Tokenizer`), chat/VLM processors, and `trust_remote_code` tokenizers decline the lazy native path and materialize Hugging Face `AutoTokenizer` bit-identically.
 - Unsupported Parquet layouts (compressions other than Snappy/none, non-string/nested/empty columns, int32 offset overflow, invalid UTF-8) or a missing C compiler warn once and fall back bit-identically.
-- CPU-only optimization (does not speed up GPU steps; capped at `85` of `100` rubric points). `run.hardware` is empty per FAQ because throughput varies with host CPU SKU. Trajectories are not submitted.
+- CPU-only optimization (does not speed up GPU steps). `run.hardware` is empty because throughput varies with host CPU SKU. Trajectories are not submitted.
 
 ## Acknowledgment
 
