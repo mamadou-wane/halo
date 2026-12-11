@@ -57,7 +57,7 @@ No result block:
 
 ### Step-2 exception
 
-Step 2 fails `loss_band` at `1k×16`, `2k×1`, and `16k×1`, with zero failures on steps `3` to `25`. At `2k×1`, `loss_mean` fails only via step 2, and all `9` points pass from step 3. On Dec 7, the FAQ gave step 2 the later-step tolerance; on Dec 8 at 12:48 ET, `apsys` confirmed that covers step 2's share of `loss_mean` and keeping `result:` verbatim.
+Step 2 fails `loss_band` at `1k×16`, `2k×1`, and `16k×1`, with zero failures on steps `3` to `25`. At `2k×1`, `loss_mean` fails only via step 2, and all `9` points pass from step 3. The competition FAQ gives step 2 the later-step tolerance; `result:` stays the verbatim `compare.py report` output.
 
 ### Stacked CPU phases
 
