@@ -21,6 +21,7 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
+from halo.data.pipeline.bulk_tokenization import LazyNativeTokenizer, bulk_tokenize_text_dataset
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
@@ -35,15 +36,22 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.log import warn_once
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    GigatokenTokenizerProxy,
+    install_processor_backend,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import get_global_rank, get_global_world_size
 
 logger = logging.getLogger(__name__)
+_warned_slow_tokenizers: set[str] = set()
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -231,25 +239,70 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-    )
-    tokenized = _drop_rejected_rows(
-        tokenized,
-        config,
-        split_name,
-        stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
-    )
+    tokenized: Dataset | None = None
+    if config.mode == "text" and get_global_world_size() == 1:
+        if isinstance(tokenizer, (GigatokenTokenizerProxy, LazyNativeTokenizer)) or hasattr(
+            tokenizer, "backend_tokenizer"
+        ):
+            op_label = f"[map operation (tokenizing {split_name})] Main (rank {get_global_rank()})"
+            logger.info(f"{op_label}...")
+            tokenized = bulk_tokenize_text_dataset(
+                dataset,
+                tokenizer,
+                text_field=config.text_field,
+                max_length=config.max_length,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                include_attention_mask=not config.pack_sequences,
+                num_proc=resolve_map_num_proc(config.num_proc),
+            )
+            if tokenized is not None:
+                logger.info(f"{op_label} completed")
+                original_len = len(dataset)
+                filtered_len = len(tokenized)
+                if original_len > 0 and filtered_len == 0:
+                    raise ValueError(
+                        f"Every example in the '{split_name}' split was dropped during tokenization "
+                        f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                        f"text_field) or an assistant_message_template that does not match the rendered assistant "
+                        f"turn, not max_length={config.max_length}. Inspect one raw example against the config."
+                    )
+                report_rejected_rows(
+                    original_len,
+                    filtered_len,
+                    f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+                )
+        else:
+            tok_name = getattr(tokenizer, "name_or_path", "") or type(tokenizer).__name__
+            warn_once(
+                logger,
+                _warned_slow_tokenizers,
+                tok_name,
+                "Tokenizer %s (%s) has no fast backend_tokenizer; tokenizing via HuggingFace coordinated_map.",
+                tok_name,
+                type(tokenizer).__name__,
+            )
+
+    if tokenized is None:
+        tokenized = coordinated_map(
+            dataset,
+            _row_processor(config, tokenizer, eos_token_ids),
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+        )
+        tokenized = _drop_rejected_rows(
+            tokenized,
+            config,
+            split_name,
+            stage="tokenization",
+            cause=(
+                "a wrong field name (check conversation_field / text_field) or an "
+                "assistant_message_template that does not match the rendered assistant turn"
+            ),
+            context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized

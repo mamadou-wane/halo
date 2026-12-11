@@ -60,6 +60,7 @@ def _make_the_model_config_unreadable(monkeypatch) -> None:
 
     monkeypatch.setattr(tokenization.AutoConfig, "from_pretrained", _unreadable)
     monkeypatch.setattr(tokenization, "coordinated_map", _map)
+    monkeypatch.setattr(tokenization, "bulk_tokenize_text_dataset", _map)
 
 
 def test_an_unreadable_model_config_fails_before_the_first_tokenization_pass(monkeypatch):
@@ -87,6 +88,24 @@ def test_a_raw_text_bake_reads_no_model_config(monkeypatch):
     _make_the_model_config_unreadable(monkeypatch)
     with pytest.raises(_Tokenized):
         preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
+
+
+def test_a_raw_text_bake_takes_the_bulk_path_and_reads_no_model_config(monkeypatch):
+    """A raw-text bake runs on the bulk path without consulting AutoConfig or falling back to coordinated_map."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, max_length=128, mode="text", num_proc=1)
+    monkeypatch.setattr(
+        tokenization.AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("simulated unreadable model config")),
+    )
+    monkeypatch.setattr(
+        tokenization,
+        "coordinated_map",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("bulk path was bypassed")),
+    )
+    result = preprocess_dataset(Dataset.from_dict({"text": ["Two plus two is four."]}), tokenizer, config)
+    assert len(result["train"]) == 1
 
 
 def test_the_model_config_is_read_once_for_every_split(monkeypatch):
