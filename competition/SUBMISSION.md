@@ -43,7 +43,7 @@ All 12 rows below were measured on exact commit `a2ef17c712ce87b4c3ee339fdf4bccd
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-CPU-only row (`run.gpus: 1`, `run.hardware: ""`); one cold launch runs on 16 pinned CPUs in under `1` minute (~`16.4` s head, ~`44.9` s base). Full 3-repeat comparison (`compare.py run qwen3-4b-data-processing-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3`) took `320.4` s (`wall_seconds`); combined with `qwen3-4b-tokenization-cpu16` (`259.2` s), HF job `6b1835dc` ran `601` s (`~$0.83` est. HF credit).
+CPU-only row (`run.gpus: 1`, `run.hardware: ""`); one cold launch runs on 16 pinned CPUs in under `1` minute (~`16.4` s head, ~`44.9` s base). Full 3-repeat comparison (`compare.py run qwen3-4b-data-processing-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3`) took `320.4` s (`wall_seconds`); combined with `qwen3-4b-tokenization-cpu16` (`259.2` s), HF job `6b1835dc` ran `601` s.
 
 ## What it builds on
 
